@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	memoryservice "memstation/apps/server/internal/service/memory"
 )
@@ -156,5 +157,17 @@ func TestLongMemEvalRoundsKeepUserTurnWithItsAnswer(t *testing.T) {
 		if strings.Contains(doc.Content, "has_answer") || !doc.CreatedAt.Equal(longMemEvalSessionTime(sample, doc.Metadata["session_index"].(int)-1, doc.CreatedAt)) {
 			t.Fatal("round content must not carry labels and must keep its session time")
 		}
+	}
+}
+
+func TestLongMemEvalDatesParse(t *testing.T) {
+	fallback := time.Date(2026, 4, 9, 0, 0, 0, 0, time.UTC)
+	got := longMemEvalTimeOrDefault("2023/05/30 (Tue) 17:45", fallback)
+	if !got.Equal(time.Date(2023, 5, 30, 17, 45, 0, 0, time.UTC)) {
+		t.Fatal("LongMemEval date fell back", got)
+	}
+	sample := longMemEvalSample{QuestionDate: "2023/06/01 (Thu) 09:00", HaystackDates: []any{"2023/05/30 (Tue) 17:45"}}
+	if !longMemEvalSessionTime(sample, 0, fallback).Before(longMemEvalTimeOrDefault(sample.QuestionDate, fallback)) {
+		t.Fatal("session time must precede the question time")
 	}
 }

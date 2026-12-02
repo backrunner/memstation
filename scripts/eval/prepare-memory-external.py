@@ -93,6 +93,8 @@ def main():
         "source_policy": "original_full_sessions_and_own_past_question_solution_only",
         "arena_agent": "single_call_no_external_tools",
         "judge_signal_in_memory": False, "reader_policy": "interpretation",
+        "granularity": "session", "rerank_max_candidates": 50, "rerank_candidate_multiplier": 6,
+        "context_order": "relevance",
     }
     if arena:
         plan["create_arena_baseline"] = args.create_arena_baseline

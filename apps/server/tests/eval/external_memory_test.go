@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -50,6 +51,34 @@ type externalPlan struct {
 	ArenaAgent            string                    `json:"arena_agent"`
 	JudgeInMemory         bool                      `json:"judge_signal_in_memory"`
 	ReaderPolicy          string                    `json:"reader_policy"`
+	// Retrieval and layout are declared per plan; there is no implicit default.
+	Granularity         string `json:"granularity"`
+	RerankMaxCandidates int    `json:"rerank_max_candidates"`
+	RerankMultiplier    int    `json:"rerank_candidate_multiplier"`
+	ContextOrder        string `json:"context_order"`
+}
+
+const (
+	externalContextOrderRelevance     = "relevance"
+	externalContextOrderChronological = "chronological"
+	// Admitted records of one source conversation are rendered together under one
+	// header, in stored order, with conversations in chronological order.
+	externalContextOrderSessionGrouped = "session_grouped"
+)
+
+// validExternalRetrieval accepts only declared, bounded retrieval and layout settings.
+func validExternalRetrieval(plan externalPlan) bool {
+	if _, err := normalizeLongMemEvalOptions(LongMemEvalOptions{Granularity: LongMemEvalGranularity(plan.Granularity)}); err != nil || plan.Granularity == "" {
+		return false
+	}
+	if plan.RerankMaxCandidates < 20 || plan.RerankMaxCandidates > 300 || plan.RerankMultiplier < 1 || plan.RerankMultiplier > 16 {
+		return false
+	}
+	switch plan.ContextOrder {
+	case externalContextOrderRelevance, externalContextOrderChronological, externalContextOrderSessionGrouped:
+		return true
+	}
+	return false
 }
 
 type arenaTask struct {
@@ -111,25 +140,159 @@ func arenaExperience(question, answer string) string {
 
 // Keep entire source records. Excluded/oversize records are reported, not
 // silently truncated, and only request-local labels enter the reading prompt.
-func externalContext(docs []domain.MemoryDocument, budget int) (string, []string, int) {
-	var b strings.Builder
-	var ids []string
-	omitted := 0
+// Records are admitted in retrieval order; the chronological layout reorders
+// only the admitted set (by source time, then stored record order) and never
+// changes which records fit the budget. The grouped layout renders the same
+// admitted records with one header per source conversation (groupOf maps a record
+// to its conversation; the key itself never enters the prompt), so it is never
+// longer than the per-record layout.
+func externalContext(docs []domain.MemoryDocument, budget int, order string, groupOf map[string]string) (string, []string, int) {
+	var admitted []externalContextRecord
+	used, omitted := 0, 0
 	for _, doc := range docs {
-		header := map[string]any{"source": fmt.Sprintf("source-%d", len(ids)+1)}
+		header := map[string]any{}
 		if date, ok := doc.Metadata["session_date"]; ok {
 			header["source_time"] = date
 		}
+		// Sized with its admission-order label; a reorder only permutes the same
+		// labels across the admitted set, so the total length is unchanged.
+		header["source"] = fmt.Sprintf("source-%d", len(admitted)+1)
 		raw, _ := json.Marshal(header)
-		text := string(raw) + "\n" + doc.Content + "\n\n"
-		if b.Len()+len(text) > budget {
+		size := len(raw) + len(doc.Content) + 3
+		if used+size > budget {
 			omitted++
 			continue
 		}
-		b.WriteString(text)
-		ids = append(ids, doc.ID)
+		used += size
+		admitted = append(admitted, externalContextRecord{doc: doc, header: header})
+	}
+	if order == externalContextOrderChronological || order == externalContextOrderSessionGrouped {
+		sort.SliceStable(admitted, func(i, j int) bool {
+			ti, iok := externalRecordTime(admitted[i].header)
+			tj, jok := externalRecordTime(admitted[j].header)
+			if iok && jok && !ti.Equal(tj) {
+				return ti.Before(tj)
+			}
+			if iok != jok {
+				return iok
+			}
+			if !iok {
+				return false // untimed records keep retrieval order
+			}
+			// Records from one session share its time; stored IDs carry the
+			// zero-padded position within the session.
+			return admitted[i].doc.ID < admitted[j].doc.ID
+		})
+	}
+	if order == externalContextOrderSessionGrouped {
+		text, ids := externalGroupedContext(admitted, groupOf)
+		return text, ids, omitted
+	}
+	var b strings.Builder
+	ids := make([]string, 0, len(admitted))
+	for i, r := range admitted {
+		r.header["source"] = fmt.Sprintf("source-%d", i+1)
+		raw, _ := json.Marshal(r.header)
+		b.WriteString(string(raw) + "\n" + r.doc.Content + "\n\n")
+		ids = append(ids, r.doc.ID)
 	}
 	return b.String(), ids, omitted
+}
+
+type externalContextRecord struct {
+	doc    domain.MemoryDocument
+	header map[string]any
+}
+
+// externalGroupKey returns the conversation of a record; a record without one is its own group.
+func externalGroupKey(doc domain.MemoryDocument, groupOf map[string]string) string {
+	if key := groupOf[doc.ID]; key != "" {
+		return "group:" + key
+	}
+	return "record:" + doc.ID
+}
+
+// externalGroups keeps the chronological record order and gathers each
+// conversation at the position of its first record.
+func externalGroups(records []externalContextRecord, groupOf map[string]string) [][]externalContextRecord {
+	index := map[string]int{}
+	var groups [][]externalContextRecord
+	for _, r := range records {
+		k := externalGroupKey(r.doc, groupOf)
+		i, ok := index[k]
+		if !ok {
+			i = len(groups)
+			index[k] = i
+			groups = append(groups, nil)
+		}
+		groups[i] = append(groups[i], r)
+	}
+	return groups
+}
+
+func externalGroupedContext(admitted []externalContextRecord, groupOf map[string]string) (string, []string) {
+	var b strings.Builder
+	var ids []string
+	for i, group := range externalGroups(admitted, groupOf) {
+		header := map[string]any{"source": fmt.Sprintf("source-%d", i+1)}
+		if date, ok := group[0].header["source_time"]; ok {
+			header["source_time"] = date
+		}
+		raw, _ := json.Marshal(header)
+		b.WriteString(string(raw) + "\n")
+		for j, r := range group {
+			if j > 0 {
+				// Mark omitted turns between non-adjacent excerpts of one conversation.
+				prev, okPrev := externalRecordPosition(group[j-1].doc.ID)
+				cur, okCur := externalRecordPosition(r.doc.ID)
+				if !okPrev || !okCur || cur != prev+1 {
+					b.WriteString("[...]\n")
+				}
+			}
+			b.WriteString(r.doc.Content + "\n")
+			ids = append(ids, r.doc.ID)
+		}
+		b.WriteString("\n")
+	}
+	return b.String(), ids
+}
+
+// externalRecordPosition reads the zero-padded position suffix of a stored record ID.
+func externalRecordPosition(id string) (int, bool) {
+	i := strings.LastIndex(id, "-")
+	if i < 0 || i == len(id)-1 {
+		return 0, false
+	}
+	n := 0
+	for _, c := range id[i+1:] {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n, true
+}
+
+func externalRecordTime(header map[string]any) (time.Time, bool) {
+	date, ok := header["source_time"].(string)
+	if !ok || strings.TrimSpace(date) == "" {
+		return time.Time{}, false
+	}
+	parsed := longMemEvalTimeOrDefault(date, time.Time{})
+	return parsed, !parsed.IsZero()
+}
+
+// externalEvidenceSessions counts annotated answer sessions with at least one record in ids.
+func externalEvidenceSessions(evidence map[string]struct{}, ids []string, sessionOf map[string]string) int {
+	seen := map[string]bool{}
+	for _, id := range ids {
+		if session := sessionOf[id]; session != "" {
+			if _, ok := evidence[session]; ok {
+				seen[session] = true
+			}
+		}
+	}
+	return len(seen)
 }
 
 // Cache only deterministic embedding computations, not search results, answers
@@ -257,7 +420,7 @@ type externalJob struct {
 // or "" for a policy the external runner does not accept.
 func externalLongMemReaderInstruction(policy string) string {
 	switch policy {
-	case "interpretation", "current_state_interpretation":
+	case "interpretation", "current_state_interpretation", "committed_current_state":
 		return pipelineReaderInstruction(policy)
 	default:
 		return ""
@@ -316,7 +479,7 @@ func TestLiveExternalMemoryBenchmarks(t *testing.T) {
 		t.Fatal(err)
 	}
 	var plan externalPlan
-	if err = json.Unmarshal(raw, &plan); err != nil || plan.JudgeInMemory || plan.ContextBytes <= 0 || plan.TopN <= 0 || plan.Concurrency < 1 || plan.Concurrency > 8 || plan.RerankTimeout < 1 || plan.RerankTimeout > 600 || plan.LongMemMaxTokens <= 0 || plan.ArenaMaxTokens <= 0 || externalLongMemReaderInstruction(plan.ReaderPolicy) == "" || plan.SourcePolicy != "original_full_sessions_and_own_past_question_solution_only" || plan.ArenaAgent != "single_call_no_external_tools" {
+	if err = json.Unmarshal(raw, &plan); err != nil || plan.JudgeInMemory || plan.ContextBytes <= 0 || plan.TopN <= 0 || plan.Concurrency < 1 || plan.Concurrency > 8 || plan.RerankTimeout < 1 || plan.RerankTimeout > 600 || plan.LongMemMaxTokens <= 0 || plan.ArenaMaxTokens <= 0 || externalLongMemReaderInstruction(plan.ReaderPolicy) == "" || plan.SourcePolicy != "original_full_sessions_and_own_past_question_solution_only" || plan.ArenaAgent != "single_call_no_external_tools" || !validExternalRetrieval(plan) {
 		t.Fatal("invalid external benchmark plan", err)
 	}
 	out, revision := os.Getenv("MEMSTATION_EVAL_EXTERNAL_OUT"), os.Getenv("MEMSTATION_EVAL_CODE_REVISION")
@@ -422,7 +585,7 @@ func TestLiveExternalMemoryBenchmarks(t *testing.T) {
 	if err = os.MkdirAll(cache.dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	rerank := PipelineRerankOptions{Model: os.Getenv("RERANK_MODEL"), ModelRevision: os.Getenv("RERANK_MODEL_REVISION"), BaseURL: os.Getenv("RERANK_BASE_URL"), APIKey: os.Getenv("RERANK_API_KEY"), Timeout: time.Duration(plan.RerankTimeout) * time.Second, CandidateSelection: "balanced", CandidateMultiplier: 6, MinCandidates: 20, MaxCandidates: 50}
+	rerank := PipelineRerankOptions{Model: os.Getenv("RERANK_MODEL"), ModelRevision: os.Getenv("RERANK_MODEL_REVISION"), BaseURL: os.Getenv("RERANK_BASE_URL"), APIKey: os.Getenv("RERANK_API_KEY"), Timeout: time.Duration(plan.RerankTimeout) * time.Second, CandidateSelection: "balanced", CandidateMultiplier: plan.RerankMultiplier, MinCandidates: 20, MaxCandidates: plan.RerankMaxCandidates}
 	if _, _, err := domain.ParseRerankModel(rerank.Model); err != nil || rerank.BaseURL == "" || rerank.ModelRevision == "" {
 		t.Fatal("pinned reranker required", err)
 	}
@@ -461,7 +624,7 @@ func TestLiveExternalMemoryBenchmarks(t *testing.T) {
 				}
 				executeExternalJob(ctx, t, job, plan, out, embedding, cache, rerank, reader, judge)
 				for _, a := range job.Answers {
-					if strings.Contains(a.Error, "connect: connection refused") {
+					if externalCircuitOpen(a.Error) {
 						cancel()
 					}
 				}
@@ -505,11 +668,24 @@ func executeExternalJob(ctx context.Context, t *testing.T, job *externalJob, pla
 	}
 	owner := "eval-external-" + pipelineHash(job.ID + job.Mode)[:16]
 	dataset := Dataset{Name: job.Dataset}
+	var positives []string
+	sessionOf := map[string]string{}
 	if job.LongMem != nil && job.Mode == "memory" {
-		dataset.Documents, _ = buildLongMemEvalSessionDocuments(*job.LongMem, owner)
+		var err error
+		dataset.Documents, positives, err = buildLongMemEvalDocuments(*job.LongMem, owner, LongMemEvalOptions{Granularity: LongMemEvalGranularity(plan.Granularity)})
+		if err != nil {
+			job.SetupError = err.Error()
+			for i := range job.Answers {
+				job.Answers[i].Error = "index: " + err.Error()
+			}
+			save()
+			return
+		}
 		for i := range dataset.Documents {
 			doc := &dataset.Documents[i]
 			idx := doc.Metadata["session_index"].(int) - 1
+			sessionOf[doc.ID] = longMemEvalSessionID(*job.LongMem, idx)
+			// Only the session date reaches the index; labels are consulted after packing.
 			doc.Metadata = map[string]any{"session_date": normalizeAnyString(job.LongMem.HaystackDates[idx])}
 		}
 	}
@@ -574,21 +750,22 @@ func executeExternalJob(ctx context.Context, t *testing.T, job *externalJob, pla
 				save()
 				continue
 			}
-			a.Context, a.SourceIDs, a.Omitted = externalContext(found.Result.Memories, plan.ContextBytes)
+			a.Context, a.SourceIDs, a.Omitted = externalContext(found.Result.Memories, plan.ContextBytes, plan.ContextOrder, sessionOf)
 			if job.LongMem != nil && !strings.HasSuffix(job.ID, "_abs") {
-				_, positives := buildLongMemEvalSessionDocuments(*job.LongMem, owner)
 				q := QueryCase{CaseID: job.ID, UserID: owner, Query: a.Question, Positives: positives}
 				results := rankResults(q, found)
 				a.Search = &CaseReport{CaseID: job.ID, UserID: owner, Query: a.Question, TopN: plan.TopN, Variant: memoryservice.SearchVariantFull, Rerank: found.Rerank, Results: results, Metrics: computeCaseMetrics(q, results)}
-				admitted, hits := asSet(a.SourceIDs), 0
-				for _, id := range positives {
-					if _, ok := admitted[id]; ok {
-						hits++
-					}
+				// Evidence availability is measured per answer session for every
+				// granularity: a session counts once any of its records is present.
+				var retrieved []string
+				for _, m := range found.Result.Memories {
+					retrieved = append(retrieved, m.ID)
 				}
-				a.AllSessionsHit = len(a.Search.Metrics.MissingPositiveIDs) == 0 && len(positives) > 0
-				if len(positives) > 0 {
-					a.AdmittedRecall = float64(hits) / float64(len(positives))
+				evidence := longMemEvalStringSet(job.LongMem.AnswerSessionIDs)
+				hit, packed := externalEvidenceSessions(evidence, retrieved, sessionOf), externalEvidenceSessions(evidence, a.SourceIDs, sessionOf)
+				a.AllSessionsHit = len(evidence) > 0 && hit == len(evidence)
+				if len(evidence) > 0 {
+					a.AdmittedRecall = float64(packed) / float64(len(evidence))
 				}
 			}
 		}
@@ -617,10 +794,17 @@ func executeExternalJob(ctx context.Context, t *testing.T, job *externalJob, pla
 		}
 		save()
 		t.Logf("%s %s %d/%d correct=%t judged=%t error=%s", job.ID, job.Mode, i+1, len(job.Answers), a.Correct, a.Judged, a.Error)
-		if errors.Is(ctx.Err(), context.Canceled) || strings.Contains(a.Error, syscall.ECONNREFUSED.Error()) {
+		if errors.Is(ctx.Err(), context.Canceled) || externalCircuitOpen(a.Error) {
 			return
 		}
 	}
+}
+
+// externalCircuitOpen stops scheduling new work when a dependency is down or the
+// provider refuses on quota/rate limits. Untouched rows stay "not executed" so a
+// sealed continuation can run them later; the failed row stays in the denominator.
+func externalCircuitOpen(errText string) bool {
+	return strings.Contains(errText, syscall.ECONNREFUSED.Error()) || strings.Contains(errText, "status=429")
 }
 
 func storeExternalExperience(ctx context.Context, bench *harness, owner, model string, index int, a *externalAnswer) error {

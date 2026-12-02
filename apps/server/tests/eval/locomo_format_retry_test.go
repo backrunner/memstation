@@ -132,6 +132,9 @@ func TestExternalLongMemReaderPolicies(t *testing.T) {
 	if base != pipelineInterpretationInstruction || current == "" || current == base || !strings.HasPrefix(current, base) {
 		t.Fatal("current-state reader must extend the interpretation reader")
 	}
+	if committed := externalLongMemReaderInstruction("committed_current_state"); committed == current || !strings.HasPrefix(committed, current) {
+		t.Fatal("committed reader must extend the current-state reader")
+	}
 	for _, policy := range []string{"", "inference_reasoning", "baseline", "unknown"} {
 		if externalLongMemReaderInstruction(policy) != "" {
 			t.Fatal("external runner accepted an unsupported reader policy", policy)

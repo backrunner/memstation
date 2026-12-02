@@ -210,7 +210,7 @@ func runRetrievalDiagnostic(ctx context.Context, arm retrievalDiagnosticArm, s l
 		row.Error = "retrieval: " + err.Error()
 		return row
 	}
-	contextText, admitted, omitted := externalContext(found.Result.Memories, arm.ContextBytes)
+	contextText, admitted, omitted := externalContext(found.Result.Memories, arm.ContextBytes, externalContextOrderRelevance, nil)
 	row.ContextBytes, row.RecordsPacked, row.RecordsOmitted = len(contextText), len(admitted), omitted
 	// Labels are consulted only now, after packing.
 	evidence := longMemEvalStringSet(s.AnswerSessionIDs)

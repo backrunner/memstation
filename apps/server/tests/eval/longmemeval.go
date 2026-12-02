@@ -431,6 +431,7 @@ func longMemEvalTimeOrDefault(value any, fallback time.Time) time.Time {
 		"2006/01/02",
 		"2006/01/02 15:04:05",
 		"2006/01/02 15:04",
+		"2006/01/02 (Mon) 15:04", // LongMemEval haystack and question dates
 		"Jan 2 2006",
 		"Jan 2, 2006",
 		"January 2 2006",

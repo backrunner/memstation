@@ -35,7 +35,7 @@ func TestExternalContextBudgetKeepsWholeSourcesAndHidesLabels(t *testing.T) {
 		{ID: "dataset-gold-id", Content: strings.Repeat("oversized", 100), Metadata: map[string]any{"has_answer": true, "question_type": "gold-type"}},
 		{ID: "stored-id", Content: "Alice did not visit 北京.", Metadata: map[string]any{"session_date": "2024/01/01", "answer": "SECRET_REFERENCE"}},
 	}
-	text, ids, omitted := externalContext(docs, 160)
+	text, ids, omitted := externalContext(docs, 160, externalContextOrderRelevance, nil)
 	if len(text) > 160 || omitted != 1 || len(ids) != 1 || ids[0] != "stored-id" || !strings.Contains(text, "did not visit 北京") || !strings.Contains(text, "2024/01/01") {
 		t.Fatal("budget, provenance or negation lost", text, ids, omitted)
 	}
@@ -179,7 +179,7 @@ func TestArenaSequentialMemoryNeverReceivesReferenceOrJudgeFeedback(t *testing.T
 		job.Answers = append(job.Answers, externalAnswer{Index: i, Question: q, Reference: task.Answers[i], Error: "not executed"})
 	}
 	cache := &externalFixtureEmbedding{}
-	executeExternalJob(context.Background(), t, job, externalPlan{TopN: 5, ContextBytes: 64000, ArenaMaxTokens: 8192}, t.TempDir(), EmbeddingOptions{Mode: EmbeddingModeProvider, Model: "fixture"}, cache, PipelineRerankOptions{Model: "rerank_compatible:fixture", BaseURL: server.URL, Timeout: time.Second}, reader, judge)
+	executeExternalJob(context.Background(), t, job, externalPlan{Granularity: "session", RerankMaxCandidates: 50, RerankMultiplier: 6, ContextOrder: externalContextOrderRelevance, TopN: 5, ContextBytes: 64000, ArenaMaxTokens: 8192}, t.TempDir(), EmbeddingOptions{Mode: EmbeddingModeProvider, Model: "fixture"}, cache, PipelineRerankOptions{Model: "rerank_compatible:fixture", BaseURL: server.URL, Timeout: time.Second}, reader, judge)
 	if readCalls.Load() != 2 || gradeCalls.Load() != 2 || job.Answers[0].Correct || job.Answers[1].Correct {
 		t.Fatal("wrong chain or grade result", job)
 	}
@@ -237,7 +237,7 @@ func TestExternalLongMemEvalKeepsAbstentionAndGoldOutOfReader(t *testing.T) {
 	s := &longMemEvalSample{QuestionID: "selected_abs", QuestionType: "single-session-user", Question: "What is the missing birthday?", Answer: "REFERENCE_SECRET: not recorded", QuestionDate: "2024/01/03", HaystackSessionIDs: []any{"session-secret-1", "session-secret-2"}, HaystackDates: []any{"2024/01/01", "2024/01/02"}, HaystackSessions: [][]longMemEvalTurn{{{Role: "user", Content: "I went to Paris.", HasAnswer: true}}, {{Role: "assistant", Content: "Welcome back."}}}}
 	for _, mode := range []string{"memory", "none"} {
 		job := &externalJob{ID: s.QuestionID, Dataset: "longmemeval_s", Mode: mode, Type: s.QuestionType, LongMem: s, Answers: []externalAnswer{{Question: s.Question, Reference: normalizeAnyString(s.Answer), Error: "not executed"}}}
-		executeExternalJob(context.Background(), t, job, externalPlan{TopN: 5, ContextBytes: 64000, LongMemMaxTokens: 4096}, t.TempDir(), EmbeddingOptions{Mode: EmbeddingModeProvider, Model: "fixture"}, &externalFixtureEmbedding{}, PipelineRerankOptions{Model: "rerank_compatible:fixture", BaseURL: server.URL, Timeout: time.Second}, reader, judge)
+		executeExternalJob(context.Background(), t, job, externalPlan{Granularity: "session", RerankMaxCandidates: 50, RerankMultiplier: 6, ContextOrder: externalContextOrderRelevance, TopN: 5, ContextBytes: 64000, LongMemMaxTokens: 4096}, t.TempDir(), EmbeddingOptions{Mode: EmbeddingModeProvider, Model: "fixture"}, &externalFixtureEmbedding{}, PipelineRerankOptions{Model: "rerank_compatible:fixture", BaseURL: server.URL, Timeout: time.Second}, reader, judge)
 		a := job.Answers[0]
 		if !a.Judged || !a.Correct || a.Error != "" || (mode == "none" && a.Context != "") || (mode == "memory" && !strings.Contains(a.Context, "Paris")) {
 			t.Fatal("abstention case was omitted or failed", job)
@@ -285,7 +285,7 @@ func TestExternalContinuationPreservesFailuresAndRunsOnlyUnattemptedSteps(t *tes
 	job.Answers[1].Answer, job.Answers[1].Error = "PARTIAL_OUTPUT", "reader: output budget exhausted"
 	job.Answers[2].Error = "attempt interrupted before completion"
 	before := append([]externalAnswer{}, job.Answers[:2]...)
-	executeExternalJob(context.Background(), t, job, externalPlan{TopN: 5, ContextBytes: 64000, ArenaMaxTokens: 8192}, t.TempDir(), EmbeddingOptions{Mode: EmbeddingModeProvider, Model: "fixture"}, &externalFixtureEmbedding{}, PipelineRerankOptions{Model: "rerank_compatible:fixture", BaseURL: server.URL, Timeout: time.Second}, reader, judge)
+	executeExternalJob(context.Background(), t, job, externalPlan{Granularity: "session", RerankMaxCandidates: 50, RerankMultiplier: 6, ContextOrder: externalContextOrderRelevance, TopN: 5, ContextBytes: 64000, ArenaMaxTokens: 8192}, t.TempDir(), EmbeddingOptions{Mode: EmbeddingModeProvider, Model: "fixture"}, &externalFixtureEmbedding{}, PipelineRerankOptions{Model: "rerank_compatible:fixture", BaseURL: server.URL, Timeout: time.Second}, reader, judge)
 	if reads.Load() != 1 || grades.Load() != 1 || !reflect.DeepEqual(before, job.Answers[:2]) || job.Answers[2].Error != "execution interrupted before checkpoint; not retried" || job.Answers[3].Indexed != 1 || !job.Answers[3].Judged || job.Answers[3].Error != "" {
 		t.Fatal("attempted results were retried/changed or state restore failed", job)
 	}
@@ -333,5 +333,106 @@ func TestExternalContinuationRejectsChangedProtocolAndSealedCases(t *testing.T) 
 	}
 	if _, err := loadExternalContinuation(dir, []*externalJob{template()}, manifest); err == nil {
 		t.Fatal("sealed reference does not match source")
+	}
+}
+
+func TestExternalContextChronologicalLayoutKeepsAdmittedSet(t *testing.T) {
+	docs := []domain.MemoryDocument{
+		{ID: "doc-b-round-s2-002-003", Content: "October later round", Metadata: map[string]any{"session_date": "2023/10/09 (Mon) 07:00"}},
+		{ID: "doc-a-round-s1-001-001", Content: strings.Repeat("too large ", 40), Metadata: map[string]any{"session_date": "2023/01/01 (Sun) 08:00"}},
+		{ID: "doc-c-round-s3-003-001", Content: "August record", Metadata: map[string]any{"session_date": "2023/08/16 (Wed) 09:37"}},
+		{ID: "doc-b-round-s2-002-001", Content: "October earlier round", Metadata: map[string]any{"session_date": "2023/10/09 (Mon) 07:00"}},
+	}
+	relevance, relIDs, relOmitted := externalContext(docs, 260, externalContextOrderRelevance, nil)
+	chrono, chronoIDs, chronoOmitted := externalContext(docs, 260, externalContextOrderChronological, nil)
+	if relOmitted != 1 || chronoOmitted != 1 || len(relevance) != len(chrono) {
+		t.Fatal("layout changed admission or length", relOmitted, chronoOmitted, len(relevance), len(chrono))
+	}
+	if !reflect.DeepEqual(relIDs, []string{"doc-b-round-s2-002-003", "doc-c-round-s3-003-001", "doc-b-round-s2-002-001"}) {
+		t.Fatal("relevance order changed", relIDs)
+	}
+	if !reflect.DeepEqual(chronoIDs, []string{"doc-c-round-s3-003-001", "doc-b-round-s2-002-001", "doc-b-round-s2-002-003"}) {
+		t.Fatal("chronological order wrong", chronoIDs)
+	}
+	if !strings.HasPrefix(chrono, `{"source":"source-1","source_time":"2023/08/16 (Wed) 09:37"}`) || strings.Index(chrono, "earlier round") > strings.Index(chrono, "later round") {
+		t.Fatal("labels or record order not renumbered", chrono)
+	}
+	untimed := []domain.MemoryDocument{{ID: "z", Content: "first"}, {ID: "a", Content: "second"}}
+	if _, ids, _ := externalContext(untimed, 1000, externalContextOrderChronological, nil); !reflect.DeepEqual(ids, []string{"z", "a"}) {
+		t.Fatal("untimed records must keep retrieval order", ids)
+	}
+}
+
+func TestExternalPlanRequiresDeclaredRetrieval(t *testing.T) {
+	valid := externalPlan{Granularity: "round", RerankMaxCandidates: 150, RerankMultiplier: 8, ContextOrder: externalContextOrderChronological}
+	if !validExternalRetrieval(valid) {
+		t.Fatal("rejected a declared plan")
+	}
+	for name, mutate := range map[string]func(*externalPlan){
+		"missing granularity": func(p *externalPlan) { p.Granularity = "" },
+		"unknown granularity": func(p *externalPlan) { p.Granularity = "paragraph" },
+		"missing candidates":  func(p *externalPlan) { p.RerankMaxCandidates = 0 },
+		"too many candidates": func(p *externalPlan) { p.RerankMaxCandidates = 301 },
+		"missing multiplier":  func(p *externalPlan) { p.RerankMultiplier = 0 },
+		"missing order":       func(p *externalPlan) { p.ContextOrder = "" },
+		"unknown order":       func(p *externalPlan) { p.ContextOrder = "random" },
+		"unknown grouping":    func(p *externalPlan) { p.ContextOrder = "session" },
+	} {
+		p := valid
+		mutate(&p)
+		if validExternalRetrieval(p) {
+			t.Fatal("accepted", name)
+		}
+	}
+}
+
+func TestExternalCircuitOpensOnQuotaAndRefusal(t *testing.T) {
+	for _, e := range []string{`reader: provider request failed: status=429 body={"error":"limit"}`, "judge: dial tcp 127.0.0.1:1: connect: connection refused"} {
+		if !externalCircuitOpen(e) {
+			t.Fatal("circuit stayed closed", e)
+		}
+	}
+	for _, e := range []string{"", "judge: invalid label", "reader: provider request failed: status=500"} {
+		if externalCircuitOpen(e) {
+			t.Fatal("circuit opened on a row-local failure", e)
+		}
+	}
+}
+
+func TestExternalEvidenceSessionsCountsEachSessionOnce(t *testing.T) {
+	sessionOf := map[string]string{"r1": "s1", "r2": "s1", "r3": "s2", "r4": "s3"}
+	evidence := map[string]struct{}{"s1": {}, "s2": {}}
+	if got := externalEvidenceSessions(evidence, []string{"r1", "r2", "r4", "unknown"}, sessionOf); got != 1 {
+		t.Fatal("rounds of one session counted more than once or non-evidence counted", got)
+	}
+	if got := externalEvidenceSessions(evidence, []string{"r2", "r3"}, sessionOf); got != 2 {
+		t.Fatal(got)
+	}
+}
+
+func TestExternalContextSessionGroupedLayout(t *testing.T) {
+	docs := []domain.MemoryDocument{
+		{ID: "doc-round-s2-002-005", Content: "user: later excerpt", Metadata: map[string]any{"session_date": "2023/10/09 (Mon) 07:00"}},
+		{ID: "doc-round-s1-001-001", Content: "user: August opener", Metadata: map[string]any{"session_date": "2023/08/16 (Wed) 09:37"}},
+		{ID: "doc-round-s2-002-001", Content: "user: first round", Metadata: map[string]any{"session_date": "2023/10/09 (Mon) 07:00"}},
+		{ID: "doc-round-s2-002-002", Content: "user: second round", Metadata: map[string]any{"session_date": "2023/10/09 (Mon) 07:00"}},
+		{ID: "doc-round-s3-003-001", Content: strings.Repeat("too large ", 60), Metadata: map[string]any{"session_date": "2023/01/01 (Sun) 08:00"}},
+	}
+	groupOf := map[string]string{"doc-round-s2-002-005": "answer_secret_s2", "doc-round-s2-002-001": "answer_secret_s2", "doc-round-s2-002-002": "answer_secret_s2", "doc-round-s1-001-001": "s1", "doc-round-s3-003-001": "s3"}
+	chrono, chronoIDs, chronoOmitted := externalContext(docs, 420, externalContextOrderChronological, groupOf)
+	grouped, ids, omitted := externalContext(docs, 420, externalContextOrderSessionGrouped, groupOf)
+	if omitted != chronoOmitted || omitted != 1 || !reflect.DeepEqual(ids, chronoIDs) || len(grouped) > len(chrono) {
+		t.Fatal("grouping changed admission or grew the context", ids, chronoIDs, omitted, len(grouped), len(chrono))
+	}
+	want := `{"source":"source-1","source_time":"2023/08/16 (Wed) 09:37"}` + "\nuser: August opener\n\n" +
+		`{"source":"source-2","source_time":"2023/10/09 (Mon) 07:00"}` + "\nuser: first round\nuser: second round\n[...]\nuser: later excerpt\n\n"
+	if grouped != want {
+		t.Fatalf("grouped layout\n%q\nwant\n%q", grouped, want)
+	}
+	if strings.Contains(grouped, "answer_secret") {
+		t.Fatal("conversation key entered the prompt")
+	}
+	if _, ids, _ := externalContext(docs[:2], 1000, externalContextOrderSessionGrouped, nil); !reflect.DeepEqual(ids, []string{"doc-round-s1-001-001", "doc-round-s2-002-005"}) {
+		t.Fatal("records without a conversation must stay separate", ids)
 	}
 }
