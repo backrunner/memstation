@@ -839,6 +839,7 @@ func newTestRouter(t *testing.T) http.Handler {
 		MaxContextTokens:               8192,
 		MaxInjectionTokens:             2048,
 		RerankModel:                    "cohere:rerank-v3.5",
+		RerankCascadeTopK:              20,
 		RerankCandidateMultiplier:      6,
 		RerankMinCandidates:            20,
 		RerankMaxCandidates:            50,
@@ -935,6 +936,8 @@ func newTestRouter(t *testing.T) http.Handler {
 	engine.SetEntityRecall(processor, time.Second)
 	engine.SetRerankConfig(memoryservice.RerankConfig{
 		Model:               cfg.RerankModel,
+		Stage2Model:         cfg.RerankStage2Model,
+		CascadeTopK:         cfg.RerankCascadeTopK,
 		CandidateMultiplier: cfg.RerankCandidateMultiplier,
 		MinCandidates:       cfg.RerankMinCandidates,
 		MaxCandidates:       cfg.RerankMaxCandidates,
@@ -972,9 +975,11 @@ func newTestRouter(t *testing.T) http.Handler {
 		SetProviderTimeout:    func(time.Duration) {},
 		SetMaxContextTokens:   func(int) {},
 		SetMaxInjectionTokens: func(int) {},
-		SetRerankConfig: func(model string, candidateMultiplier, minCandidates, maxCandidates int) {
+		SetRerankConfig: func(model, stage2Model string, cascadeTopK, candidateMultiplier, minCandidates, maxCandidates int) {
 			engine.SetRerankConfig(memoryservice.RerankConfig{
 				Model:               model,
+				Stage2Model:         stage2Model,
+				CascadeTopK:         cascadeTopK,
 				CandidateMultiplier: candidateMultiplier,
 				MinCandidates:       minCandidates,
 				MaxCandidates:       maxCandidates,

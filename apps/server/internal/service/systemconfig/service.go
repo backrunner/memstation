@@ -25,6 +25,8 @@ type Snapshot struct {
 	MaxContextTokens                    int             `json:"max_context_tokens"`
 	MaxInjectionTokens                  int             `json:"max_injection_tokens"`
 	RerankModel                         string          `json:"rerank_model"`
+	RerankStage2Model                   string          `json:"rerank_stage2_model"`
+	RerankCascadeTopK                   int             `json:"rerank_cascade_top_k"`
 	RerankCandidateMultiplier           int             `json:"rerank_candidate_multiplier"`
 	RerankMinCandidates                 int             `json:"rerank_min_candidates"`
 	RerankMaxCandidates                 int             `json:"rerank_max_candidates"`
@@ -68,7 +70,8 @@ type LiveApplier struct {
 	SetProviderTimeout         func(time.Duration)
 	SetMaxContextTokens        func(int)
 	SetMaxInjectionTokens      func(int)
-	SetRerankConfig            func(model string, candidateMultiplier, minCandidates, maxCandidates int)
+	PrepareRerankConfig        func(ctx context.Context, model, stage2Model string) error
+	SetRerankConfig            func(model, stage2Model string, cascadeTopK, candidateMultiplier, minCandidates, maxCandidates int)
 	SetMemoryRelationRecall    func(maxHops int, decayLambda, decayExponent float64)
 	SetRateLimit               func(rps, burst int)
 	SetCacheTTL                func(time.Duration)
@@ -86,6 +89,8 @@ type Overrides struct {
 	MaxContextTokens                    *int
 	MaxInjectionTokens                  *int
 	RerankModel                         *string
+	RerankStage2Model                   *string
+	RerankCascadeTopK                   *int
 	RerankCandidateMultiplier           *int
 	RerankMinCandidates                 *int
 	RerankMaxCandidates                 *int
@@ -133,6 +138,8 @@ func DefaultsFromConfig(cfg bootstrap.Config) Snapshot {
 		MaxContextTokens:                    cfg.MaxContextTokens,
 		MaxInjectionTokens:                  cfg.MaxInjectionTokens,
 		RerankModel:                         cfg.RerankModel,
+		RerankStage2Model:                   cfg.RerankStage2Model,
+		RerankCascadeTopK:                   cfg.RerankCascadeTopK,
 		RerankCandidateMultiplier:           cfg.RerankCandidateMultiplier,
 		RerankMinCandidates:                 cfg.RerankMinCandidates,
 		RerankMaxCandidates:                 cfg.RerankMaxCandidates,
@@ -241,6 +248,11 @@ func (s *Service) Update(ctx context.Context, fields map[string]any) (map[string
 			return nil, err
 		}
 	}
+	if hooks.PrepareRerankConfig != nil {
+		if err := hooks.PrepareRerankConfig(ctx, desired.RerankModel, desired.RerankStage2Model); err != nil {
+			return nil, err
+		}
+	}
 	if err := s.persistOverrides(ctx, nextOverrides); err != nil {
 		return nil, err
 	}
@@ -283,11 +295,15 @@ func (s *Service) Update(ctx context.Context, fields map[string]any) (map[string
 	if hooks.SetRerankConfig != nil {
 		hooks.SetRerankConfig(
 			desired.RerankModel,
+			desired.RerankStage2Model,
+			desired.RerankCascadeTopK,
 			desired.RerankCandidateMultiplier,
 			desired.RerankMinCandidates,
 			desired.RerankMaxCandidates,
 		)
 		live.RerankModel = desired.RerankModel
+		live.RerankStage2Model = desired.RerankStage2Model
+		live.RerankCascadeTopK = desired.RerankCascadeTopK
 		live.RerankCandidateMultiplier = desired.RerankCandidateMultiplier
 		live.RerankMinCandidates = desired.RerankMinCandidates
 		live.RerankMaxCandidates = desired.RerankMaxCandidates
@@ -345,6 +361,8 @@ func (s Snapshot) AsMap() map[string]any {
 		"max_context_tokens":                      s.MaxContextTokens,
 		"max_injection_tokens":                    s.MaxInjectionTokens,
 		"rerank_model":                            s.RerankModel,
+		"rerank_stage2_model":                     s.RerankStage2Model,
+		"rerank_cascade_top_k":                    s.RerankCascadeTopK,
 		"rerank_candidate_multiplier":             s.RerankCandidateMultiplier,
 		"rerank_min_candidates":                   s.RerankMinCandidates,
 		"rerank_max_candidates":                   s.RerankMaxCandidates,
@@ -382,6 +400,8 @@ func (s Snapshot) ApplyConfig(cfg bootstrap.Config) bootstrap.Config {
 	cfg.MaxContextTokens = s.MaxContextTokens
 	cfg.MaxInjectionTokens = s.MaxInjectionTokens
 	cfg.RerankModel = s.RerankModel
+	cfg.RerankStage2Model = s.RerankStage2Model
+	cfg.RerankCascadeTopK = s.RerankCascadeTopK
 	cfg.RerankCandidateMultiplier = s.RerankCandidateMultiplier
 	cfg.RerankMinCandidates = s.RerankMinCandidates
 	cfg.RerankMaxCandidates = s.RerankMaxCandidates
@@ -446,6 +466,12 @@ func (o Overrides) Apply(defaults Snapshot) Snapshot {
 	}
 	if o.RerankModel != nil {
 		snapshot.RerankModel = *o.RerankModel
+	}
+	if o.RerankStage2Model != nil {
+		snapshot.RerankStage2Model = *o.RerankStage2Model
+	}
+	if o.RerankCascadeTopK != nil {
+		snapshot.RerankCascadeTopK = *o.RerankCascadeTopK
 	}
 	if o.RerankCandidateMultiplier != nil {
 		snapshot.RerankCandidateMultiplier = *o.RerankCandidateMultiplier
@@ -624,7 +650,19 @@ func metadataForOverrides(overrides Overrides) map[string]FieldMeta {
 			ApplyMode:   "live",
 			Source:      sourceFor(overrides.RerankModel != nil),
 			Category:    "memory",
-			Description: "Reranker model reference: cohere:model, jina:model, openrouter:vendor/model or rerank_compatible:model. Leave empty to disable.",
+			Description: "Primary (or Stage-1) reranker model reference: mlx:model, cohere:model, jina:model, openrouter:vendor/model or rerank_compatible:model. Leave empty to disable.",
+		},
+		"rerank_stage2_model": {
+			ApplyMode:   "live",
+			Source:      sourceFor(overrides.RerankStage2Model != nil),
+			Category:    "memory",
+			Description: "Optional Stage-2 refinement reranker model for two-stage cascade reranking. Leave empty for single-stage reranking.",
+		},
+		"rerank_cascade_top_k": {
+			ApplyMode:   "live",
+			Source:      sourceFor(overrides.RerankCascadeTopK != nil),
+			Category:    "memory",
+			Description: "Number of top Stage-1 candidates promoted to Stage-2 refinement when two-stage cascade reranking is enabled.",
 		},
 		"rerank_candidate_multiplier": {
 			ApplyMode:   "live",
@@ -847,6 +885,22 @@ func applyFieldOverrides(base Overrides, fields map[string]any) (Overrides, erro
 				return Overrides{}, err
 			}
 			next.RerankModel = &value
+		case "rerank_stage2_model":
+			if raw == nil {
+				next.RerankStage2Model = nil
+				continue
+			}
+			value := strings.TrimSpace(stringValue(raw))
+			if err := validateRerankModelReference(value); err != nil {
+				return Overrides{}, err
+			}
+			next.RerankStage2Model = &value
+		case "rerank_cascade_top_k":
+			value, err := intOverride(raw)
+			if err != nil {
+				return Overrides{}, err
+			}
+			next.RerankCascadeTopK = value
 		case "rerank_candidate_multiplier":
 			value, err := intOverride(raw)
 			if err != nil {
@@ -1016,6 +1070,9 @@ func applyFieldOverrides(base Overrides, fields map[string]any) (Overrides, erro
 		default:
 			return Overrides{}, fmt.Errorf("unsupported runtime field: %s", key)
 		}
+	}
+	if next.RerankCascadeTopK != nil && (*next.RerankCascadeTopK < 1 || *next.RerankCascadeTopK > 200) {
+		return Overrides{}, errors.New("rerank_cascade_top_k must be between 1 and 200")
 	}
 	if next.RerankCandidateMultiplier != nil && (*next.RerankCandidateMultiplier < 1 || *next.RerankCandidateMultiplier > 16) {
 		return Overrides{}, errors.New("rerank_candidate_multiplier must be between 1 and 16")
@@ -1223,6 +1280,9 @@ func validateSnapshot(snapshot Snapshot) error {
 	default:
 		return fmt.Errorf("multimodal_storage_backend %q is not supported", snapshot.MultimodalStorageBackend)
 	}
+	if snapshot.RerankCascadeTopK < 1 || snapshot.RerankCascadeTopK > 200 {
+		return errors.New("rerank_cascade_top_k must be between 1 and 200")
+	}
 	if snapshot.RerankCandidateMultiplier < 1 || snapshot.RerankCandidateMultiplier > 16 {
 		return errors.New("rerank_candidate_multiplier must be between 1 and 16")
 	}
@@ -1241,7 +1301,16 @@ func validateSnapshot(snapshot Snapshot) error {
 	if snapshot.SessionCookieCrossSite && !snapshot.SessionCookieSecure {
 		return errors.New("session_cookie_secure must be true when session_cookie_cross_site is true")
 	}
-	return validateRerankModelReference(snapshot.RerankModel)
+	if err := validateRerankModelReference(snapshot.RerankModel); err != nil {
+		return err
+	}
+	if err := validateRerankModelReference(snapshot.RerankStage2Model); err != nil {
+		return err
+	}
+	if strings.TrimSpace(snapshot.RerankStage2Model) != "" && strings.TrimSpace(snapshot.RerankModel) == "" {
+		return errors.New("rerank_stage2_model requires rerank_model to be configured")
+	}
+	return nil
 }
 
 func overridesToPersistedMap(overrides Overrides) (map[string]any, error) {
@@ -1275,6 +1344,12 @@ func overridesToPersistedMap(overrides Overrides) (map[string]any, error) {
 	}
 	if value := nullableString(overrides.RerankModel); value != nil {
 		out["rerank_model"] = value
+	}
+	if value := nullableString(overrides.RerankStage2Model); value != nil {
+		out["rerank_stage2_model"] = value
+	}
+	if value := nullableInt(overrides.RerankCascadeTopK); value != nil {
+		out["rerank_cascade_top_k"] = value
 	}
 	if value := nullableInt(overrides.RerankCandidateMultiplier); value != nil {
 		out["rerank_candidate_multiplier"] = value

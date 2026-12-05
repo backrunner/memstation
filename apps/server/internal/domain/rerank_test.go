@@ -9,6 +9,8 @@ func TestParseRerankModelNamespacesAndTags(t *testing.T) {
 		model    string
 	}{
 		{"openrouter:qwen/model:free", ProviderOpenRouter, "qwen/model:free"},
+		{"mlx:mlx-community/Qwen3-Reranker-4B-mxfp8", ProviderMLX, "mlx-community/Qwen3-Reranker-4B-mxfp8"},
+		{"mlx:/models/custom-reranker", ProviderMLX, "/models/custom-reranker"},
 		{"rerank_compatible:owner/model:Q8_0", ProviderRerankCompatible, "owner/model:Q8_0"},
 		{"jina:model", ProviderJina, "model"},
 		{"cohere:custom-model", ProviderCohere, "custom-model"},

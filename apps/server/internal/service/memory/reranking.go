@@ -25,6 +25,11 @@ type RerankDiagnostics struct {
 	Scored           int                        `json:"scored"`
 	Excluded         int                        `json:"excluded"`
 	Selection        string                     `json:"selection,omitempty"`
+	Stage1Model      string                     `json:"stage1_model,omitempty"`
+	Stage2Model      string                     `json:"stage2_model,omitempty"`
+	Stage2Candidates int                        `json:"stage2_candidates,omitempty"`
+	Stage1Millis     float64                    `json:"stage1_millis,omitempty"`
+	Stage2Millis     float64                    `json:"stage2_millis,omitempty"`
 	Millis           float64                    `json:"millis"`
 	Admission        RerankAdmissionDiagnostics `json:"admission"`
 }
@@ -117,44 +122,143 @@ func (e *Engine) rerankCandidates(ctx context.Context, input domain.SearchInput,
 		diagnostic.Reason = "insufficient_candidates"
 		return
 	}
+	diagnostic.Status = "degraded"
+
+	if !cfg.cascadeEnabled() {
+		stageStart := time.Now()
+		results, failReason := e.runRerankStage(ctx, input.UserID, input.Query, cfg.Model, documents, allowed)
+		diagnostic.Stage1Model = cfg.Model
+		diagnostic.Stage1Millis = float64(time.Since(stageStart).Microseconds()) / 1000
+		if failReason != "" {
+			diagnostic.Reason = failReason
+			return
+		}
+		for i, item := range results {
+			scores[item.DocumentID], ranks[item.DocumentID] = item.Score, i+1
+		}
+		diagnostic.Status, diagnostic.Reason, diagnostic.Scored = "applied", "", len(results)
+		diagnostic.ScorePolicy = "relevance_v1"
+		diagnostic.Excluded = len(candidates) - len(results)
+		return
+	}
+
+	// Two-stage cascade: when the candidate pool is already within the Stage-2
+	// promotion budget, skip Stage 1 completely and score directly with Stage 2.
+	diagnostic.Stage1Model = cfg.Model
+	diagnostic.Stage2Model = cfg.Stage2Model
+	promoteK := min(max(cfg.CascadeTopK, input.TopN), len(documents))
+	if len(documents) <= promoteK {
+		s2Start := time.Now()
+		results, failReason := e.runRerankStage(ctx, input.UserID, input.Query, cfg.Stage2Model, documents, allowed)
+		diagnostic.Stage2Candidates = len(documents)
+		diagnostic.Stage2Millis = float64(time.Since(s2Start).Microseconds()) / 1000
+		if failReason != "" {
+			diagnostic.Reason = failReason
+			return
+		}
+		for i, item := range results {
+			scores[item.DocumentID], ranks[item.DocumentID] = item.Score, i+1
+		}
+		diagnostic.Status, diagnostic.Reason, diagnostic.Scored = "applied", "", len(results)
+		diagnostic.ScorePolicy = "relevance_v1"
+		diagnostic.Excluded = len(candidates) - len(results)
+		return
+	}
+
+	// Stage 1: fast broad filter over the full candidate pool.
+	s1Start := time.Now()
+	stage1Results, s1Fail := e.runRerankStage(ctx, input.UserID, input.Query, cfg.Model, documents, allowed)
+	diagnostic.Stage1Millis = float64(time.Since(s1Start).Microseconds()) / 1000
+	if s1Fail != "" {
+		diagnostic.Reason = s1Fail
+		return
+	}
+
+	docByID := make(map[string]domain.RerankDocument, len(documents))
+	for _, d := range documents {
+		docByID[d.ID] = d
+	}
+	stage2Docs := make([]domain.RerankDocument, 0, promoteK)
+	stage2Allowed := make(map[string]bool, promoteK)
+	for _, item := range stage1Results[:promoteK] {
+		if d, ok := docByID[item.DocumentID]; ok {
+			stage2Docs = append(stage2Docs, d)
+			stage2Allowed[d.ID] = true
+		}
+	}
+
+	// Stage 2: precision reranker over the top-K Stage-1 survivors.
+	s2Start := time.Now()
+	stage2Results, s2Fail := e.runRerankStage(ctx, input.UserID, input.Query, cfg.Stage2Model, stage2Docs, stage2Allowed)
+	diagnostic.Stage2Candidates = len(stage2Docs)
+	diagnostic.Stage2Millis = float64(time.Since(s2Start).Microseconds()) / 1000
+	if s2Fail != "" {
+		// Stage 2 failed (e.g., transient cloud outage), retain validated Stage-1
+		// full-pool ordering rather than discarding all reranking signal.
+		for i, item := range stage1Results {
+			scores[item.DocumentID], ranks[item.DocumentID] = item.Score, i+1
+		}
+		diagnostic.Status, diagnostic.Reason, diagnostic.Scored = "applied", "stage2_degraded", len(stage1Results)
+		diagnostic.ScorePolicy = "relevance_v1"
+		diagnostic.Excluded = len(candidates) - len(stage1Results)
+		return
+	}
+
+	// Top-K survivors keep pure Stage-2 scores & ordering. Tail documents remain
+	// strictly below the lowest Stage-2 score so Top-K ordering is 100% Stage-2.
+	minStage2 := stage2Results[len(stage2Results)-1].Score
+	tailCap := min(minStage2*0.5, 0.01)
+	if tailCap < 0 {
+		tailCap = 0
+	}
+	rank := 1
+	for _, item := range stage2Results {
+		scores[item.DocumentID], ranks[item.DocumentID] = item.Score, rank
+		rank++
+	}
+	for _, item := range stage1Results[promoteK:] {
+		tailScore := item.Score * tailCap
+		if tailScore > tailCap {
+			tailScore = tailCap
+		}
+		scores[item.DocumentID], ranks[item.DocumentID] = tailScore, rank
+		rank++
+	}
+	diagnostic.Status, diagnostic.Reason, diagnostic.Scored = "applied", "", len(scores)
+	diagnostic.ScorePolicy = "relevance_v1"
+	diagnostic.Excluded = len(candidates) - len(scores)
+	return
+}
+
+func (e *Engine) runRerankStage(ctx context.Context, userID, query, model string, documents []domain.RerankDocument, allowed map[string]bool) ([]domain.RerankResult, string) {
 	results, err := e.reranker.Rerank(ctx, domain.RerankInput{
-		UserID: input.UserID, Query: input.Query, Model: cfg.Model,
+		UserID: userID, Query: query, Model: model,
 		TopN: len(documents), Documents: documents,
 	})
-	diagnostic.Status = "degraded"
 	if err != nil {
-		diagnostic.Reason = "provider_error"
-		return
+		return nil, "provider_error"
 	}
 	// The engine requests every submitted document. Applying a partial batch
 	// mixes reranked and unranked candidates without a common score scale.
 	if len(results) != len(documents) {
-		diagnostic.Reason = "incomplete_response"
-		return
+		return nil, "incomplete_response"
 	}
-	seen := map[string]bool{}
+	seen := make(map[string]bool, len(results))
 	for _, item := range results {
 		if !allowed[item.DocumentID] || seen[item.DocumentID] || math.IsNaN(item.Score) || math.IsInf(item.Score, 0) || item.Score < 0 || item.Score > 1 {
-			diagnostic.Reason = "invalid_response"
-			return
+			return nil, "invalid_response"
 		}
 		seen[item.DocumentID] = true
 	}
 	// Work on our own slice: implementations may cache or reuse their results.
-	results = append([]domain.RerankResult(nil), results...)
-	sort.Slice(results, func(i, j int) bool {
-		if results[i].Score == results[j].Score {
-			return results[i].DocumentID < results[j].DocumentID
+	sorted := append([]domain.RerankResult(nil), results...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Score == sorted[j].Score {
+			return sorted[i].DocumentID < sorted[j].DocumentID
 		}
-		return results[i].Score > results[j].Score
+		return sorted[i].Score > sorted[j].Score
 	})
-	for i, item := range results {
-		scores[item.DocumentID], ranks[item.DocumentID] = item.Score, i+1
-	}
-	diagnostic.Status, diagnostic.Reason, diagnostic.Scored = "applied", "", len(results)
-	diagnostic.ScorePolicy = "relevance_v1"
-	diagnostic.Excluded = len(candidates) - len(results)
-	return
+	return sorted, ""
 }
 
 func describeRerankAdmission(candidates []searchCandidate, submitted map[string]bool) RerankAdmissionDiagnostics {

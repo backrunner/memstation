@@ -16,6 +16,7 @@ type ProviderAdapter interface {
 
 type EmbeddingClient interface {
 	Embed(ctx context.Context, input domain.EmbeddingInput) (domain.EmbeddingResult, error)
+	EmbedBatch(ctx context.Context, inputs []domain.EmbeddingInput) ([]domain.EmbeddingResult, error)
 }
 
 type Reranker interface {
@@ -25,6 +26,7 @@ type Reranker interface {
 type VectorStore interface {
 	Search(ctx context.Context, input domain.VectorSearchInput) ([]domain.VectorSearchResult, error)
 	Upsert(ctx context.Context, input domain.VectorUpsertRequest) error
+	UpsertBatch(ctx context.Context, inputs []domain.VectorUpsertRequest) error
 	DeleteByNode(ctx context.Context, input domain.VectorDeleteRequest) error
 	Health(ctx context.Context) error
 	ReindexVersion(ctx context.Context, version int) error

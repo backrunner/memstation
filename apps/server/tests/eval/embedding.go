@@ -124,6 +124,17 @@ func (c embeddingClientWithDefaultModel) Embed(ctx context.Context, input domain
 	return c.delegate.Embed(ctx, input)
 }
 
+func (c embeddingClientWithDefaultModel) EmbedBatch(ctx context.Context, inputs []domain.EmbeddingInput) ([]domain.EmbeddingResult, error) {
+	cloned := make([]domain.EmbeddingInput, len(inputs))
+	for i, input := range inputs {
+		if strings.TrimSpace(input.Model) == "" {
+			input.Model = c.defaultModel
+		}
+		cloned[i] = input
+	}
+	return c.delegate.EmbedBatch(ctx, cloned)
+}
+
 func firstNonEmptyLiteral(values ...string) string {
 	for _, value := range values {
 		if strings.TrimSpace(value) != "" {

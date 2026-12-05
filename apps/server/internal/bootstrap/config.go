@@ -12,6 +12,7 @@ import (
 	"memstation/apps/server/internal/domain"
 	"memstation/apps/server/internal/modelcap"
 	"memstation/apps/server/internal/service/processing"
+	"memstation/apps/server/internal/service/rerank/localruntime"
 )
 
 const (
@@ -52,6 +53,9 @@ type Config struct {
 	SummaryModel                     string
 	AnalysisModel                    string
 	EmbeddingModel                   string
+	EmbeddingDimensions              int
+	MLXLocalURL                      string
+	MLXLocalAPIKey                   string
 	ConversationTimeout              time.Duration
 	MaxContextTokens                 int
 	MaxInjectionTokens               int
@@ -87,9 +91,12 @@ type Config struct {
 	RerankAPIKey                     string
 	RerankBaseURL                    string
 	RerankModel                      string
+	RerankStage2Model                string
+	RerankCascadeTopK                int
 	RerankCandidateMultiplier        int
 	RerankMinCandidates              int
 	RerankMaxCandidates              int
+	RerankLocalRuntime               localruntime.Config
 	ProviderTimeout                  time.Duration
 	KeyMemoryWriteKeys               []string
 	KeyMemoryAutoKeys                []string
@@ -164,6 +171,10 @@ func LoadConfig() (Config, error) {
 	bind("summary_model", "SUMMARY_MODEL")
 	bind("analysis_model", "ANALYSIS_MODEL")
 	bind("embedding_model", "EMBEDDING_MODEL")
+	bind("embedding_dimensions", "MEMSTATION_EMBEDDING_DIMENSIONS")
+	bind("embedding_local_model", "MEMSTATION_EMBEDDING_LOCAL_MODEL")
+	bind("mlx_local_url", "MEMSTATION_MLX_LOCAL_URL")
+	bind("mlx_local_api_key", "MEMSTATION_MLX_LOCAL_API_KEY")
 	bind("conversation_timeout_minutes", "CONVERSATION_TIMEOUT_MINUTES")
 	bind("max_context_tokens", "MAX_CONTEXT_TOKENS")
 	bind("max_injection_tokens", "MAX_INJECTION_TOKENS")
@@ -209,9 +220,27 @@ func LoadConfig() (Config, error) {
 	bind("rerank_api_key", "MEMSTATION_RERANK_API_KEY")
 	bind("rerank_base_url", "MEMSTATION_RERANK_BASE_URL")
 	bind("rerank_model", "MEMSTATION_RERANK_MODEL")
+	bind("rerank_stage2_model", "MEMSTATION_RERANK_STAGE2_MODEL")
+	bind("rerank_cascade_top_k", "MEMSTATION_RERANK_CASCADE_TOP_K")
 	bind("rerank_candidate_multiplier", "MEMSTATION_RERANK_CANDIDATE_MULTIPLIER")
 	bind("rerank_min_candidates", "MEMSTATION_RERANK_MIN_CANDIDATES")
 	bind("rerank_max_candidates", "MEMSTATION_RERANK_MAX_CANDIDATES")
+	bind("rerank_local_runtime", "MEMSTATION_RERANK_LOCAL_RUNTIME")
+	bind("rerank_local_model", "MEMSTATION_RERANK_LOCAL_MODEL")
+	bind("rerank_local_alias", "MEMSTATION_RERANK_LOCAL_ALIAS")
+	bind("rerank_local_python", "MEMSTATION_RERANK_LOCAL_PYTHON")
+	bind("rerank_local_llama_bin", "MEMSTATION_RERANK_LOCAL_LLAMA_BIN")
+	bind("rerank_local_port", "MEMSTATION_RERANK_LOCAL_PORT")
+	bind("rerank_local_max_batch_docs", "MEMSTATION_RERANK_LOCAL_MAX_BATCH_DOCS")
+	bind("rerank_local_max_batch_tokens", "MEMSTATION_RERANK_LOCAL_MAX_BATCH_TOKENS")
+	bind("rerank_local_max_doc_tokens", "MEMSTATION_RERANK_LOCAL_MAX_DOC_TOKENS")
+	bind("rerank_local_cache_limit_mb", "MEMSTATION_RERANK_LOCAL_CACHE_LIMIT_MB")
+	bind("rerank_local_parallel", "MEMSTATION_RERANK_LOCAL_PARALLEL")
+	bind("rerank_local_context", "MEMSTATION_RERANK_LOCAL_CONTEXT")
+	bind("rerank_local_batch_size", "MEMSTATION_RERANK_LOCAL_BATCH_SIZE")
+	bind("rerank_local_ubatch_size", "MEMSTATION_RERANK_LOCAL_UBATCH_SIZE")
+	bind("rerank_local_startup_timeout_seconds", "MEMSTATION_RERANK_LOCAL_STARTUP_TIMEOUT_SECONDS")
+	bind("rerank_local_disable_prefix_cache", "MEMSTATION_RERANK_LOCAL_DISABLE_PREFIX_CACHE")
 	bind("provider_timeout_seconds", "MEMSTATION_PROVIDER_TIMEOUT_SECONDS")
 	bind("key_memory_write_keys", "MEMSTATION_KEY_MEMORY_WRITE_KEYS")
 	bind("key_memory_auto_keys", "MEMSTATION_KEY_MEMORY_AUTO_KEYS")
@@ -280,9 +309,26 @@ func LoadConfig() (Config, error) {
 	setDefault("openrouter_base_url", "https://openrouter.ai/api/v1")
 	setDefault("jina_base_url", "https://api.jina.ai/v1")
 	setDefault("embedding_base_url", "https://api.openai.com/v1")
+	setDefault("embedding_dimensions", 0)
+	setDefault("rerank_cascade_top_k", 20)
 	setDefault("rerank_candidate_multiplier", 6)
 	setDefault("rerank_min_candidates", 20)
 	setDefault("rerank_max_candidates", 50)
+	localRerankDefaults := localruntime.DefaultConfig()
+	setDefault("rerank_local_runtime", localRerankDefaults.Mode)
+	setDefault("rerank_local_alias", localRerankDefaults.Alias)
+	setDefault("rerank_local_llama_bin", localRerankDefaults.LlamaBin)
+	setDefault("rerank_local_port", localRerankDefaults.Port)
+	setDefault("rerank_local_max_batch_docs", localRerankDefaults.MaxBatchDocs)
+	setDefault("rerank_local_max_batch_tokens", localRerankDefaults.MaxBatchTokens)
+	setDefault("rerank_local_max_doc_tokens", localRerankDefaults.MaxDocTokens)
+	setDefault("rerank_local_cache_limit_mb", localRerankDefaults.CacheLimitMB)
+	setDefault("rerank_local_parallel", localRerankDefaults.Parallel)
+	setDefault("rerank_local_context", localRerankDefaults.ContextSize)
+	setDefault("rerank_local_batch_size", localRerankDefaults.BatchSize)
+	setDefault("rerank_local_ubatch_size", localRerankDefaults.UBatchSize)
+	setDefault("rerank_local_startup_timeout_seconds", int(localRerankDefaults.StartupTimeout/time.Second))
+	setDefault("rerank_local_disable_prefix_cache", false)
 	setDefault("provider_timeout_seconds", 60)
 	setDefault("key_memory_write_keys", "recent_conversation")
 	setDefault("key_memory_auto_keys", "identity,preferences,projects")
@@ -333,6 +379,9 @@ func LoadConfig() (Config, error) {
 		SummaryModel:                     v.GetString("summary_model"),
 		AnalysisModel:                    v.GetString("analysis_model"),
 		EmbeddingModel:                   v.GetString("embedding_model"),
+		EmbeddingDimensions:              v.GetInt("embedding_dimensions"),
+		MLXLocalURL:                      strings.TrimSpace(v.GetString("mlx_local_url")),
+		MLXLocalAPIKey:                   strings.TrimSpace(v.GetString("mlx_local_api_key")),
 		ConversationTimeout:              time.Duration(v.GetInt("conversation_timeout_minutes")) * time.Minute,
 		MaxContextTokens:                 v.GetInt("max_context_tokens"),
 		MaxInjectionTokens:               v.GetInt("max_injection_tokens"),
@@ -379,25 +428,48 @@ func LoadConfig() (Config, error) {
 		RerankAPIKey:                     v.GetString("rerank_api_key"),
 		RerankBaseURL:                    v.GetString("rerank_base_url"),
 		RerankModel:                      strings.TrimSpace(v.GetString("rerank_model")),
+		RerankStage2Model:                strings.TrimSpace(v.GetString("rerank_stage2_model")),
+		RerankCascadeTopK:                v.GetInt("rerank_cascade_top_k"),
 		RerankCandidateMultiplier:        v.GetInt("rerank_candidate_multiplier"),
 		RerankMinCandidates:              v.GetInt("rerank_min_candidates"),
 		RerankMaxCandidates:              v.GetInt("rerank_max_candidates"),
-		ProviderTimeout:                  time.Duration(v.GetInt("provider_timeout_seconds")) * time.Second,
-		KeyMemoryWriteKeys:               csvList(v.GetString("key_memory_write_keys")),
-		SemanticEpisodesEnabled:          v.GetBool("semantic_episodes_enabled"),
-		MemoryReasoningEffort:            strings.TrimSpace(v.GetString("memory_reasoning_effort")),
-		MemoryMinOutputTokens:            v.GetInt("memory_min_output_tokens"),
-		MemoryMaxOutputTokens:            v.GetInt("memory_max_output_tokens"),
-		MemoryLLMTimeout:                 time.Duration(v.GetInt("memory_llm_timeout_seconds")) * time.Second,
-		KeyMemoryAutoKeys:                csvList(v.GetString("key_memory_auto_keys")),
-		RateLimitRPS:                     v.GetInt("rate_limit_rps"),
-		RateLimitBurst:                   v.GetInt("rate_limit_burst"),
-		OTLPHTTPEndpoint:                 v.GetString("otlp_http_endpoint"),
-		LogLevel:                         v.GetString("log_level"),
-		CORSAllowedOrigins:               csvList(v.GetString("cors_allowed_origins")),
-		SessionCookieSecure:              v.GetBool("session_cookie_secure"),
-		SessionCookieCrossSite:           v.GetBool("session_cookie_cross_site"),
-		CacheTTL:                         time.Duration(v.GetInt("cache_ttl_seconds")) * time.Second,
+		RerankLocalRuntime: localruntime.Config{
+			Mode:            strings.TrimSpace(v.GetString("rerank_local_runtime")),
+			Model:           strings.TrimSpace(v.GetString("rerank_local_model")),
+			EmbedModel:      strings.TrimSpace(v.GetString("embedding_local_model")),
+			EmbedDimensions: v.GetInt("embedding_dimensions"),
+			Alias:           strings.TrimSpace(v.GetString("rerank_local_alias")),
+			PythonBin:       strings.TrimSpace(v.GetString("rerank_local_python")),
+			LlamaBin:        strings.TrimSpace(v.GetString("rerank_local_llama_bin")),
+			Port:            v.GetInt("rerank_local_port"),
+			APIKey:          strings.TrimSpace(v.GetString("rerank_api_key")),
+			MaxBatchDocs:    v.GetInt("rerank_local_max_batch_docs"),
+			MaxBatchTokens:  v.GetInt("rerank_local_max_batch_tokens"),
+			MaxDocTokens:    v.GetInt("rerank_local_max_doc_tokens"),
+			CacheLimitMB:    v.GetInt("rerank_local_cache_limit_mb"),
+			Parallel:        v.GetInt("rerank_local_parallel"),
+			ContextSize:     v.GetInt("rerank_local_context"),
+			BatchSize:       v.GetInt("rerank_local_batch_size"),
+			UBatchSize:      v.GetInt("rerank_local_ubatch_size"),
+			StartupTimeout:  time.Duration(v.GetInt("rerank_local_startup_timeout_seconds")) * time.Second,
+			DisablePrefix:   v.GetBool("rerank_local_disable_prefix_cache"),
+		},
+		ProviderTimeout:         time.Duration(v.GetInt("provider_timeout_seconds")) * time.Second,
+		KeyMemoryWriteKeys:      csvList(v.GetString("key_memory_write_keys")),
+		SemanticEpisodesEnabled: v.GetBool("semantic_episodes_enabled"),
+		MemoryReasoningEffort:   strings.TrimSpace(v.GetString("memory_reasoning_effort")),
+		MemoryMinOutputTokens:   v.GetInt("memory_min_output_tokens"),
+		MemoryMaxOutputTokens:   v.GetInt("memory_max_output_tokens"),
+		MemoryLLMTimeout:        time.Duration(v.GetInt("memory_llm_timeout_seconds")) * time.Second,
+		KeyMemoryAutoKeys:       csvList(v.GetString("key_memory_auto_keys")),
+		RateLimitRPS:            v.GetInt("rate_limit_rps"),
+		RateLimitBurst:          v.GetInt("rate_limit_burst"),
+		OTLPHTTPEndpoint:        v.GetString("otlp_http_endpoint"),
+		LogLevel:                v.GetString("log_level"),
+		CORSAllowedOrigins:      csvList(v.GetString("cors_allowed_origins")),
+		SessionCookieSecure:     v.GetBool("session_cookie_secure"),
+		SessionCookieCrossSite:  v.GetBool("session_cookie_cross_site"),
+		CacheTTL:                time.Duration(v.GetInt("cache_ttl_seconds")) * time.Second,
 		Multimodal: MultimodalConfig{
 			Enabled:                   v.GetBool("multimodal_enabled"),
 			StorageBackend:            v.GetString("multimodal_storage_backend"),
@@ -415,6 +487,17 @@ func LoadConfig() (Config, error) {
 	}
 	if err := cfg.MemoryProcessing.Validate(); err != nil {
 		return Config{}, err
+	}
+	if err := cfg.RerankLocalRuntime.Validate(); err != nil {
+		return Config{}, err
+	}
+	if cfg.RerankStage2Model != "" {
+		if _, _, err := domain.ParseRerankModel(cfg.RerankStage2Model); err != nil {
+			return Config{}, fmt.Errorf("invalid MEMSTATION_RERANK_STAGE2_MODEL: %w", err)
+		}
+	}
+	if cfg.RerankCascadeTopK < 1 || cfg.RerankCascadeTopK > 200 {
+		return Config{}, errors.New("MEMSTATION_RERANK_CASCADE_TOP_K must be between 1 and 200")
 	}
 	if cfg.MemoryMinOutputTokens < 1 || cfg.MemoryMaxOutputTokens < cfg.MemoryMinOutputTokens || cfg.MemoryMaxOutputTokens > 262144 || cfg.MemoryLLMTimeout <= 0 || cfg.MemoryLLMTimeout > time.Hour {
 		return Config{}, errors.New("invalid memory LLM token limits or timeout")

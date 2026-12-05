@@ -61,6 +61,14 @@ func (e *ProviderHTTPError) Error() string {
 	return fmt.Sprintf("provider request failed: status=%d body=%s", e.StatusCode, sanitizeProviderErrorBody(e.Body))
 }
 
+func NewHTTPClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 128
+	transport.MaxIdleConnsPerHost = 64
+	transport.IdleConnTimeout = 90 * time.Second
+	return &http.Client{Transport: transport}
+}
+
 func DoJSONRequest(ctx context.Context, client *http.Client, providerName domain.Provider, method, endpoint string, headers map[string]string, payload any) ([]byte, int, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {

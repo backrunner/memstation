@@ -95,6 +95,16 @@ func (c *observedEmbeddingClient) Embed(ctx context.Context, input domain.Embedd
 	return result, err
 }
 
+func (c *observedEmbeddingClient) EmbedBatch(ctx context.Context, inputs []domain.EmbeddingInput) ([]domain.EmbeddingResult, error) {
+	results, err := c.EmbeddingClient.EmbedBatch(ctx, inputs)
+	if err != nil {
+		c.mu.Lock()
+		c.err = err
+		c.mu.Unlock()
+	}
+	return results, err
+}
+
 func (h *harness) embeddingError() error {
 	if h.observed == nil {
 		return nil

@@ -12,7 +12,7 @@ func ParseRerankModel(value string) (Provider, string, error) {
 	prefix, model, ok := strings.Cut(value, ":")
 	provider := NormalizeProvider(prefix)
 	if !ok || !slices.Contains(RerankProviders(), provider) {
-		return "", "", errors.New("rerank model must use a supported provider prefix: cohere, jina, openrouter or rerank_compatible")
+		return "", "", errors.New("rerank model must use a supported provider prefix: cohere, jina, openrouter, mlx or rerank_compatible")
 	}
 	model = strings.TrimSpace(model)
 	if model == "" {

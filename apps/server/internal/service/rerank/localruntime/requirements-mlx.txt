@@ -1,0 +1,8 @@
+# Pinned stable versions for the managed Apple Silicon MLX reranker worker.
+# Install with:
+#   uv venv --python 3.13 .artifacts/mlx-rerank-venv
+#   uv pip install --python .artifacts/mlx-rerank-venv/bin/python -r apps/server/internal/service/rerank/localruntime/requirements-mlx.txt
+mlx==0.32.5
+mlx-lm==0.32.2
+starlette==1.10.0
+uvicorn==0.55.0

@@ -58,6 +58,7 @@ import (
 	"memstation/apps/server/internal/service/processing"
 	providerconfigservice "memstation/apps/server/internal/service/providerconfig"
 	rerankservice "memstation/apps/server/internal/service/rerank"
+	reranklocalruntime "memstation/apps/server/internal/service/rerank/localruntime"
 	settingsservice "memstation/apps/server/internal/service/settings"
 	systemconfigservice "memstation/apps/server/internal/service/systemconfig"
 	usageservice "memstation/apps/server/internal/service/usage"
@@ -105,10 +106,15 @@ type Container struct {
 	Scheduler     *worker.Scheduler
 	WorkerMux     *asynq.ServeMux
 	AsynqOpt      *asynq.RedisClientOpt
+	LocalReranker *reranklocalruntime.Manager
 	cleanup       []func(context.Context) error
 }
 
-func buildContainer(ctx context.Context) (*Container, error) {
+type containerOptions struct {
+	manageLocalRerank bool
+}
+
+func buildContainer(ctx context.Context, opts containerOptions) (_ *Container, retErr error) {
 	cfg, err := bootstrap.LoadConfig()
 	if err != nil {
 		return nil, err
@@ -123,6 +129,11 @@ func buildContainer(ctx context.Context) (*Container, error) {
 	}
 
 	cleanup := []func(context.Context) error{shutdownTelemetry}
+	defer func() {
+		if retErr != nil {
+			shutdownAll(context.Background(), cleanup)
+		}
+	}()
 	health := observability.NewRegistry()
 
 	encryptor, err := security.NewAESGCMEncryptor(cfg.MasterKey)
@@ -174,6 +185,46 @@ func buildContainer(ctx context.Context) (*Container, error) {
 		cfg.AnalysisModel = "openai_compatible:" + cfg.MemoryBrokerAnalysisAlias
 		cfg.EmbeddingModel = "openai_compatible:" + cfg.MemoryBrokerEmbeddingAlias
 		cfg.RerankModel = "rerank_compatible:" + cfg.MemoryBrokerRerankAlias
+	}
+
+	mlxStateFile := reranklocalruntime.DefaultStateFilePath(cfg.RuntimeStatePath)
+	var localReranker *reranklocalruntime.Manager
+	if opts.manageLocalRerank && cfg.MemoryAIBackend != "broker" && cfg.MLXLocalURL == "" {
+		localCfg := cfg.RerankLocalRuntime
+		localCfg.StateFile = mlxStateFile
+		localReranker = reranklocalruntime.NewManager(localCfg, logger)
+		cleanup = append(cleanup, localReranker.Close)
+		health.Add("local_reranker", observability.CheckFunc(localReranker.Health))
+		mlxModels, mlxErr := collectMLXRerankModels(cfg.RerankModel, cfg.RerankStage2Model)
+		if mlxErr != nil {
+			return nil, mlxErr
+		}
+		mlxEmbedModel, embedErr := extractMLXEmbeddingModel(cfg.EmbeddingModel, localCfg.EmbedModel)
+		if embedErr != nil {
+			return nil, embedErr
+		}
+		if len(mlxModels) > 0 || mlxEmbedModel != "" {
+			if err := localReranker.EnsureMLXRuntime(ctx, mlxModels, mlxEmbedModel, cfg.EmbeddingDimensions); err != nil {
+				return nil, err
+			}
+			if strings.TrimSpace(cfg.EmbeddingModel) == "" && mlxEmbedModel != "" {
+				cfg.EmbeddingModel = localReranker.EmbedModelRef()
+			}
+		} else if localCfg.Enabled() {
+			if err := localReranker.Start(ctx); err != nil {
+				return nil, err
+			}
+			if localReranker.Backend() == reranklocalruntime.BackendLlama {
+				cfg.RerankBaseURL = localReranker.Endpoint()
+				cfg.RerankAPIKey = localReranker.APIKey()
+			}
+			if strings.TrimSpace(cfg.RerankModel) == "" {
+				cfg.RerankModel = localReranker.ModelRef()
+			}
+			if strings.TrimSpace(cfg.EmbeddingModel) == "" && localReranker.EmbedModelRef() != "" {
+				cfg.EmbeddingModel = localReranker.EmbedModelRef()
+			}
+		}
 	}
 
 	redisClient, err := bootstrap.OpenRedis(ctx, cfg)
@@ -245,7 +296,14 @@ func buildContainer(ctx context.Context) (*Container, error) {
 	if err := vectorStore.SetBackend(cfg.VectorStoreBackend); err != nil {
 		return nil, err
 	}
-	embeddingClient := embeddingservice.NewService(providerCfg.Resolver(providerconfigservice.ScopeEmbedding), settings, cfg.ProviderTimeout)
+	embeddingResolver := providerCfg.Resolver(providerconfigservice.ScopeEmbedding)
+	if localReranker != nil {
+		embeddingResolver = localReranker.WrapResolver(embeddingResolver)
+	} else {
+		embeddingResolver = reranklocalruntime.NewSharedMLXResolver(embeddingResolver, mlxStateFile, cfg.MLXLocalURL, cfg.MLXLocalAPIKey)
+	}
+	embeddingClient := embeddingservice.NewService(embeddingResolver, settings, cfg.ProviderTimeout)
+	embeddingClient.SetDefaultDimensions(cfg.EmbeddingDimensions)
 	vectorStore.SetEmbedder(embeddingClient)
 	aiLedger := aicallstore.NewAICallRepository(dbHandle)
 	embeddingClient.SetLedger(aiLedger)
@@ -275,7 +333,13 @@ func buildContainer(ctx context.Context) (*Container, error) {
 		HopDecayLambda:   cfg.MemoryRelationHopDecayLambda,
 		HopDecayExponent: cfg.MemoryRelationHopDecayExponent,
 	})
-	reranker := rerankservice.NewService(providerCfg.Resolver(providerconfigservice.ScopeRerank), cfg.RerankModel, cfg.ProviderTimeout)
+	rerankResolver := providerCfg.Resolver(providerconfigservice.ScopeRerank)
+	if localReranker != nil {
+		rerankResolver = localReranker.WrapResolver(rerankResolver)
+	} else if cfg.MLXLocalURL != "" {
+		rerankResolver = reranklocalruntime.NewSharedMLXResolver(rerankResolver, mlxStateFile, cfg.MLXLocalURL, cfg.MLXLocalAPIKey)
+	}
+	reranker := rerankservice.NewService(rerankResolver, cfg.RerankModel, cfg.ProviderTimeout)
 	reranker.SetLedger(aiLedger)
 	reranker.SetProcessingStrategy(cfg.MemoryProcessing.Strategy)
 	memoryEngine.SetReranker(reranker)
@@ -284,6 +348,8 @@ func buildContainer(ctx context.Context) (*Container, error) {
 	}
 	memoryEngine.SetRerankConfig(memoryservice.RerankConfig{
 		Model:               cfg.RerankModel,
+		Stage2Model:         cfg.RerankStage2Model,
+		CascadeTopK:         cfg.RerankCascadeTopK,
 		CandidateMultiplier: cfg.RerankCandidateMultiplier,
 		MinCandidates:       cfg.RerankMinCandidates,
 		MaxCandidates:       cfg.RerankMaxCandidates,
@@ -453,9 +519,27 @@ func buildContainer(ctx context.Context) (*Container, error) {
 		SetMaxInjectionTokens: func(tokens int) {
 			settings.UpdateDefaultMaxInjectionTokens(tokens)
 		},
-		SetRerankConfig: func(model string, candidateMultiplier, minCandidates, maxCandidates int) {
+		PrepareRerankConfig: func(updateCtx context.Context, model, stage2Model string) error {
+			mlxModels, err := collectMLXRerankModels(model, stage2Model)
+			if err != nil {
+				return err
+			}
+			if localReranker == nil {
+				if len(mlxModels) > 0 && cfg.MLXLocalURL == "" {
+					return errors.New("managed local MLX reranker is only available in serve mode")
+				}
+				return nil
+			}
+			if len(mlxModels) > 0 {
+				return localReranker.EnsureMLXModels(updateCtx, mlxModels)
+			}
+			return localReranker.ReleaseMLX(updateCtx)
+		},
+		SetRerankConfig: func(model, stage2Model string, cascadeTopK, candidateMultiplier, minCandidates, maxCandidates int) {
 			memoryEngine.SetRerankConfig(memoryservice.RerankConfig{
 				Model:               model,
+				Stage2Model:         stage2Model,
+				CascadeTopK:         cascadeTopK,
 				CandidateMultiplier: candidateMultiplier,
 				MinCandidates:       minCandidates,
 				MaxCandidates:       maxCandidates,
@@ -547,6 +631,7 @@ func buildContainer(ctx context.Context) (*Container, error) {
 		ConnectionConfig: connectionCfg,
 		SystemConfig:     systemConfig,
 		ProviderConfig:   providerCfg,
+		LocalReranker:    localReranker,
 		Publisher:        publisher,
 		Inspector:        inspector,
 	})
@@ -601,12 +686,13 @@ func buildContainer(ctx context.Context) (*Container, error) {
 		Scheduler:     scheduler,
 		WorkerMux:     workerMux,
 		AsynqOpt:      asynqOpt,
+		LocalReranker: localReranker,
 		cleanup:       cleanup,
 	}, nil
 }
 
 func RunServe(ctx context.Context) error {
-	container, err := buildContainer(ctx)
+	container, err := buildContainer(ctx, containerOptions{manageLocalRerank: true})
 	if err != nil {
 		return err
 	}
@@ -670,7 +756,7 @@ func RunServe(ctx context.Context) error {
 }
 
 func RunWorker(ctx context.Context) error {
-	container, err := buildContainer(ctx)
+	container, err := buildContainer(ctx, containerOptions{})
 	if err != nil {
 		return err
 	}
@@ -698,7 +784,7 @@ func RunWorker(ctx context.Context) error {
 }
 
 func RunScheduler(ctx context.Context) error {
-	container, err := buildContainer(ctx)
+	container, err := buildContainer(ctx, containerOptions{})
 	if err != nil {
 		return err
 	}
@@ -707,7 +793,7 @@ func RunScheduler(ctx context.Context) error {
 }
 
 func RunMigrate(ctx context.Context) error {
-	container, err := buildContainer(ctx)
+	container, err := buildContainer(ctx, containerOptions{})
 	if err != nil {
 		return err
 	}
@@ -724,7 +810,7 @@ func RunMigrate(ctx context.Context) error {
 }
 
 func RunSeed(ctx context.Context) error {
-	container, err := buildContainer(ctx)
+	container, err := buildContainer(ctx, containerOptions{})
 	if err != nil {
 		return err
 	}
@@ -841,7 +927,7 @@ func (w logWriter) Write(p []byte) (int, error) {
 // RunRecoveryCheck applies the latest independently persisted deletion history
 // without seeding users, credentials or configuration.
 func RunRecoveryCheck(ctx context.Context) error {
-	container, err := buildContainer(ctx)
+	container, err := buildContainer(ctx, containerOptions{})
 	if err != nil {
 		return err
 	}
@@ -851,4 +937,43 @@ func RunRecoveryCheck(ctx context.Context) error {
 	}
 	container.Logger.InfoContext(ctx, "memory recovery verified")
 	return nil
+}
+
+func collectMLXRerankModels(models ...string) ([]string, error) {
+	out := make([]string, 0, len(models))
+	seen := make(map[string]struct{}, len(models))
+	for _, raw := range models {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		providerName, modelName, err := domain.ParseRerankModel(trimmed)
+		if err != nil {
+			return nil, err
+		}
+		if providerName != domain.ProviderMLX {
+			continue
+		}
+		if _, exists := seen[modelName]; exists {
+			continue
+		}
+		seen[modelName] = struct{}{}
+		out = append(out, modelName)
+	}
+	return out, nil
+}
+
+func extractMLXEmbeddingModel(configuredModel, localFallback string) (string, error) {
+	trimmed := strings.TrimSpace(configuredModel)
+	if trimmed != "" {
+		providerName, modelName, err := domain.ParseEmbeddingModel(trimmed)
+		if err != nil {
+			return "", err
+		}
+		if providerName == domain.ProviderMLX {
+			return modelName, nil
+		}
+		return "", nil
+	}
+	return strings.TrimSpace(localFallback), nil
 }

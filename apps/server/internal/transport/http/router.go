@@ -38,6 +38,7 @@ import (
 	memorygenservice "memstation/apps/server/internal/service/memorygen"
 	multimodalservice "memstation/apps/server/internal/service/multimodal"
 	providerconfigservice "memstation/apps/server/internal/service/providerconfig"
+	reranklocalruntime "memstation/apps/server/internal/service/rerank/localruntime"
 	settingsservice "memstation/apps/server/internal/service/settings"
 	systemconfigservice "memstation/apps/server/internal/service/systemconfig"
 	usageservice "memstation/apps/server/internal/service/usage"
@@ -74,6 +75,7 @@ type Dependencies struct {
 	ConnectionConfig *connectionconfigservice.Service
 	SystemConfig     *systemconfigservice.Service
 	ProviderConfig   *providerconfigservice.Service
+	LocalReranker    *reranklocalruntime.Manager
 	Publisher        ports.TaskPublisher
 	Inspector        *asynq.Inspector
 }
@@ -195,8 +197,8 @@ func NewRouter(deps Dependencies) http.Handler {
 		r.Delete("/api/admin/memory/keys/{id}", adminMemoryKeyDeleteHandler(deps.Memory, deps.Audit))
 		r.Post("/api/admin/playground/memory-preview", adminMemoryPreviewHandler(deps.Admin))
 		r.Get("/api/admin/stats/tokens", adminTokenStatsHandler(deps.Usage))
-		r.Get("/api/admin/config", adminConfigGetHandler(deps.Config, deps.Settings, deps.ConnectionConfig, deps.SystemConfig, deps.ProviderConfig))
-		r.Put("/api/admin/config", adminConfigPutHandler(deps.Config, deps.Settings, deps.ConnectionConfig, deps.SystemConfig, deps.ProviderConfig, deps.Publisher, deps.Audit))
+		r.Get("/api/admin/config", adminConfigGetHandler(deps.Config, deps.Settings, deps.ConnectionConfig, deps.SystemConfig, deps.ProviderConfig, deps.LocalReranker))
+		r.Put("/api/admin/config", adminConfigPutHandler(deps.Config, deps.Settings, deps.ConnectionConfig, deps.SystemConfig, deps.ProviderConfig, deps.LocalReranker, deps.Publisher, deps.Audit))
 		r.Get("/api/admin/providers/diagnostics", adminProviderDiagnosticsHandler(deps.Config, deps.SystemConfig, deps.ProviderConfig))
 		r.Get("/api/admin/queues", adminQueuesHandler(deps.Inspector))
 		r.Get("/api/admin/tasks", adminTasksHandler(deps.Inspector))
@@ -1622,7 +1624,7 @@ func adminTokenStatsHandler(service *usageservice.Service) http.HandlerFunc {
 	}
 }
 
-func adminConfigGetHandler(cfg bootstrap.Config, settings *settingsservice.Service, connectionConfig *connectionconfigservice.Service, systemConfig *systemconfigservice.Service, providerConfig *providerconfigservice.Service) http.HandlerFunc {
+func adminConfigGetHandler(cfg bootstrap.Config, settings *settingsservice.Service, connectionConfig *connectionconfigservice.Service, systemConfig *systemconfigservice.Service, providerConfig *providerconfigservice.Service, localReranker *reranklocalruntime.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		userID := queryUserID(r)
 		snapshot := map[string]any{}
@@ -1646,6 +1648,9 @@ func adminConfigGetHandler(cfg bootstrap.Config, settings *settingsservice.Servi
 		if connectionConfig != nil {
 			snapshot["database"] = connectionConfig.Snapshot().Database
 		}
+		if localReranker != nil {
+			snapshot["local_rerank"] = localReranker.Status()
+		}
 		for key, value := range runtimeEnvelope(cfg, systemConfig) {
 			snapshot[key] = value
 		}
@@ -1653,7 +1658,7 @@ func adminConfigGetHandler(cfg bootstrap.Config, settings *settingsservice.Servi
 	}
 }
 
-func adminConfigPutHandler(cfg bootstrap.Config, settings *settingsservice.Service, connectionConfig *connectionconfigservice.Service, systemConfig *systemconfigservice.Service, providerConfig *providerconfigservice.Service, publisher ports.TaskPublisher, audit *auditsvc.Service) http.HandlerFunc {
+func adminConfigPutHandler(cfg bootstrap.Config, settings *settingsservice.Service, connectionConfig *connectionconfigservice.Service, systemConfig *systemconfigservice.Service, providerConfig *providerconfigservice.Service, localReranker *reranklocalruntime.Manager, publisher ports.TaskPublisher, audit *auditsvc.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		payload := map[string]any{}
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
@@ -1673,6 +1678,26 @@ func adminConfigPutHandler(cfg bootstrap.Config, settings *settingsservice.Servi
 		}
 
 		snapshot := map[string]any{}
+		if rawEmbed, hasEmbed := settingsPayload["embedding_model"]; hasEmbed && localReranker != nil {
+			embedRef := strings.TrimSpace(fmt.Sprint(rawEmbed))
+			if rawEmbed == nil {
+				embedRef = ""
+			}
+			embedProvider, embedModelName, parseErr := domain.ParseEmbeddingModel(embedRef)
+			if parseErr != nil {
+				writeError(w, http.StatusBadRequest, "invalid_request", parseErr.Error())
+				return
+			}
+			if embedProvider == domain.ProviderMLX {
+				if err := localReranker.EnsureMLXEmbeddingModel(r.Context(), embedModelName, cfg.EmbeddingDimensions); err != nil {
+					writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+					return
+				}
+			} else if err := localReranker.ReleaseMLXEmbedding(r.Context()); err != nil {
+				writeError(w, http.StatusInternalServerError, "config_failed", err.Error())
+				return
+			}
+		}
 		if settings != nil {
 			var err error
 			before, err = settings.SnapshotForUser(r.Context(), userID)
@@ -1760,6 +1785,9 @@ func adminConfigPutHandler(cfg bootstrap.Config, settings *settingsservice.Servi
 			for key, value := range runtimeEnvelope(cfg, systemConfig) {
 				snapshot[key] = value
 			}
+		}
+		if localReranker != nil {
+			snapshot["local_rerank"] = localReranker.Status()
 		}
 		if audit != nil {
 			audit.Record(r.Context(), domain.AuditEvent{

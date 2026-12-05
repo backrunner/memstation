@@ -53,6 +53,18 @@ func (e *externalFixtureEmbedding) Embed(_ context.Context, _ domain.EmbeddingIn
 	return domain.EmbeddingResult{Vector: []float32{1, 0}, Model: "fixture", Dimensions: 2}, nil
 }
 
+func (e *externalFixtureEmbedding) EmbedBatch(ctx context.Context, inputs []domain.EmbeddingInput) ([]domain.EmbeddingResult, error) {
+	out := make([]domain.EmbeddingResult, len(inputs))
+	for i, input := range inputs {
+		res, err := e.Embed(ctx, input)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = res
+	}
+	return out, nil
+}
+
 type externalBlockingReranker struct {
 	entered chan struct{}
 	release chan struct{}

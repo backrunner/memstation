@@ -519,6 +519,8 @@ export interface SystemRuntimeConfig {
   max_context_tokens: number;
   max_injection_tokens: number;
   rerank_model: string;
+  rerank_stage2_model: string;
+  rerank_cascade_top_k: number;
   rerank_candidate_multiplier: number;
   rerank_min_candidates: number;
   rerank_max_candidates: number;
@@ -600,10 +602,28 @@ export interface UpdateUserSettingsResponse {
   memory_rebuild_required?: boolean;
 }
 
+export interface LocalRerankStatus {
+  mlx_supported: boolean;
+  backend?: string;
+  state: 'idle' | 'ready' | 'error' | 'unsupported' | 'stopped' | string;
+  active_model?: string;
+  active_models?: string[];
+  active_embed_model?: string;
+  embed_dimensions?: number;
+  embed_profile?: string;
+  profile?: string;
+  profiles?: Record<string, string>;
+  device?: string;
+  cached_models?: string[];
+  cached_embed_models?: string[];
+  error?: string;
+}
+
 export interface AdminConfigPayload extends Record<string, unknown> {
   providers?: ProviderSummary[];
   provider_sets?: ProviderSetPayload;
   database?: DatabaseConfigSnapshot;
+  local_rerank?: LocalRerankStatus;
   runtime_defaults?: SystemRuntimeConfig;
   runtime?: SystemRuntimeConfig;
   runtime_live?: SystemRuntimeConfig;

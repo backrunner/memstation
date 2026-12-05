@@ -113,12 +113,19 @@ type KeywordMatch struct {
 	Score       float64  `json:"score"`
 }
 
+const (
+	EmbeddingInputQuery    = "query"
+	EmbeddingInputDocument = "document"
+)
+
 type EmbeddingInput struct {
 	GenerationID     string `json:"generation_id"`
 	EmbeddingVersion int    `json:"embedding_version"`
 	UserID           string `json:"user_id"`
 	Text             string `json:"text"`
 	Model            string `json:"model"`
+	InputType        string `json:"input_type,omitempty"`
+	Dimensions       int    `json:"dimensions,omitempty"`
 }
 
 type EmbeddingResult struct {

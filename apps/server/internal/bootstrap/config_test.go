@@ -100,3 +100,31 @@ func TestEntityRecallRequiresConfigurationAndRejectsRemovedSwitch(t *testing.T) 
 		t.Fatalf("mandatory extractor settings missing without error: %v", err)
 	}
 }
+
+func TestLocalRerankRuntimeConfigValidation(t *testing.T) {
+	setTestMemoryEncoderConfig(t)
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("default config failed: %v", err)
+	}
+	if cfg.RerankLocalRuntime.Enabled() {
+		t.Fatalf("local rerank runtime should default to off, got %q", cfg.RerankLocalRuntime.Mode)
+	}
+
+	t.Setenv("MEMSTATION_RERANK_LOCAL_RUNTIME", "auto")
+	if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "MEMSTATION_RERANK_LOCAL_MODEL") {
+		t.Fatalf("expected missing local model error, got %v", err)
+	}
+
+	t.Setenv("MEMSTATION_RERANK_LOCAL_MODEL", "mlx-community/Qwen3-Reranker-4B-mxfp8")
+	t.Setenv("MEMSTATION_RERANK_LOCAL_ALIAS", "qwen3-4b-mlx")
+	t.Setenv("MEMSTATION_RERANK_LOCAL_MAX_BATCH_DOCS", "16")
+	t.Setenv("MEMSTATION_RERANK_LOCAL_PARALLEL", "8")
+	cfg, err = LoadConfig()
+	if err != nil {
+		t.Fatalf("valid local rerank config rejected: %v", err)
+	}
+	if cfg.RerankLocalRuntime.Mode != "auto" || cfg.RerankLocalRuntime.Alias != "qwen3-4b-mlx" || cfg.RerankLocalRuntime.MaxBatchDocs != 16 || cfg.RerankLocalRuntime.Parallel != 8 {
+		t.Fatalf("unexpected local rerank config: %+v", cfg.RerankLocalRuntime)
+	}
+}

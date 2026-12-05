@@ -14,6 +14,7 @@
   import SwitchField from '#lib/components/ui/SwitchField.svelte';
   import TextInputField from '#lib/components/ui/TextInputField.svelte';
   import TextareaField from '#lib/components/ui/TextareaField.svelte';
+  import { parseRerankModel, suggestStage2RerankModel } from '#lib/forms/rerank.ts';
   import { isMimeType, isNonNegativeInteger, isNumberInRange, isOriginValue, isPositiveInteger, isPostgresURL, parseLineList } from '#lib/forms/validation.ts';
   import {
     buildSessionDraftKey,
@@ -29,6 +30,7 @@
     AdminConfigPayload,
     DatabaseConfigSnapshot,
     HealthPayload,
+    LocalRerankStatus,
     RuntimeFieldMeta,
     SystemRuntimeConfig
   } from '#lib/types.ts';
@@ -80,7 +82,7 @@
   }
   const vectorStoreItems = [{ value: 'pgvector', label: 'pgvector' }];
   const storageBackendItems = [{ value: 'local', label: 'local' }];
-  const systemDraftVersion = 1;
+  const systemDraftVersion = 2;
 
   let loading = true;
   let saving = false;
@@ -102,6 +104,8 @@
   let runtime = emptyRuntime();
   let runtimeLive = emptyRuntime();
   let runtimeMeta: Record<string, RuntimeFieldMeta> = {};
+  let localRerank: LocalRerankStatus | undefined = undefined;
+  let twoStageRerank = false;
   let corsAllowedOriginsText = '';
   let allowedMimeTypesText = '';
   let fieldErrors: Record<string, string> = {};
@@ -121,6 +125,27 @@
     lastLoadKey = loadKey;
     void loadData();
   }
+  function syncTwoStageRerank(cascadeOn: boolean, stage1On: boolean): void {
+    if (!stage1On) {
+      if (twoStageRerank) {
+        twoStageRerank = false;
+      }
+      if (runtime.rerank_stage2_model !== '') {
+        runtime = { ...runtime, rerank_stage2_model: '' };
+      }
+      return;
+    }
+    if (cascadeOn && !runtime.rerank_stage2_model.trim()) {
+      runtime = { ...runtime, rerank_stage2_model: suggestStage2RerankModel(runtime.rerank_model, localRerank) };
+      return;
+    }
+    if (!cascadeOn && runtime.rerank_stage2_model !== '') {
+      runtime = { ...runtime, rerank_stage2_model: '' };
+    }
+  }
+
+  $: stage1RerankEnabled = parseRerankModel(runtime.rerank_model).provider !== 'disabled';
+  $: syncTwoStageRerank(twoStageRerank, stage1RerankEnabled);
   $: currentDraft = {
     runtime: normalizeRuntime(runtime),
     databaseInput,
@@ -164,6 +189,8 @@
       max_context_tokens: 8192,
       max_injection_tokens: 2048,
       rerank_model: '',
+      rerank_stage2_model: '',
+      rerank_cascade_top_k: 20,
       rerank_candidate_multiplier: 6,
       rerank_min_candidates: 20,
       rerank_max_candidates: 50,
@@ -221,6 +248,7 @@
       return;
     }
     runtime = normalizeRuntime(draft.runtime);
+    twoStageRerank = Boolean(runtime.rerank_stage2_model.trim());
     databaseInput = draft.databaseInput ?? '';
     corsAllowedOriginsText = draft.corsAllowedOriginsText ?? runtime.cors_allowed_origins.join('\n');
     allowedMimeTypesText = draft.allowedMimeTypesText ?? runtime.multimodal_allowed_mime_types.join('\n');
@@ -238,6 +266,8 @@
       'max_context_tokens',
       'max_injection_tokens',
       'rerank_model',
+      'rerank_stage2_model',
+      'rerank_cascade_top_k',
       'rerank_candidate_multiplier',
       'rerank_min_candidates',
       'rerank_max_candidates',
@@ -277,6 +307,8 @@
       max_context_tokens: Number(runtimeValue.max_context_tokens ?? 8192),
       max_injection_tokens: Number(runtimeValue.max_injection_tokens ?? 2048),
       rerank_model: String(runtimeValue.rerank_model ?? ''),
+      rerank_stage2_model: String(runtimeValue.rerank_stage2_model ?? ''),
+      rerank_cascade_top_k: Number(runtimeValue.rerank_cascade_top_k ?? 20),
       rerank_candidate_multiplier: Number(runtimeValue.rerank_candidate_multiplier ?? 6),
       rerank_min_candidates: Number(runtimeValue.rerank_min_candidates ?? 20),
       rerank_max_candidates: Number(runtimeValue.rerank_max_candidates ?? 50),
@@ -327,6 +359,8 @@
     runtime = normalizeRuntime(payload.runtime);
     runtimeLive = normalizeRuntime(payload.runtime_live ?? payload.runtime);
     runtimeMeta = payload.runtime_meta ?? {};
+    localRerank = payload.local_rerank;
+    twoStageRerank = Boolean(runtime.rerank_stage2_model.trim());
     corsAllowedOriginsText = runtime.cors_allowed_origins.join('\n');
     allowedMimeTypesText = runtime.multimodal_allowed_mime_types.join('\n');
     fieldErrors = {};
@@ -410,6 +444,9 @@
       return;
     }
     runtime = { ...runtime, [key]: runtimeSaved[key] } as SystemRuntimeConfig;
+    if (key === 'rerank_stage2_model' || key === 'rerank_model') {
+      twoStageRerank = Boolean(runtime.rerank_stage2_model.trim());
+    }
   }
 
   async function loadData(): Promise<void> {
@@ -472,6 +509,19 @@
     }
     if (!isPositiveInteger(runtime.max_injection_tokens)) {
       nextErrors['runtime.max_injection_tokens'] = 'Use a positive integer.';
+    }
+    const parsedStage1 = parseRerankModel(runtime.rerank_model);
+    if (parsedStage1.provider !== 'disabled' && !parsedStage1.model.trim()) {
+      nextErrors['runtime.rerank_model'] = 'Enter a rerank model ID or select Disabled.';
+    }
+    if (twoStageRerank) {
+      const parsedStage2 = parseRerankModel(runtime.rerank_stage2_model);
+      if (parsedStage2.provider === 'disabled' || !parsedStage2.model.trim()) {
+        nextErrors['runtime.rerank_stage2_model'] = 'Enter a Stage-2 rerank model ID or disable two-stage cascade.';
+      }
+    }
+    if (!isPositiveInteger(runtime.rerank_cascade_top_k) || Number(runtime.rerank_cascade_top_k) > 200) {
+      nextErrors['runtime.rerank_cascade_top_k'] = 'Use an integer between 1 and 200.';
     }
     if (!isPositiveInteger(runtime.rerank_candidate_multiplier)) {
       nextErrors['runtime.rerank_candidate_multiplier'] = 'Use a positive integer.';
@@ -666,6 +716,8 @@
       max_context_tokens: 'Context budget',
       max_injection_tokens: 'Injection budget',
       rerank_model: 'Rerank model',
+      rerank_stage2_model: 'Stage-2 rerank model',
+      rerank_cascade_top_k: 'Cascade top K',
       rerank_candidate_multiplier: 'Candidate multiplier',
       rerank_min_candidates: 'Min rerank candidates',
       rerank_max_candidates: 'Max rerank candidates',
@@ -839,7 +891,41 @@
         </SettingsSection>
         <SettingsSection id="system-rerank" title="Rerank">
 <div class="form-grid two-up mobile-pairs">
-            <RerankModelField bind:value={runtime.rerank_model} error={runtimeFieldError('rerank_model')} />
+            <RerankModelField
+              bind:value={runtime.rerank_model}
+              {localRerank}
+              providerLabel={twoStageRerank ? 'Stage-1 rerank provider' : 'Rerank provider'}
+              modelLabel={twoStageRerank ? 'Stage-1 rerank model' : 'Rerank model'}
+              error={runtimeFieldError('rerank_model')}
+            />
+            <SwitchField
+              label="Two-stage cascade rerank"
+              fieldClass="field-span-2"
+              help="Filter all candidates with a fast Stage-1 model, then refine the top K with a higher-precision Stage-2 model (local MLX or online)."
+              disabled={!stage1RerankEnabled}
+              bind:checked={twoStageRerank}
+            />
+            {#if twoStageRerank && stage1RerankEnabled}
+              <RerankModelField
+                bind:value={runtime.rerank_stage2_model}
+                {localRerank}
+                providerLabel="Stage-2 rerank provider"
+                modelLabel="Stage-2 rerank model"
+                allowDisable={false}
+                showLocalStatus={false}
+                error={runtimeFieldError('rerank_stage2_model')}
+              />
+              <TextInputField
+                label="Cascade top K"
+                help="Top Stage-1 candidates promoted into Stage-2 refinement."
+                bind:value={runtime.rerank_cascade_top_k}
+                type="number"
+                fieldClass="compact-field"
+                min="1"
+                max="200"
+                error={runtimeFieldError('rerank_cascade_top_k')}
+              />
+            {/if}
             <TextInputField label="Candidate multiplier" bind:value={runtime.rerank_candidate_multiplier} type="number" fieldClass="compact-field" min="1" max="16" error={runtimeFieldError('rerank_candidate_multiplier')} />
             <TextInputField label="Min rerank candidates" bind:value={runtime.rerank_min_candidates} type="number" fieldClass="compact-field" min="1" error={runtimeFieldError('rerank_min_candidates')} />
             <TextInputField label="Max rerank candidates" bind:value={runtime.rerank_max_candidates} type="number" fieldClass="compact-field" min="1" error={runtimeFieldError('rerank_max_candidates')} />

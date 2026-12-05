@@ -188,6 +188,17 @@ func (c diagnosticQueryClient) Embed(ctx context.Context, input domain.Embedding
 	return c.delegate.Embed(ctx, input)
 }
 
+func (c diagnosticQueryClient) EmbedBatch(ctx context.Context, inputs []domain.EmbeddingInput) ([]domain.EmbeddingResult, error) {
+	cloned := make([]domain.EmbeddingInput, len(inputs))
+	for i, input := range inputs {
+		if c.instruction != "" {
+			input.Text = "Instruct: " + c.instruction + "\nQuery: " + input.Text
+		}
+		cloned[i] = input
+	}
+	return c.delegate.EmbedBatch(ctx, cloned)
+}
+
 type diagnosticEmbeddingCache struct {
 	delegate ports.EmbeddingClient
 	dir      string
@@ -238,4 +249,64 @@ func (c *diagnosticEmbeddingCache) Embed(ctx context.Context, input domain.Embed
 		fmt.Printf("Provider vectors computed: %d\n", c.calls)
 	}
 	return result, nil
+}
+
+func (c *diagnosticEmbeddingCache) EmbedBatch(ctx context.Context, inputs []domain.EmbeddingInput) ([]domain.EmbeddingResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]domain.EmbeddingResult, len(inputs))
+	var missIdx []int
+	var missInputs []domain.EmbeddingInput
+	var missPaths []string
+	for i, input := range inputs {
+		key := sha256.Sum256([]byte(c.scope + "\n" + input.Model + "\n" + input.Text))
+		path := filepath.Join(c.dir, fmt.Sprintf("%x.json", key))
+		if raw, err := os.ReadFile(path); err == nil {
+			var result domain.EmbeddingResult
+			if err := json.Unmarshal(raw, &result); err != nil || len(result.Vector) == 0 {
+				return nil, fmt.Errorf("invalid cached diagnostic vector")
+			}
+			out[i] = result
+			continue
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
+		missIdx = append(missIdx, i)
+		missInputs = append(missInputs, input)
+		missPaths = append(missPaths, path)
+	}
+	if len(missInputs) == 0 {
+		return out, nil
+	}
+	computed, err := c.delegate.EmbedBatch(ctx, missInputs)
+	if err != nil {
+		return nil, err
+	}
+	for j, result := range computed {
+		raw, err := json.Marshal(result)
+		if err != nil {
+			return nil, err
+		}
+		file, err := os.CreateTemp(c.dir, ".vector-*")
+		if err != nil {
+			return nil, err
+		}
+		if _, err := file.Write(raw); err != nil {
+			_ = file.Close()
+			_ = os.Remove(file.Name())
+			return nil, err
+		}
+		if err := file.Close(); err != nil {
+			_ = os.Remove(file.Name())
+			return nil, err
+		}
+		if err := os.Rename(file.Name(), missPaths[j]); err != nil {
+			_ = os.Remove(file.Name())
+			return nil, err
+		}
+		c.calls++
+		out[missIdx[j]] = result
+	}
+	return out, nil
 }

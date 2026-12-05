@@ -75,6 +75,7 @@ func validSystemConfig(sessionCookieSecure bool) bootstrap.Config {
 		ProviderTimeout:           time.Second,
 		MaxContextTokens:          4096,
 		MaxInjectionTokens:        1024,
+		RerankCascadeTopK:         20,
 		RerankCandidateMultiplier: 4,
 		RerankMinCandidates:       8,
 		RerankMaxCandidates:       16,
@@ -96,8 +97,8 @@ func TestRerankModelNamespaceRoundtrip(t *testing.T) {
 	if _, err := service.Bootstrap(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, model := range []string{"openrouter:qwen/model:tag", "rerank_compatible:local-ranker", ""} {
-		if _, err := service.Update(ctx, map[string]any{"rerank_model": model}); err != nil {
+	for _, model := range []string{"mlx:mlx-community/Qwen3-Reranker-0.6B-mxfp8", "openrouter:qwen/model:tag", "rerank_compatible:local-ranker", ""} {
+		if _, err := service.Update(ctx, map[string]any{"rerank_model": model, "rerank_stage2_model": ""}); err != nil {
 			t.Fatal(err)
 		}
 		restored := NewService(store, defaults)
@@ -107,6 +108,33 @@ func TestRerankModelNamespaceRoundtrip(t *testing.T) {
 		if restored.LiveSnapshot().RerankModel != model {
 			t.Fatal("rerank model did not persist")
 		}
+	}
+
+	// Stage 2 cannot be enabled when stage 1 is empty.
+	if _, err := service.Update(ctx, map[string]any{
+		"rerank_model":        "",
+		"rerank_stage2_model": "cohere:rerank-v3.5",
+	}); err == nil {
+		t.Fatal("expected error when rerank_stage2_model is set without rerank_model")
+	}
+
+	// Valid two-stage cascade roundtrip (local MLX stage 1 + cloud/local stage 2).
+	if _, err := service.Update(ctx, map[string]any{
+		"rerank_model":         "mlx:mlx-community/Qwen3-Reranker-0.6B-mxfp8",
+		"rerank_stage2_model":  "mlx:mlx-community/Qwen3-Reranker-4B-mxfp8",
+		"rerank_cascade_top_k": 25,
+	}); err != nil {
+		t.Fatalf("two-stage cascade update failed: %v", err)
+	}
+	restored := NewService(store, defaults)
+	if _, err := restored.Bootstrap(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snap := restored.LiveSnapshot()
+	if snap.RerankModel != "mlx:mlx-community/Qwen3-Reranker-0.6B-mxfp8" ||
+		snap.RerankStage2Model != "mlx:mlx-community/Qwen3-Reranker-4B-mxfp8" ||
+		snap.RerankCascadeTopK != 25 {
+		t.Fatalf("two-stage cascade did not persist cleanly: %+v", snap)
 	}
 }
 

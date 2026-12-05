@@ -285,3 +285,121 @@ func TestRerankFallbackAndCancellationAcrossSearchPaths(t *testing.T) {
 		})
 	}
 }
+
+func TestTwoStageCascadeRerank(t *testing.T) {
+	t.Run("promotes_top_k_and_caps_tail", func(t *testing.T) {
+		e := NewEngine(nil, nil)
+		e.SetRerankConfig(RerankConfig{
+			Model:         "mlx:fast-0.6b",
+			Stage2Model:   "mlx:precision-4b",
+			CascadeTopK:   3,
+			MinCandidates: 5,
+			MaxCandidates: 10,
+		})
+		var calls []string
+		e.SetReranker(rerankFunc(func(_ context.Context, in domain.RerankInput) ([]domain.RerankResult, error) {
+			calls = append(calls, fmt.Sprintf("%s:%d", in.Model, len(in.Documents)))
+			out := make([]domain.RerankResult, 0, len(in.Documents))
+			if in.Model == "mlx:fast-0.6b" {
+				// Stage 1 promotes d3, d4, d5; drops d1, d2 to tail.
+				stage1 := map[string]float64{"d1": 0.1, "d2": 0.2, "d3": 0.7, "d4": 0.8, "d5": 0.9}
+				for _, d := range in.Documents {
+					out = append(out, domain.RerankResult{DocumentID: d.ID, Score: stage1[d.ID]})
+				}
+				return out, nil
+			}
+			// Stage 2 re-orders promoted top-3: d3 wins over d5 and d4.
+			stage2 := map[string]float64{"d3": 0.95, "d4": 0.40, "d5": 0.60}
+			for _, d := range in.Documents {
+				out = append(out, domain.RerankResult{DocumentID: d.ID, Score: stage2[d.ID]})
+			}
+			return out, nil
+		}))
+
+		candidates := make([]searchCandidate, 0, 5)
+		for _, id := range []string{"d1", "d2", "d3", "d4", "d5"} {
+			candidates = append(candidates, searchCandidate{
+				Document: domain.MemoryDocument{NodeID: id, Content: "content " + id},
+			})
+		}
+		scores, ranks, d := e.rerankCandidates(context.Background(), domain.SearchInput{Query: "test", TopN: 2}, candidates)
+		if d.Status != "applied" || d.Reason != "" || d.Scored != 5 || d.Stage2Candidates != 3 {
+			t.Fatalf("unexpected cascade diagnostics: %+v", d)
+		}
+		if len(calls) != 2 || calls[0] != "mlx:fast-0.6b:5" || calls[1] != "mlx:precision-4b:3" {
+			t.Fatalf("unexpected stage calls: %v", calls)
+		}
+		if ranks["d3"] != 1 || ranks["d5"] != 2 || ranks["d4"] != 3 {
+			t.Fatalf("stage 2 ordering not preserved: ranks=%v", ranks)
+		}
+		if scores["d3"] != 0.95 || scores["d5"] != 0.60 || scores["d4"] != 0.40 {
+			t.Fatalf("stage 2 exact scores not preserved: scores=%v", scores)
+		}
+		if scores["d2"] >= scores["d4"] || scores["d1"] >= scores["d4"] || scores["d2"] > 0.01 {
+			t.Fatalf("tail scores not strictly capped below stage 2: scores=%v", scores)
+		}
+	})
+
+	t.Run("skips_stage1_when_pool_within_cascade_top_k", func(t *testing.T) {
+		e := NewEngine(nil, nil)
+		e.SetRerankConfig(RerankConfig{
+			Model:         "mlx:fast-0.6b",
+			Stage2Model:   "cohere:rerank-v3.5",
+			CascadeTopK:   20,
+			MinCandidates: 2,
+			MaxCandidates: 50,
+		})
+		var calledModels []string
+		e.SetReranker(rerankFunc(func(_ context.Context, in domain.RerankInput) ([]domain.RerankResult, error) {
+			calledModels = append(calledModels, in.Model)
+			out := make([]domain.RerankResult, 0, len(in.Documents))
+			for i, d := range in.Documents {
+				out = append(out, domain.RerankResult{DocumentID: d.ID, Score: 0.9 - float64(i)*0.1})
+			}
+			return out, nil
+		}))
+
+		candidates := []searchCandidate{
+			{Document: domain.MemoryDocument{NodeID: "a", Content: "first"}},
+			{Document: domain.MemoryDocument{NodeID: "b", Content: "second"}},
+			{Document: domain.MemoryDocument{NodeID: "c", Content: "third"}},
+		}
+		_, _, d := e.rerankCandidates(context.Background(), domain.SearchInput{Query: "q", TopN: 2}, candidates)
+		if d.Status != "applied" || len(calledModels) != 1 || calledModels[0] != "cohere:rerank-v3.5" {
+			t.Fatalf("expected direct stage-2 bypass, got models=%v diag=%+v", calledModels, d)
+		}
+	})
+
+	t.Run("falls_back_to_stage1_when_stage2_fails", func(t *testing.T) {
+		e := NewEngine(nil, nil)
+		e.SetRerankConfig(RerankConfig{
+			Model:         "mlx:fast-0.6b",
+			Stage2Model:   "cohere:rerank-v3.5",
+			CascadeTopK:   2,
+			MinCandidates: 4,
+			MaxCandidates: 10,
+		})
+		e.SetReranker(rerankFunc(func(_ context.Context, in domain.RerankInput) ([]domain.RerankResult, error) {
+			if in.Model == "cohere:rerank-v3.5" {
+				return nil, errors.New("upstream 503")
+			}
+			stage1 := map[string]float64{"a": 0.1, "b": 0.9, "c": 0.5, "d": 0.2}
+			out := make([]domain.RerankResult, 0, len(in.Documents))
+			for _, doc := range in.Documents {
+				out = append(out, domain.RerankResult{DocumentID: doc.ID, Score: stage1[doc.ID]})
+			}
+			return out, nil
+		}))
+
+		candidates := []searchCandidate{
+			{Document: domain.MemoryDocument{NodeID: "a", Content: "a"}},
+			{Document: domain.MemoryDocument{NodeID: "b", Content: "b"}},
+			{Document: domain.MemoryDocument{NodeID: "c", Content: "c"}},
+			{Document: domain.MemoryDocument{NodeID: "d", Content: "d"}},
+		}
+		scores, ranks, d := e.rerankCandidates(context.Background(), domain.SearchInput{Query: "q", TopN: 2}, candidates)
+		if d.Status != "applied" || d.Reason != "stage2_degraded" || ranks["b"] != 1 || scores["b"] != 0.9 {
+			t.Fatalf("expected clean fallback to stage 1 scores, got scores=%v ranks=%v diag=%+v", scores, ranks, d)
+		}
+	})
+}

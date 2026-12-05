@@ -477,9 +477,9 @@ func supportedScopes() []Scope {
 func supportedProvidersForScope(scope Scope) []domain.Provider {
 	switch scope {
 	case ScopeEmbedding:
-		return domain.EmbeddingProviders()
+		return domain.RemoteEmbeddingProviders()
 	case ScopeRerank:
-		return domain.RerankProviders()
+		return domain.RemoteRerankProviders()
 	default:
 		return domain.LLMProviders()
 	}

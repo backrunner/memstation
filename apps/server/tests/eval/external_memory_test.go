@@ -360,6 +360,53 @@ func (c *externalEmbeddingCache) Embed(ctx context.Context, in domain.EmbeddingI
 	return result, nil
 }
 
+func (c *externalEmbeddingCache) EmbedBatch(ctx context.Context, inputs []domain.EmbeddingInput) ([]domain.EmbeddingResult, error) {
+	if len(inputs) == 0 {
+		return nil, nil
+	}
+	out := make([]domain.EmbeddingResult, len(inputs))
+	var missIdx []int
+	var missInputs []domain.EmbeddingInput
+	var missPaths []string
+	for i, in := range inputs {
+		if in.Model == "" {
+			in.Model = c.model
+		}
+		key := pipelineHash(c.revision + "\x00" + in.Model + "\x00" + in.Text)
+		path := filepath.Join(c.dir, key+".json")
+		if raw, err := os.ReadFile(path); err == nil {
+			var result domain.EmbeddingResult
+			if err = json.Unmarshal(raw, &result); err != nil || !validExternalEmbedding(result) {
+				return nil, fmt.Errorf("invalid embedding cache entry")
+			}
+			out[i] = result
+			continue
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
+		missIdx = append(missIdx, i)
+		missInputs = append(missInputs, in)
+		missPaths = append(missPaths, path)
+	}
+	if len(missInputs) == 0 {
+		return out, nil
+	}
+	computed, err := c.delegate.EmbedBatch(ctx, missInputs)
+	if err != nil {
+		return nil, err
+	}
+	for j, result := range computed {
+		if !validExternalEmbedding(result) {
+			return nil, fmt.Errorf("invalid provider embedding")
+		}
+		if err = writePipelineJSON(missPaths[j], result); err != nil {
+			return nil, err
+		}
+		out[missIdx[j]] = result
+	}
+	return out, nil
+}
+
 func validExternalEmbedding(r domain.EmbeddingResult) bool {
 	if r.Dimensions != len(r.Vector) || len(r.Vector) == 0 || r.Model == "" {
 		return false

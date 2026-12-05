@@ -1034,9 +1034,30 @@ func (r *PostgresMemoryRepository) ListDocumentsByNodeIDsInGeneration(ctx contex
 	}
 	inClause := dbutilstore.Placeholders(2, len(nodeIDs))
 	generationArgIndex := len(args) + 1
-	generationClause := recordutilstore.GenerationFilterClause("n.generation_id", generationArgIndex, userID, generationID, false)
+	matchedGenerationClause := ""
+	if strings.TrimSpace(generationID) != "" {
+		matchedGenerationClause = fmt.Sprintf(" AND (n.node_type = 'key_memory' OR n.generation_id = $%d)", generationArgIndex)
+	}
 	args = recordutilstore.AppendGenerationArg(args, userID, generationID)
 	query := fmt.Sprintf(`
+        WITH matched_nodes AS MATERIALIZED (
+            SELECT n.id, n.user_id, n.node_type, n.entity_id, n.generation_id,
+                   n.importance, n.decay_factor, n.activity_at, n.time_tier,
+                   n.partition_id, n.subject_actor_ids, n.source_refs, n.revision, n.access_status
+            FROM memory_nodes n
+            WHERE `+storeaccess.NodeSQL(ctx, "n")+` AND n.user_id = $1 AND n.id IN (%[1]s)%[2]s
+        ),
+        keywords_agg AS (
+            SELECT k.summary_id, jsonb_agg(k.keyword ORDER BY k.weight DESC) AS keywords
+            FROM memory_keywords k
+            WHERE k.user_id = $1
+              AND k.summary_id IN (
+                  SELECT n.entity_id
+                  FROM matched_nodes n
+                  WHERE n.node_type IN ('summary', 'fact')
+              )
+            GROUP BY k.summary_id
+        )
         SELECT id, node_id, generation_id, conversation_id, content, importance, decay_factor,
                activity_at, time_tier, created_at, updated_at, metadata, memory_type
         FROM (
@@ -1048,16 +1069,13 @@ func (r *PostgresMemoryRepository) ListDocumentsByNodeIDsInGeneration(ctx contex
                    s.created_at, s.updated_at,
                    COALESCE(s.metadata, '{}'::jsonb) || jsonb_build_object(
                        'topic_label', s.topic_label,
-                       'keywords', COALESCE((
-                           SELECT jsonb_agg(k.keyword ORDER BY k.weight DESC)
-                           FROM memory_keywords k
-                           WHERE k.summary_id = s.id AND k.user_id = s.user_id
-                       ), '[]'::jsonb)
+                       'keywords', COALESCE(ka.keywords, '[]'::jsonb)
                    ) || `+scopestore.NodeAccessMetadataSQL()+` AS metadata,
                    'summary' AS memory_type
-            FROM memory_nodes n
+            FROM matched_nodes n
             JOIN memory_summaries s ON s.user_id = n.user_id AND s.node_id = n.id
-            WHERE `+storeaccess.NodeSQL(ctx, "n")+` AND n.user_id = $1 AND n.id IN (%[1]s) AND n.node_type = 'summary'%[2]s
+            LEFT JOIN keywords_agg ka ON ka.summary_id = s.id
+            WHERE n.node_type = 'summary'
 
             UNION ALL
 
@@ -1077,12 +1095,11 @@ func (r *PostgresMemoryRepository) ListDocumentsByNodeIDsInGeneration(ctx contex
                        'content_hash', cs.content_hash
                    ) || COALESCE(cs.metadata, '{}'::jsonb) || `+scopestore.NodeAccessMetadataSQL()+` AS metadata,
                    'segment' AS memory_type
-            FROM memory_nodes n
+            FROM matched_nodes n
             JOIN conversation_segments cs
               ON cs.user_id = n.user_id
              AND cs.id = n.entity_id
-             AND n.node_type = 'segment'
-            WHERE `+storeaccess.NodeSQL(ctx, "n")+` AND n.user_id = $1 AND n.id IN (%[1]s)%[2]s
+            WHERE n.node_type = 'segment'
 
             UNION ALL
 
@@ -1094,9 +1111,9 @@ func (r *PostgresMemoryRepository) ListDocumentsByNodeIDsInGeneration(ctx contex
                    i.created_at, i.updated_at,
                    COALESCE(i.metadata, '{}'::jsonb) || jsonb_build_object('subject', i.subject, 'subject_type', i.subject_type, 'evaluation', i.evaluation, 'sentiment', i.sentiment, 'familiarity', i.familiarity) || `+scopestore.NodeAccessMetadataSQL()+` AS metadata,
                    'impression' AS memory_type
-            FROM memory_nodes n
+            FROM matched_nodes n
             JOIN impressions i ON i.user_id = n.user_id AND i.node_id = n.id
-            WHERE `+storeaccess.NodeSQL(ctx, "n")+` AND n.user_id = $1 AND n.id IN (%[1]s) AND n.node_type = 'impression'%[2]s
+            WHERE n.node_type = 'impression'
 
             UNION ALL
 
@@ -1117,16 +1134,13 @@ func (r *PostgresMemoryRepository) ListDocumentsByNodeIDsInGeneration(ctx contex
                        'valid_from', f.valid_from,
                        'valid_to', f.valid_to,
                        'superseded_by_id', f.superseded_by_id,
-                       'keywords', COALESCE((
-                           SELECT jsonb_agg(k.keyword ORDER BY k.weight DESC)
-                           FROM memory_keywords k
-                           WHERE k.summary_id = f.id AND k.user_id = f.user_id
-                       ), '[]'::jsonb)
+                       'keywords', COALESCE(ka.keywords, '[]'::jsonb)
                    ) || `+scopestore.NodeAccessMetadataSQL()+` AS metadata,
                    'fact' AS memory_type
-            FROM memory_nodes n
+            FROM matched_nodes n
             JOIN facts f ON f.user_id = n.user_id AND f.node_id = n.id
-            WHERE `+storeaccess.NodeSQL(ctx, "n")+` AND n.user_id = $1 AND n.id IN (%[1]s) AND n.node_type = 'fact'%[2]s
+            LEFT JOIN keywords_agg ka ON ka.summary_id = f.id
+            WHERE n.node_type = 'fact'
 
             UNION ALL
 
@@ -1146,12 +1160,10 @@ func (r *PostgresMemoryRepository) ListDocumentsByNodeIDsInGeneration(ctx contex
                        'review_status', mi.review_status
                    ) || COALESCE(mi.metadata, '{}'::jsonb) || `+scopestore.NodeAccessMetadataSQL()+` AS metadata,
                    mi.item_type AS memory_type
-            FROM memory_nodes n
+            FROM matched_nodes n
             JOIN memory_items mi ON mi.user_id = n.user_id AND mi.node_id = n.id
-            WHERE `+storeaccess.NodeSQL(ctx, "n")+` AND n.user_id = $1
-              AND n.id IN (%[1]s)
-              AND n.node_type IN ('episode', 'event', 'task', 'procedure', 'artifact', 'entity', 'agent_action')
-              AND mi.deleted_at IS NULL%[2]s
+            WHERE n.node_type IN ('episode', 'event', 'task', 'procedure', 'artifact', 'entity', 'agent_action')
+              AND mi.deleted_at IS NULL
 
             UNION ALL
 
@@ -1163,12 +1175,12 @@ func (r *PostgresMemoryRepository) ListDocumentsByNodeIDsInGeneration(ctx contex
                    k.created_at, k.updated_at,
                    jsonb_build_object('key', k.key, 'value', k.value, 'category', k.category, 'source', k.source, 'review_status', k.review_status, 'last_confirmed_at', k.last_confirmed_at) || `+scopestore.NodeAccessMetadataSQL()+` AS metadata,
                    'key_memory' AS memory_type
-            FROM memory_nodes n
+            FROM matched_nodes n
             JOIN key_memories k ON k.user_id = n.user_id AND k.node_id = n.id
-            WHERE `+storeaccess.NodeSQL(ctx, "n")+` AND n.user_id = $1 AND n.id IN (%[1]s) AND n.node_type = 'key_memory' AND k.deleted_at IS NULL
+            WHERE n.node_type = 'key_memory' AND k.deleted_at IS NULL
         ) docs
         ORDER BY updated_at DESC
-    `, inClause, generationClause)
+    `, inClause, matchedGenerationClause)
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err

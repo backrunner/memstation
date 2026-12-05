@@ -55,6 +55,14 @@ func (s *recordingVectorStore) Upsert(_ context.Context, input domain.VectorUpse
 	return nil
 }
 
+func (s *recordingVectorStore) UpsertBatch(_ context.Context, inputs []domain.VectorUpsertRequest) error {
+	for _, input := range inputs {
+		s.lastUpsert = input
+		s.upserts = append(s.upserts, input)
+	}
+	return nil
+}
+
 func (s *recordingVectorStore) DeleteByNode(context.Context, domain.VectorDeleteRequest) error {
 	return nil
 }

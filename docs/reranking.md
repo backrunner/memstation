@@ -4,14 +4,21 @@ MemStation can score a bounded set of retrieved memories with a second model. Fi
 
 ## Configure in Manager
 
-1. Open **Settings → Providers → Rerank Providers**. Add the service and save its API root and credentials.
-2. Open **Settings → System → Rerank**. Choose the service, enter its model ID and save.
-3. Inspect memory search results: successful reranking adds `rerank_applied`, `rerank_rank` and `rerank_score` metadata. Debug score components record the actual `score_policy` and applied factors. Final order can differ from pure reranker order within the policy's adjustments.
+1. Open **Settings → Models** or **Settings → System → Rerank**.
+2. Choose the rerank provider:
+   - **Local MLX (Apple Silicon)** (`mlx:<repo-or-local-path>`): pick a locally cached MLX reranker or enter any Hugging Face MLX reranker repo ID / local directory (`Qwen3-Reranker`, `mxbai-rerank-v2`, `BGE-Reranker-v2-Gemma`, or custom causal MLX rerankers). Saving loads or hot-swaps the MLX model live without restarting `memstation serve`.
+   - **Online cloud providers** (**Cohere**, **Jina**, **OpenRouter**) or **Local / compatible rerank API**: configure API root and credentials in **Settings → Providers → Rerank**, then select the provider and model ID. Switching away from `mlx` to an online provider or **Disabled** automatically releases the local MLX worker to free unified memory.
+3. *(Optional)* Enable **Two-stage cascade rerank**:
+   - **Stage-1 rerank model** (`rerank_model` / `MEMSTATION_RERANK_MODEL`) quickly filters the full candidate pool (e.g. `mlx:mlx-community/Qwen3-Reranker-0.6B-mxfp8`).
+   - **Stage-2 rerank model** (`rerank_stage2_model` / `MEMSTATION_RERANK_STAGE2_MODEL`) refines the top `K` Stage-1 survivors (`rerank_cascade_top_k` / `MEMSTATION_RERANK_CASCADE_TOP_K`, default `20`, range `1–200`) with a higher-precision model (e.g. `mlx:mlx-community/Qwen3-Reranker-4B-mxfp8` or an online model like `cohere:rerank-v3.5`).
+   - Any provider combination is supported (`mlx` → `mlx` with both models resident simultaneously in one worker, `mlx` → cloud, or cloud → cloud). When the candidate pool is already `<= max(K, TopN)`, Stage 1 is skipped and Stage 2 scores directly. If Stage 2 fails transiently, validated Stage-1 scores are preserved (`reason: stage2_degraded`).
+4. Inspect memory search results: successful reranking adds `rerank_applied`, `rerank_rank` and `rerank_score` metadata. Debug score components record the actual `score_policy`, stage models, and per-stage latency. Final order can differ from pure reranker order within the policy's adjustments.
 
 Select **Disabled** to turn off reranking. Model IDs are free text and preserve vendor namespaces and tags.
 
 | Service | Model reference | API root | Credential environment |
 | --- | --- | --- | --- |
+| Local MLX (Apple Silicon) | `mlx:<repo-or-local-path>` | *(managed loopback)* | *(ephemeral automatic)* |
 | Cohere | `cohere:<model-id>` | `https://api.cohere.com/v2` | `COHERE_API_KEY` |
 | Jina | `jina:<model-id>` | `https://api.jina.ai/v1` | `JINA_API_KEY` |
 | OpenRouter | `openrouter:<vendor/model-id>` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
@@ -21,9 +28,78 @@ API roots can also be set with `COHERE_BASE_URL`, `JINA_BASE_URL`, `OPENROUTER_B
 
 Persisted Manager provider overrides take precedence over environment defaults. Secrets are encrypted in runtime state and are never returned to the browser. Rerank-only services are not added to the gateway's chat-provider enum.
 
-## Local llama.cpp
+## Built-in Managed Local Runtime (MLX Rerank + MLX Embeddings / llama.cpp)
 
-Use a GGUF converted for ranking with a dedicated classifier head. A GGUF with
+`memstation serve` can supervise a single local loopback inference process directly so local reranking and Apple Silicon MLX embeddings run out of the box without managing separate daemons. On **macOS Apple Silicon (`darwin/arm64`)**, `auto` mode prioritizes the embedded unified **MLX** worker with:
+
+- **Reranking**: 128-entry / 256 MB byte-budgeted Query Prefix KV LRU caching, 1D DP optimal length-bucketed batching, 8-token alignment, last-layer last-token slicing with fused per-row `mx.fast.rope`, request-level exact-text deduplication, bounded Document Token-ID LRU + Rust parallel `encode_batch`, `mx.async_eval` pipelining, dual-model cascade residency, cross-request same-query coalescing, and a 2-row FP32 classifier head.
+- **Embeddings (macOS Apple Silicon)**: Co-hosted `/v1/embeddings` endpoint supporting causal MLX embedding models (`mlx:mlx-community/Qwen3-Embedding-0.6B-mxfp8`, `4B`, `8B`, or local MLX dirs via `mlx-lm` with `strict=False`, plus optional `mlx-embeddings` for encoder architectures), official asymmetric query instructions (`input_type=query` vs `document`), last-layer last-token slicing, Matryoshka (`MEMSTATION_EMBEDDING_DIMENSIONS`) truncation before FP32 L2 normalization, and 1D DP length-bucketed batching.
+- **Priority GPU Scheduling & Cross-Process Sharing**: Interactive rerank and online query embeddings preempt background bulk document embedding between micro-batches. `memstation serve` publishes a `0600` loopback descriptor (`local-mlx-runtime.json` alongside `MEMSTATION_RUNTIME_STATE_PATH`) so sibling `memstation worker` processes share the single Metal process without duplicating weights or contending on the GPU.
+- **Fallback**: Parallel **`llama-server` (`--parallel 8 -kvu`)** for `.gguf` rerank models or non-Apple-Silicon platforms.
+
+### 1. Prepare the MLX Python environment (macOS Apple Silicon)
+
+```bash
+uv venv --python 3.13 .artifacts/mlx-rerank-venv
+uv pip install --python .artifacts/mlx-rerank-venv/bin/python \
+  -r apps/server/internal/service/rerank/localruntime/requirements-mlx.txt
+```
+
+### 2. Enable managed local MLX reranking and/or embeddings
+
+```dotenv
+MEMSTATION_RERANK_LOCAL_RUNTIME=auto
+MEMSTATION_RERANK_LOCAL_MODEL=mlx-community/Qwen3-Reranker-4B-mxfp8
+MEMSTATION_RERANK_LOCAL_ALIAS=qwen3-reranker-4b-mxfp8
+
+# Optional: co-host local Apple Silicon MLX embeddings in the same process
+EMBEDDING_MODEL=mlx:mlx-community/Qwen3-Embedding-0.6B-mxfp8
+# Align Matryoshka dimensions with pgvector HNSW partial indexes (768, 1024, 1536, 3072):
+# Qwen3-Embedding-0.6B is natively 1024d; for 4B (2560d) or 8B (4096d), set 1024 or 1536.
+MEMSTATION_EMBEDDING_DIMENSIONS=0
+```
+
+For lower online latency on Apple Silicon, `MEMSTATION_RERANK_LOCAL_MODEL` can also point to a smaller MLX model such as `mlx-community/Qwen3-Reranker-0.6B-mxfp8`, or combine `0.6B` (Stage 1) with `4B` (Stage 2) via two-stage cascade reranking.
+
+> [!NOTE]
+> `Qwen3-Reranker-0.6B` and `Qwen3-Reranker-4B` tie `lm_head` to `embed_tokens`, so their `mlx-community/*-mxfp8` repos work directly. `Qwen3-Reranker-8B` uses an untied `lm_head.weight`; if running 8B locally with MLX, convert from the upstream Hugging Face weights with `mlx_lm.convert --hf-path Qwen/Qwen3-Reranker-8B -q --q-bits 8 --q-mode mxfp8` rather than using an `mlx-embeddings` conversion that strips `lm_head.weight`. Changing `EMBEDDING_MODEL` or `MEMSTATION_EMBEDDING_DIMENSIONS` changes the vector space and requires a Memory Generation Rebuild.
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `MEMSTATION_RERANK_LOCAL_RUNTIME` | `off` | `off`, `auto` (Apple Silicon prefers MLX for non-GGUF models, else `llama`), `mlx`, or `llama`. |
+| `MEMSTATION_RERANK_LOCAL_MODEL` | *(optional if embed enabled)* | Hugging Face MLX repo ID / local directory for `mlx`, or ranking-capable `.gguf` path for `llama`. |
+| `MEMSTATION_EMBEDDING_LOCAL_MODEL` | *(optional)* | Default local MLX embedding model when `EMBEDDING_MODEL` is unset (otherwise `EMBEDDING_MODEL=mlx:<repo>` activates it automatically). |
+| `MEMSTATION_EMBEDDING_DIMENSIONS` | `0` (native) | Optional Matryoshka dimension cap (`768`, `1024`, `1536`, or `3072` to hit pgvector HNSW indexes). |
+| `MEMSTATION_MLX_LOCAL_URL` | *(auto-discovered)* | Optional external shared MLX worker URL (e.g. `http://127.0.0.1:18082`) for standalone launcher mode. |
+| `MEMSTATION_MLX_LOCAL_API_KEY` | *(empty)* | Bearer token for `MEMSTATION_MLX_LOCAL_URL` when externally managed. |
+| `MEMSTATION_RERANK_LOCAL_ALIAS` | `local-ranker` | Model alias exposed as `rerank_compatible:<alias>` when `MEMSTATION_RERANK_MODEL` is unset. |
+| `MEMSTATION_RERANK_LOCAL_PYTHON` | auto-detected | Python binary for MLX (`./.artifacts/mlx-rerank-venv/bin/python`, then `python3`). |
+| `MEMSTATION_RERANK_LOCAL_LLAMA_BIN` | `llama-server` | Binary path for `llama` backend. |
+| `MEMSTATION_RERANK_LOCAL_PORT` | `0` (auto) | Loopback port on `127.0.0.1`; `0` allocates a free ephemeral port automatically. |
+| `MEMSTATION_RERANK_LOCAL_MAX_BATCH_DOCS` | `64` | Maximum candidate documents packed per MLX micro-batch. |
+| `MEMSTATION_RERANK_LOCAL_MAX_BATCH_TOKENS` | `16384` | Maximum padded token area per MLX micro-batch. |
+| `MEMSTATION_RERANK_LOCAL_MAX_DOC_TOKENS` | `24576` | Per-document token cap for MLX worker safety. |
+| `MEMSTATION_RERANK_LOCAL_CACHE_LIMIT_MB` | `2048` | Upper bound for MLX Metal allocator cache to avoid memory-compression thrashing. |
+| `MEMSTATION_RERANK_LOCAL_PARALLEL` | `8` | Parallel slot count for `llama-server` (`--parallel N -kvu`). |
+| `MEMSTATION_RERANK_LOCAL_CONTEXT` | `32768` | Context size for `llama-server`. |
+| `MEMSTATION_RERANK_LOCAL_STARTUP_TIMEOUT_SECONDS` | `120` | Readiness timeout while loading and warming up the local model. |
+
+The managed runtime binds strictly to `127.0.0.1`, protects `/rerank`, `/v1/embeddings`, and `/admin/load` with an ephemeral per-process bearer token (unless `MEMSTATION_RERANK_API_KEY` is explicitly provided), registers a `local_reranker` readiness check, automatically restarts on unexpected exit with bounded backoff, and terminates cleanly when `memstation serve` shuts down. Cloud rerank providers (Cohere, Jina, OpenRouter) and OpenAI-compatible embedding providers remain independently selectable in Manager.
+
+## Standalone Local Launcher (MLX or llama.cpp)
+
+You can also run the local reranker as an external process via `scripts/dev/run-reranker.sh`.
+
+For **MLX on Apple Silicon**:
+
+```bash
+MEMSTATION_RERANK_BACKEND=auto \
+MEMSTATION_RERANK_LOCAL_MODEL=mlx-community/Qwen3-Reranker-4B-mxfp8 \
+MEMSTATION_RERANK_ALIAS=local-ranker \
+bash scripts/dev/run-reranker.sh
+```
+
+For **llama.cpp (GGUF)**, use a GGUF converted for ranking with a dedicated classifier head. A GGUF with
 only a language-model head cannot be treated as a reliable reranker probability API.
 `scripts/dev/prepare-qwen-reranker.py` prepares the yes/no head from compatible Qwen
 weights, following [llama.cpp's conversion](https://github.com/ggml-org/llama.cpp/blob/620d2225c/conversion/qwen.py).
@@ -36,7 +112,8 @@ python3 -m venv .artifacts/rerank-venv
 .artifacts/rerank-venv/bin/python scripts/dev/prepare-qwen-reranker.py \
   /path/to/source-reranker.gguf /path/to/ranking-reranker.gguf
 
-MEMSTATION_RERANK_GGUF=/path/to/ranking-reranker.gguf \
+MEMSTATION_RERANK_BACKEND=llama \
+MEMSTATION_RERANK_LOCAL_MODEL=/path/to/ranking-reranker.gguf \
 MEMSTATION_RERANK_ALIAS=local-ranker \
 bash scripts/dev/run-reranker.sh
 ```
@@ -49,7 +126,7 @@ MEMSTATION_RERANK_BASE_URL=http://127.0.0.1:18082
 MEMSTATION_RERANK_API_KEY=
 ```
 
-The launcher binds loopback and uses a 32768-token context (the model's native window) with one inference slot. The context must hold the query plus the longest submitted document: llama.cpp rejects the whole request when one document overflows, and MemStation then keeps the first-stage order for that search (`degraded`, `provider_error`). Byte length is not a reliable token bound, so size the window for the longest records you index; short segment records fit easily, while whole-session records can exceed 8,192 tokens. Context, port, bind address and binary path are configurable in the script. Start the reranker before MemStation when testing. The [llama.cpp endpoint](https://github.com/ggml-org/llama.cpp/blob/620d2225c/tools/server/README.md#post-reranking-rerank-documents-according-to-a-given-query) supplies the Jina-compatible wrapper when `documents` is used.
+The `llama.cpp` launcher binds loopback and uses a 32768-token context (the model's native window) with `--parallel 8 -kvu` (unified KV cache with shared query-prefix evaluation across parallel slots). The context must hold the query plus the longest submitted document: llama.cpp rejects the whole request when one document overflows, and MemStation then keeps the first-stage order for that search (`degraded`, `provider_error`). Byte length is not a reliable token bound, so size the window for the longest records you index; short segment records fit easily, while whole-session records can exceed 8,192 tokens. Context, parallel slots, port, bind address and binary path are configurable in the script. Start the reranker before MemStation when testing externally. The [llama.cpp endpoint](https://github.com/ggml-org/llama.cpp/blob/620d2225c/tools/server/README.md#post-reranking-rerank-documents-according-to-a-given-query) supplies the Jina-compatible wrapper when `documents` is used.
 
 ## Bounds and failures
 

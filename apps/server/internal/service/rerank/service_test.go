@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"memstation/apps/server/internal/domain"
@@ -127,5 +128,118 @@ func TestServiceRejectsMalformedRerankResults(t *testing.T) {
 				t.Fatalf("accepted malformed response: %+v %v", results, err)
 			}
 		})
+	}
+}
+
+func TestServiceRerankPairCacheFullAndPartialHits(t *testing.T) {
+	t.Parallel()
+
+	var httpCalls atomic.Int32
+	var lastSubmitted []string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpCalls.Add(1)
+		var payload struct {
+			Documents []string `json:"documents"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode payload: %v", err)
+		}
+		lastSubmitted = append([]string(nil), payload.Documents...)
+		results := make([]map[string]any, len(payload.Documents))
+		for i, doc := range payload.Documents {
+			score := 0.2
+			switch doc {
+			case "Alice owns rollback.":
+				score = 0.92
+			case "Bob owns docs.":
+				score = 0.41
+			case "Carol is primary rollback lead.":
+				score = 0.97
+			}
+			results[i] = map[string]any{"index": i, "relevance_score": score}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+	}))
+	defer server.Close()
+
+	service := NewService(provider.StaticConfigResolver{
+		domain.ProviderCohere: {APIKey: "cohere-key", BaseURL: server.URL},
+	}, "cohere:rerank-v3.5", 0)
+
+	first, err := service.Rerank(context.Background(), domain.RerankInput{
+		UserID: "user-1",
+		Query:  "rollback owner",
+		TopN:   2,
+		Documents: []domain.RerankDocument{
+			{ID: "d1", Text: "Alice owns rollback."},
+			{ID: "d2", Text: "Bob owns docs."},
+		},
+	})
+	if err != nil {
+		t.Fatalf("first rerank: %v", err)
+	}
+	if httpCalls.Load() != 1 || len(first) != 2 {
+		t.Fatalf("unexpected first rerank: calls=%d results=%+v", httpCalls.Load(), first)
+	}
+
+	// Exact same query & documents -> 100% cache hit, 0 additional upstream calls.
+	second, err := service.Rerank(context.Background(), domain.RerankInput{
+		UserID: "user-1",
+		Query:  "rollback owner",
+		TopN:   2,
+		Documents: []domain.RerankDocument{
+			{ID: "d1", Text: "Alice owns rollback."},
+			{ID: "d2", Text: "Bob owns docs."},
+		},
+	})
+	if err != nil {
+		t.Fatalf("second rerank: %v", err)
+	}
+	if httpCalls.Load() != 1 {
+		t.Fatalf("expected full cache hit, got %d upstream calls", httpCalls.Load())
+	}
+	if second[0].DocumentID != "d1" || second[0].Score != 0.92 {
+		t.Fatalf("unexpected cached order: %+v", second)
+	}
+
+	// Partial hit: d1 & d2 cached, only d3 should be sent upstream.
+	third, err := service.Rerank(context.Background(), domain.RerankInput{
+		UserID: "user-1",
+		Query:  "rollback owner",
+		TopN:   3,
+		Documents: []domain.RerankDocument{
+			{ID: "d1", Text: "Alice owns rollback."},
+			{ID: "d2", Text: "Bob owns docs."},
+			{ID: "d3", Text: "Carol is primary rollback lead."},
+		},
+	})
+	if err != nil {
+		t.Fatalf("third rerank: %v", err)
+	}
+	if httpCalls.Load() != 2 {
+		t.Fatalf("expected 2 total calls after partial miss, got %d", httpCalls.Load())
+	}
+	if len(lastSubmitted) != 1 || lastSubmitted[0] != "Carol is primary rollback lead." {
+		t.Fatalf("expected only uncached doc sent upstream, got %v", lastSubmitted)
+	}
+	if len(third) != 3 || third[0].DocumentID != "d3" || third[1].DocumentID != "d1" || third[2].DocumentID != "d2" {
+		t.Fatalf("unexpected merged partial-hit ranking: %+v", third)
+	}
+
+	// Different user must not share cache entries.
+	if _, err := service.Rerank(context.Background(), domain.RerankInput{
+		UserID: "user-2",
+		Query:  "rollback owner",
+		TopN:   2,
+		Documents: []domain.RerankDocument{
+			{ID: "d1", Text: "Alice owns rollback."},
+			{ID: "d2", Text: "Bob owns docs."},
+		},
+	}); err != nil {
+		t.Fatalf("user-2 rerank: %v", err)
+	}
+	if httpCalls.Load() != 3 {
+		t.Fatalf("expected cache isolation across users, got %d calls", httpCalls.Load())
 	}
 }

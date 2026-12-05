@@ -46,6 +46,46 @@ func (c *Client) Embed(ctx context.Context, in domain.EmbeddingInput) (out domai
 	return domain.EmbeddingResult{Vector: result.Data[0].Embedding, Model: "broker:" + identity.Fingerprint + ":" + strconv.Itoa(identity.Dimensions), Dimensions: identity.Dimensions, PromptTokens: result.Usage.Prompt}, nil
 }
 
+// EmbedBatch satisfies ports.EmbeddingClient while preserving the broker's
+// single-input HTTP contract and deduplicating identical texts within the batch.
+func (c *Client) EmbedBatch(ctx context.Context, inputs []domain.EmbeddingInput) ([]domain.EmbeddingResult, error) {
+	if len(inputs) == 0 {
+		return nil, nil
+	}
+	out := make([]domain.EmbeddingResult, len(inputs))
+	type dedupKey struct {
+		userID           string
+		generationID     string
+		embeddingVersion int
+		model            string
+		text             string
+	}
+	seen := make(map[dedupKey]int, len(inputs))
+	for i, in := range inputs {
+		k := dedupKey{
+			userID:           in.UserID,
+			generationID:     in.GenerationID,
+			embeddingVersion: in.EmbeddingVersion,
+			model:            in.Model,
+			text:             in.Text,
+		}
+		if prevIdx, ok := seen[k]; ok {
+			dup := out[prevIdx]
+			dup.Vector = append([]float32(nil), dup.Vector...)
+			dup.PromptTokens = 0
+			out[i] = dup
+			continue
+		}
+		res, err := c.Embed(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = res
+		seen[k] = i
+	}
+	return out, nil
+}
+
 func (c *Client) Rerank(ctx context.Context, in domain.RerankInput) (out []domain.RerankResult, resultErr error) {
 	defer func() {
 		if resultErr != nil {

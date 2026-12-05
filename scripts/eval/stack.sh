@@ -26,8 +26,14 @@ load_settings() {
   export MEMSTATION_EVAL_REDIS_CONTAINER=${MEMSTATION_EVAL_REDIS_CONTAINER:-memstation-eval-redis}
   export MEMSTATION_EVAL_REDIS_PORT=${MEMSTATION_EVAL_REDIS_PORT:-56379}
   export MEMSTATION_RERANK_PORT=${MEMSTATION_RERANK_PORT:-18082}
-  export MEMSTATION_RERANK_GGUF=${MEMSTATION_RERANK_GGUF:-$ROOT_DIR/.artifacts/rerank-20261025/qwen3-reranker-4b-q8_0-rank.gguf}
-  export MEMSTATION_RERANK_ALIAS=${MEMSTATION_RERANK_ALIAS:-qwen3-reranker-4b-q8_0}
+  export MEMSTATION_RERANK_BACKEND=${MEMSTATION_RERANK_BACKEND:-auto}
+  if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]]; then
+    export MEMSTATION_RERANK_LOCAL_MODEL=${MEMSTATION_RERANK_LOCAL_MODEL:-mlx-community/Qwen3-Reranker-4B-mxfp8}
+    export MEMSTATION_RERANK_ALIAS=${MEMSTATION_RERANK_ALIAS:-qwen3-reranker-4b-mxfp8}
+  else
+    export MEMSTATION_RERANK_LOCAL_MODEL=${MEMSTATION_RERANK_LOCAL_MODEL:-$ROOT_DIR/.artifacts/rerank-20261025/qwen3-reranker-4b-q8_0-rank.gguf}
+    export MEMSTATION_RERANK_ALIAS=${MEMSTATION_RERANK_ALIAS:-qwen3-reranker-4b-q8_0}
+  fi
   # One configured model serves every generation role unless a role overrides it.
   local role
   for role in ANSWERER JUDGE EXTRACTION; do
@@ -138,8 +144,8 @@ up() {
     wait_for "memory extractor" "${MEMSTATION_EXTRACTOR_READY_TIMEOUT_SECONDS:-300}" memstation_extractor_ready
   fi
   if ! rerank_ready >/dev/null 2>&1; then
-    if [[ ! -f "$MEMSTATION_RERANK_GGUF" ]]; then
-      echo "reranker weights missing: $MEMSTATION_RERANK_GGUF (see docs/reranking.md)" >&2
+    if [[ "$MEMSTATION_RERANK_LOCAL_MODEL" == *.gguf && ! -f "$MEMSTATION_RERANK_LOCAL_MODEL" ]]; then
+      echo "reranker weights missing: $MEMSTATION_RERANK_LOCAL_MODEL (see docs/reranking.md)" >&2
       exit 1
     fi
     start_background reranker bash "$ROOT_DIR/scripts/dev/run-reranker.sh"

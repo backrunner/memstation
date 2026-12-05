@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"errors"
 	"strings"
 	"time"
 )
@@ -33,6 +34,7 @@ const (
 	ProviderCohere           Provider = "cohere"
 	ProviderJina             Provider = "jina"
 	ProviderOpenRouter       Provider = "openrouter"
+	ProviderMLX              Provider = "mlx"
 	ProviderRerankCompatible Provider = "rerank_compatible"
 )
 
@@ -310,10 +312,54 @@ func LLMProviders() []Provider {
 func EmbeddingProviders() []Provider {
 	return []Provider{
 		ProviderOpenAICompatible,
+		ProviderMLX,
 	}
 }
 
+// RemoteEmbeddingProviders lists embedding providers configured via external
+// HTTP endpoints and credentials in provider settings.
+func RemoteEmbeddingProviders() []Provider {
+	return []Provider{
+		ProviderOpenAICompatible,
+	}
+}
+
+// ParseEmbeddingModel parses an embedding model reference into provider and model ID.
+// Bare model names without a recognized provider prefix default to openai_compatible.
+func ParseEmbeddingModel(value string) (Provider, string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", "", nil
+	}
+	if prefix, model, ok := strings.Cut(value, ":"); ok {
+		p := NormalizeProvider(prefix)
+		switch p {
+		case ProviderOpenAICompatible, ProviderMLX:
+			model = strings.TrimSpace(model)
+			if model == "" {
+				return "", "", errors.New("embedding model name is required")
+			}
+			return p, model, nil
+		case ProviderOpenAIResponses, ProviderAnthropic, ProviderGemini, ProviderCohere, ProviderJina, ProviderOpenRouter, ProviderRerankCompatible:
+			return "", "", errors.New("embedding model provider must use openai_compatible or mlx")
+		}
+	}
+	return ProviderOpenAICompatible, value, nil
+}
+
 func RerankProviders() []Provider {
+	return []Provider{
+		ProviderCohere,
+		ProviderJina,
+		ProviderOpenRouter,
+		ProviderMLX,
+		ProviderRerankCompatible,
+	}
+}
+
+// RemoteRerankProviders lists rerank providers configured via external HTTP
+// endpoints and credentials in provider settings.
+func RemoteRerankProviders() []Provider {
 	return []Provider{
 		ProviderCohere,
 		ProviderJina,
@@ -324,7 +370,7 @@ func RerankProviders() []Provider {
 
 // RerankAPIKeyOptional describes protocol authentication, not model capability.
 func RerankAPIKeyOptional(provider Provider) bool {
-	return provider == ProviderRerankCompatible
+	return provider == ProviderRerankCompatible || provider == ProviderMLX
 }
 
 func (b ContentBlock) TextProxy() string {

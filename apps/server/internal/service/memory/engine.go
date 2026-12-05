@@ -47,7 +47,9 @@ type RelationRecallConfig struct {
 }
 
 type RerankConfig struct {
-	Model string
+	Model       string
+	Stage2Model string
+	CascadeTopK int
 
 	CandidateSelection  string
 	CandidateMultiplier int
@@ -146,6 +148,7 @@ func DefaultRelationRecallConfig() RelationRecallConfig {
 
 func DefaultRerankConfig() RerankConfig {
 	return RerankConfig{
+		CascadeTopK:         20,
 		CandidateSelection:  "balanced",
 		CandidateMultiplier: 6,
 		MinCandidates:       20,
@@ -203,32 +206,53 @@ func (e *Engine) Inject(ctx context.Context, req domain.UnifiedRequest) (domain.
 	}
 
 	query := lastUserMessage(req.Messages)
-	generalSearch, err := e.SearchWithVariant(ctx, domain.SearchInput{
-		WorkspaceID:         req.WorkspaceID,
-		UserID:              req.UserID,
-		Query:               query,
-		TopN:                8,
-		IncludeConversation: false,
-		IncludeSegments:     true,
-		MinScore:            0.0,
-	}, SearchVariantFull)
-	if err != nil {
-		return req, domain.InjectionResult{}, err
+	searchCtx, cancelSearch := context.WithCancel(ctx)
+	defer cancelSearch()
+
+	var (
+		generalSearch   DebugSearchResult
+		generalErr      error
+		keyMemoryResult domain.SearchResult
+		keyMemoryErr    error
+		searchWG        sync.WaitGroup
+	)
+	searchWG.Go(func() {
+		generalSearch, generalErr = e.SearchWithVariant(searchCtx, domain.SearchInput{
+			WorkspaceID:         req.WorkspaceID,
+			UserID:              req.UserID,
+			Query:               query,
+			TopN:                8,
+			IncludeConversation: false,
+			IncludeSegments:     true,
+			MinScore:            0.0,
+		}, SearchVariantFull)
+		if generalErr != nil {
+			cancelSearch()
+		}
+	})
+	searchWG.Go(func() {
+		keyMemoryResult, keyMemoryErr = e.Search(searchCtx, domain.SearchInput{
+			WorkspaceID:         req.WorkspaceID,
+			UserID:              req.UserID,
+			Query:               query,
+			TopN:                3,
+			IncludeConversation: false,
+			IncludeSegments:     true,
+			MemoryTypes:         []domain.MemoryType{domain.MemoryTypeKeyMemory},
+			MinScore:            0.0,
+		})
+		if keyMemoryErr != nil {
+			cancelSearch()
+		}
+	})
+	searchWG.Wait()
+	if generalErr != nil {
+		return req, domain.InjectionResult{}, generalErr
+	}
+	if keyMemoryErr != nil {
+		return req, domain.InjectionResult{}, keyMemoryErr
 	}
 	generalResult := generalSearch.Result
-	keyMemoryResult, err := e.Search(ctx, domain.SearchInput{
-		WorkspaceID:         req.WorkspaceID,
-		UserID:              req.UserID,
-		Query:               query,
-		TopN:                3,
-		IncludeConversation: false,
-		IncludeSegments:     true,
-		MemoryTypes:         []domain.MemoryType{domain.MemoryTypeKeyMemory},
-		MinScore:            0.0,
-	})
-	if err != nil {
-		return req, domain.InjectionResult{}, err
-	}
 	eligible := []domain.MemoryDocument{}
 	for _, doc := range mergeInjectionMemories(generalResult.Memories, keyMemoryResult.Memories) {
 		if injectionEligible(doc) {
@@ -624,14 +648,44 @@ func (e *Engine) search(ctx context.Context, input domain.SearchInput, variant S
 			}
 		}
 	}
-	candidateNodeIDs = candidateNodeIDs[:0]
+	// Reuse already-hydrated documents from the initial read and conversation
+	// expansion; only query the store for node IDs newly introduced by
+	// supersession canonicalization (e.g. a promoted current head fact).
+	hydrated := make([]domain.MemoryDocument, 0, len(scoreMap))
+	hydratedSet := make(map[string]struct{}, len(docs))
+	for _, doc := range docs {
+		if _, wanted := scoreMap[doc.NodeID]; !wanted {
+			continue
+		}
+		if _, dup := hydratedSet[doc.NodeID]; dup {
+			continue
+		}
+		hydratedSet[doc.NodeID] = struct{}{}
+		hydrated = append(hydrated, doc)
+	}
+	missingNodeIDs := make([]string, 0)
 	for nodeID := range scoreMap {
-		candidateNodeIDs = append(candidateNodeIDs, nodeID)
+		if _, ok := hydratedSet[nodeID]; !ok {
+			missingNodeIDs = append(missingNodeIDs, nodeID)
+		}
 	}
-	docs, err = e.repo.ListDocumentsByNodeIDsInGeneration(ctx, input.UserID, input.GenerationID, candidateNodeIDs)
-	if err != nil {
-		return DebugSearchResult{}, err
+	if len(missingNodeIDs) > 0 {
+		fetched, fetchErr := e.repo.ListDocumentsByNodeIDsInGeneration(ctx, input.UserID, input.GenerationID, missingNodeIDs)
+		if fetchErr != nil {
+			return DebugSearchResult{}, fetchErr
+		}
+		for _, doc := range fetched {
+			if _, wanted := scoreMap[doc.NodeID]; !wanted {
+				continue
+			}
+			if _, dup := hydratedSet[doc.NodeID]; dup {
+				continue
+			}
+			hydratedSet[doc.NodeID] = struct{}{}
+			hydrated = append(hydrated, doc)
+		}
 	}
+	docs = hydrated
 
 	candidates := make([]searchCandidate, 0, len(docs))
 	for _, doc := range docs {
@@ -1098,6 +1152,11 @@ func (cfg RelationRecallConfig) normalized() RelationRecallConfig {
 func (cfg RerankConfig) normalized() RerankConfig {
 	defaults := DefaultRerankConfig()
 	cfg.Model = strings.TrimSpace(cfg.Model)
+	cfg.Stage2Model = strings.TrimSpace(cfg.Stage2Model)
+	if cfg.CascadeTopK <= 0 {
+		cfg.CascadeTopK = defaults.CascadeTopK
+	}
+	cfg.CascadeTopK = min(cfg.CascadeTopK, 200)
 	if cfg.CandidateSelection != "preliminary" {
 		cfg.CandidateSelection = "balanced"
 	}
@@ -1124,6 +1183,11 @@ func (cfg RerankConfig) normalized() RerankConfig {
 func (cfg RerankConfig) enabled() bool {
 	cfg = cfg.normalized()
 	return cfg.Model != ""
+}
+
+func (cfg RerankConfig) cascadeEnabled() bool {
+	cfg = cfg.normalized()
+	return cfg.Model != "" && cfg.Stage2Model != "" && cfg.Stage2Model != cfg.Model
 }
 
 func (cfg RelationRecallConfig) hopPenalty(hop int) float64 {
@@ -1258,25 +1322,82 @@ func (e *Engine) expandConversationCandidates(ctx context.Context, input domain.
 		return scoreMap, nil, docs, nil
 	}
 
-	expandedScores := cloneScoreMap(scoreMap)
-	conversationBoosts := map[string]float64{}
-	extraDocs := make([]domain.MemoryDocument, 0)
+	type convSeed struct {
+		id    string
+		score float64
+	}
+	activeConvs := make([]convSeed, 0, len(conversationSeeds))
 	for conversationID, seedScore := range conversationSeeds {
-		if seedScore <= 0 {
-			continue
+		if seedScore > 0 {
+			activeConvs = append(activeConvs, convSeed{id: conversationID, score: seedScore})
 		}
-		companions, err := e.repo.ListConversationDocumentsInGeneration(ctx, input.UserID, input.GenerationID, conversationID, input.IncludeSegments)
+	}
+	if len(activeConvs) == 0 {
+		return scoreMap, nil, docs, nil
+	}
+	sort.Slice(activeConvs, func(i, j int) bool {
+		if activeConvs[i].score != activeConvs[j].score {
+			return activeConvs[i].score > activeConvs[j].score
+		}
+		return activeConvs[i].id < activeConvs[j].id
+	})
+
+	companionBatches := make([][]domain.MemoryDocument, len(activeConvs))
+	if len(activeConvs) == 1 {
+		companions, err := e.repo.ListConversationDocumentsInGeneration(ctx, input.UserID, input.GenerationID, activeConvs[0].id, input.IncludeSegments)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		for _, companion := range companions {
-			if companion.NodeID == "" || companion.ConversationID != conversationID {
+		companionBatches[0] = companions
+	} else {
+		fetchCtx, cancelFetch := context.WithCancel(ctx)
+		defer cancelFetch()
+		const maxParallel = 4
+		sem := make(chan struct{}, min(maxParallel, len(activeConvs)))
+		var (
+			wg       sync.WaitGroup
+			errOnce  sync.Once
+			firstErr error
+		)
+		for idx, conv := range activeConvs {
+			wg.Add(1)
+			go func(slot int, convID string) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+				case <-fetchCtx.Done():
+					return
+				}
+				defer func() { <-sem }()
+				companions, err := e.repo.ListConversationDocumentsInGeneration(fetchCtx, input.UserID, input.GenerationID, convID, input.IncludeSegments)
+				if err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						cancelFetch()
+					})
+					return
+				}
+				companionBatches[slot] = companions
+			}(idx, conv.id)
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return nil, nil, nil, firstErr
+		}
+	}
+
+	expandedScores := cloneScoreMap(scoreMap)
+	conversationBoosts := map[string]float64{}
+	extraDocs := make([]domain.MemoryDocument, 0)
+	for idx, conv := range activeConvs {
+		for _, companion := range companionBatches[idx] {
+			if companion.NodeID == "" || companion.ConversationID != conv.id {
 				continue
 			}
 			if _, exists := expandedScores[companion.NodeID]; exists {
 				continue
 			}
-			boost := seedScore * conversationCompanionFactor(companion.Type)
+			boost := conv.score * conversationCompanionFactor(companion.Type)
 			if boost <= 0 {
 				continue
 			}

@@ -375,7 +375,25 @@ func applySnapshotMetadataToRelations(snapshot domain.MemorySourceSnapshot, rela
 }
 
 func upsertStoredDocumentEmbeddings(ctx context.Context, services Services, generation domain.MemoryGeneration, snapshot domain.MemorySourceSnapshot, docs []domain.MemoryDocument) (int, error) {
+	const chunkSize = 64
 	embeddingCount := 0
+	batch := make([]domain.VectorUpsertRequest, 0, min(len(docs), chunkSize))
+
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if err := ensureCurrentGenerationSource(ctx, services, snapshot.UserID, generation.GenerationID, snapshot.SnapshotID); err != nil {
+			return err
+		}
+		if err := services.Vectors.UpsertBatch(ctx, batch); err != nil {
+			return err
+		}
+		embeddingCount += len(batch)
+		batch = batch[:0]
+		return nil
+	}
+
 	for _, doc := range docs {
 		if err := ensureCurrentGenerationSource(ctx, services, snapshot.UserID, generation.GenerationID, snapshot.SnapshotID); err != nil {
 			return embeddingCount, err
@@ -387,7 +405,7 @@ func upsertStoredDocumentEmbeddings(ctx context.Context, services Services, gene
 		if !ok || sourceSnapshotVersionValue(stored.Metadata) != snapshot.SnapshotVersion {
 			continue
 		}
-		if err := services.Vectors.Upsert(ctx, domain.VectorUpsertRequest{
+		batch = append(batch, domain.VectorUpsertRequest{
 			UserID:           stored.UserID,
 			GenerationID:     generation.GenerationID,
 			NodeID:           stored.NodeID,
@@ -395,10 +413,15 @@ func upsertStoredDocumentEmbeddings(ctx context.Context, services Services, gene
 			EmbeddingVersion: generation.EmbeddingVersion,
 			EmbeddingModel:   generation.EmbeddingModel,
 			Content:          embeddingContentForDocument(stored),
-		}); err != nil {
-			return embeddingCount, err
+		})
+		if len(batch) >= chunkSize {
+			if err := flush(); err != nil {
+				return embeddingCount, err
+			}
 		}
-		embeddingCount++
+	}
+	if err := flush(); err != nil {
+		return embeddingCount, err
 	}
 	return embeddingCount, nil
 }
