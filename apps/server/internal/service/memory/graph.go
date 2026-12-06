@@ -122,6 +122,14 @@ func (e *Engine) addEntitySeeds(ctx context.Context, input domain.SearchInput, s
 	if err != nil {
 		return err
 	}
+	applyEntitySeeds(input, seeds, queryNames, aliases)
+	return nil
+}
+
+func applyEntitySeeds(input domain.SearchInput, seeds map[string]float64, queryNames []string, aliases []domain.EntityAlias) {
+	if len(aliases) == 0 {
+		return
+	}
 	scope := domain.NormalizeEntityAlias(input.EntityScope)
 	queries := map[string]bool{domain.NormalizeEntityAlias(input.Query): true}
 	for _, name := range queryNames {
@@ -163,7 +171,6 @@ func (e *Engine) addEntitySeeds(ctx context.Context, input domain.SearchInput, s
 			break
 		}
 	}
-	return nil
 }
 
 func (s *Service) ListEntityAliases(ctx context.Context, u, g string) ([]domain.EntityAlias, error) {

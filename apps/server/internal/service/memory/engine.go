@@ -497,6 +497,9 @@ func (e *Engine) search(ctx context.Context, input domain.SearchInput, variant S
 	if query == "" {
 		return e.searchWithoutVectors(ctx, input, variant)
 	}
+	// Speculatively prefill local MLX reranker query-prefix KV caches while
+	// keyword, vector, entity, and alias lookups execute concurrently.
+	e.prewarmRerankQuery(ctx, query)
 
 	semanticScores := map[string]float64{}
 	keywordScores := map[string]float64{}
@@ -504,16 +507,22 @@ func (e *Engine) search(ctx context.Context, input domain.SearchInput, variant S
 	timings.ScopeMillis = float64(time.Since(started).Microseconds()) / 1000
 	var entities entityRecall
 	var entityErr error
-	var entityWG sync.WaitGroup
-	entityWG.Go(func() { entities, entityErr = e.recallEntitiesWithinBudget(ctx, input, cfg.useEntities) })
+	var aliases []domain.EntityAlias
+	var aliasErr error
+	var preWG sync.WaitGroup
+	preWG.Go(func() { entities, entityErr = e.recallEntitiesWithinBudget(ctx, input, cfg.useEntities) })
+	preWG.Go(func() { aliases, aliasErr = e.repo.ListEntityAliases(ctx, input.UserID, input.GenerationID) })
 	keywordResults, vectorResults, err := e.recallDirect(ctx, input, embeddingVersion, embeddingModel, timings)
-	entityWG.Wait()
+	preWG.Wait()
 	if entityErr != nil {
 		return DebugSearchResult{}, entityErr
 	}
 	timings.EntityMillis = float64(entities.diagnostics.LatencyMS)
 	if err != nil {
 		return DebugSearchResult{}, err
+	}
+	if aliasErr != nil {
+		return DebugSearchResult{}, aliasErr
 	}
 	for _, item := range keywordResults {
 		if item.Score > keywordScores[item.NodeID] {
@@ -541,9 +550,7 @@ func (e *Engine) search(ctx context.Context, input domain.SearchInput, variant S
 		seedScores[id] = math.Max(seedScores[id], score)
 	}
 	previousSeeds := cloneScoreMap(seedScores)
-	if err := e.addEntitySeeds(ctx, input, seedScores, entities.names); err != nil {
-		return DebugSearchResult{}, err
-	}
+	applyEntitySeeds(input, seedScores, entities.names, aliases)
 	for id, score := range seedScores {
 		if score > previousSeeds[id] {
 			entities.scores[id] = math.Max(entities.scores[id], score)
@@ -1240,7 +1247,61 @@ func (e *Engine) canonicalizeSupersededScores(ctx context.Context, input domain.
 	canonicalizedScores := cloneScoreMap(scoreMap)
 	inheritedScores := map[string]float64{}
 	lineageMeta := map[string]domain.MemoryLineageMeta{}
-	lineageCache := map[string]domain.FactLineage{}
+
+	// Prefetch distinct fact lineages in parallel when multiple fact groups appear.
+	type lineageReq struct {
+		generationID   string
+		lineageGroupID string
+	}
+	uniqueLineages := make([]lineageReq, 0)
+	seenLineages := make(map[string]struct{})
+	for _, doc := range docs {
+		if doc.Type != domain.MemoryTypeFact || doc.NodeID == "" {
+			continue
+		}
+		if _, ok := originalScores[doc.NodeID]; !ok {
+			continue
+		}
+		lineageGroupID := lineageGroupIDFromMetadata(doc.Metadata)
+		if lineageGroupID == "" {
+			continue
+		}
+		if _, dup := seenLineages[lineageGroupID]; dup {
+			continue
+		}
+		seenLineages[lineageGroupID] = struct{}{}
+		uniqueLineages = append(uniqueLineages, lineageReq{generationID: doc.GenerationID, lineageGroupID: lineageGroupID})
+	}
+	lineageCache := make(map[string]domain.FactLineage, len(uniqueLineages))
+	if len(uniqueLineages) == 1 {
+		req := uniqueLineages[0]
+		if lv, lErr := e.repo.ListFactLineageByKey(ctx, input.UserID, req.generationID, req.lineageGroupID); lErr == nil && len(lv.Entries) >= 2 && lv.CurrentHeadID != "" {
+			lineageCache[req.lineageGroupID] = lv
+		}
+	} else if len(uniqueLineages) > 1 {
+		results := make([]domain.FactLineage, len(uniqueLineages))
+		valid := make([]bool, len(uniqueLineages))
+		var lineageWG sync.WaitGroup
+		sem := make(chan struct{}, 8)
+		for i, req := range uniqueLineages {
+			i, req := i, req
+			sem <- struct{}{}
+			lineageWG.Go(func() {
+				defer func() { <-sem }()
+				if lv, lErr := e.repo.ListFactLineageByKey(ctx, input.UserID, req.generationID, req.lineageGroupID); lErr == nil && len(lv.Entries) >= 2 && lv.CurrentHeadID != "" {
+					results[i] = lv
+					valid[i] = true
+				}
+			})
+		}
+		lineageWG.Wait()
+		for i, req := range uniqueLineages {
+			if valid[i] {
+				lineageCache[req.lineageGroupID] = results[i]
+			}
+		}
+	}
+
 	for _, doc := range docs {
 		if doc.Type != domain.MemoryTypeFact || doc.NodeID == "" {
 			continue
@@ -1255,12 +1316,7 @@ func (e *Engine) canonicalizeSupersededScores(ctx context.Context, input domain.
 		}
 		lineage, ok := lineageCache[lineageGroupID]
 		if !ok {
-			lineageValue, lineageErr := e.repo.ListFactLineageByKey(ctx, input.UserID, doc.GenerationID, lineageGroupID)
-			if lineageErr != nil || len(lineageValue.Entries) < 2 || lineageValue.CurrentHeadID == "" {
-				continue
-			}
-			lineage = lineageValue
-			lineageCache[lineageGroupID] = lineage
+			continue
 		}
 		var head domain.FactLineageEntry
 		for _, entry := range lineage.Entries {

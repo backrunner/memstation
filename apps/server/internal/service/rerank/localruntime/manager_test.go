@@ -690,5 +690,30 @@ func TestLiveManagedMLXReranker(t *testing.T) {
 				t.Fatalf("unexpected score ordering on %q: %+v", target, m)
 			}
 		}
+
+		// Verify speculative /rerank/prepare + single-call /rerank/cascade parity on cold query.
+		svc.ClearCache()
+		coldQuery := "Which cities in Japan did Alice visit during summer?"
+		svc.PrepareQuery(ctx, coldQuery, []string{"mlx:" + model, "mlx:" + swapModel})
+		time.Sleep(40 * time.Millisecond)
+		cascadeOut, supported, err := svc.RerankCascade(ctx, domain.RerankCascadeInput{
+			UserID:      "live-user",
+			Query:       coldQuery,
+			Stage1Model: "mlx:" + model,
+			Stage2Model: "mlx:" + swapModel,
+			PromoteK:    2,
+			Documents:   docs,
+		})
+		if err != nil || !supported || cascadeOut.Stage2Err != nil {
+			t.Fatalf("live MLX single-call cascade failed: out=%+v supported=%v err=%v", cascadeOut, supported, err)
+		}
+		if len(cascadeOut.Stage1Results) != 3 || len(cascadeOut.Stage2Results) != 2 {
+			t.Fatalf("unexpected live MLX cascade counts: %+v", cascadeOut)
+		}
+		t.Logf("live MLX single-call cascade: stage1=%.2fms stage2=%.2fms top=%+v",
+			cascadeOut.Stage1Millis, cascadeOut.Stage2Millis, cascadeOut.Stage2Results[0])
+		if cascadeOut.Stage2Results[0].Score <= 0.8 || (cascadeOut.Stage2Results[0].DocumentID != "relevant" && cascadeOut.Stage2Results[0].DocumentID != "relevant_dup") {
+			t.Fatalf("unexpected live MLX cascade top result: %+v", cascadeOut.Stage2Results)
+		}
 	}
 }

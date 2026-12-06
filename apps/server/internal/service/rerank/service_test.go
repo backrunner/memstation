@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"memstation/apps/server/internal/domain"
 	"memstation/apps/server/internal/provider"
@@ -241,5 +243,210 @@ func TestServiceRerankPairCacheFullAndPartialHits(t *testing.T) {
 	}
 	if httpCalls.Load() != 3 {
 		t.Fatalf("expected cache isolation across users, got %d calls", httpCalls.Load())
+	}
+}
+
+func TestServicePrepareQueryLocalMLXOnly(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu          sync.Mutex
+		gotQuery    string
+		gotModels   []string
+		cloudCalled atomic.Int32
+		done        = make(chan struct{}, 1)
+	)
+	mlxServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rerank/prepare" {
+			t.Errorf("unexpected MLX path %q", r.URL.Path)
+			http.Error(w, "bad path", http.StatusNotFound)
+			return
+		}
+		var body struct {
+			Query  string   `json:"query"`
+			Models []string `json:"models"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode prepare payload: %v", err)
+			return
+		}
+		mu.Lock()
+		gotQuery = body.Query
+		gotModels = body.Models
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "accepted"})
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+	}))
+	defer mlxServer.Close()
+
+	cloudServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		cloudCalled.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer cloudServer.Close()
+
+	service := NewService(provider.StaticConfigResolver{
+		domain.ProviderMLX:    {BaseURL: mlxServer.URL, APIKey: "mlx-key"},
+		domain.ProviderCohere: {BaseURL: cloudServer.URL, APIKey: "cohere-key"},
+	}, "mlx:qwen3-0.6b", 0)
+
+	service.PrepareQuery(context.Background(), "where did Alice go?", []string{
+		"mlx:qwen3-0.6b",
+		"mlx:qwen3-4b",
+		"mlx:qwen3-0.6b",
+		"cohere:rerank-v3.5",
+	})
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for MLX /rerank/prepare")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotQuery != "where did Alice go?" || len(gotModels) != 2 || gotModels[0] != "qwen3-0.6b" || gotModels[1] != "qwen3-4b" {
+		t.Fatalf("unexpected prepare payload: query=%q models=%v", gotQuery, gotModels)
+	}
+	if cloudCalled.Load() != 0 {
+		t.Fatalf("PrepareQuery must not call cloud rerankers, got %d calls", cloudCalled.Load())
+	}
+}
+
+func TestServiceRerankCascadeSingleCallCachingAndFallback(t *testing.T) {
+	t.Parallel()
+
+	var (
+		cascadeCalls atomic.Int32
+		rerankCalls  atomic.Int32
+		failStage2   atomic.Bool
+	)
+	mlxServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rerank/cascade":
+			cascadeCalls.Add(1)
+			var req struct {
+				Stage1Model string   `json:"stage1_model"`
+				Stage2Model string   `json:"stage2_model"`
+				Query       string   `json:"query"`
+				Documents   []string `json:"documents"`
+				DocumentIDs []string `json:"document_ids"`
+				PromoteK    int      `json:"promote_k"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if req.Stage1Model != "qwen3-0.6b" || req.Stage2Model != "qwen3-4b" || req.PromoteK != 2 || len(req.DocumentIDs) != 3 {
+				http.Error(w, "unexpected cascade payload", http.StatusBadRequest)
+				return
+			}
+			resp := map[string]any{
+				"stage1_results": []map[string]any{
+					{"index": 2, "relevance_score": 0.90},
+					{"index": 0, "relevance_score": 0.70},
+					{"index": 1, "relevance_score": 0.10},
+				},
+				"meta": map[string]any{"stage1_ms": 12.5, "stage2_ms": 34.5},
+			}
+			if failStage2.Load() {
+				resp["stage2_error"] = "stage2 temporarily unloaded"
+			} else {
+				resp["stage2_results"] = []map[string]any{
+					{"index": 0, "relevance_score": 0.96},
+					{"index": 2, "relevance_score": 0.62},
+				}
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		case "/rerank":
+			rerankCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": []map[string]any{}})
+		default:
+			http.Error(w, "not found", http.StatusNotFound)
+		}
+	}))
+	defer mlxServer.Close()
+
+	service := NewService(provider.StaticConfigResolver{
+		domain.ProviderMLX:    {BaseURL: mlxServer.URL, APIKey: "mlx-key"},
+		domain.ProviderCohere: {BaseURL: mlxServer.URL, APIKey: "cohere-key"},
+	}, "mlx:qwen3-0.6b", 0)
+
+	docs := []domain.RerankDocument{
+		{ID: "d0", Text: "Alice visited Kyoto."},
+		{ID: "d1", Text: "Bob likes tea."},
+		{ID: "d2", Text: "Alice planned a trip to Japan."},
+	}
+
+	// Mixed MLX + Cloud must return supported=false without hitting /rerank/cascade.
+	if _, supported, err := service.RerankCascade(context.Background(), domain.RerankCascadeInput{
+		UserID:      "u1",
+		Query:       "Where did Alice travel?",
+		Stage1Model: "mlx:qwen3-0.6b",
+		Stage2Model: "cohere:rerank-v3.5",
+		PromoteK:    2,
+		Documents:   docs,
+	}); err != nil || supported {
+		t.Fatalf("expected mixed provider cascade unsupported, got supported=%v err=%v", supported, err)
+	}
+
+	// Cold MLX+MLX cascade uses single HTTP /rerank/cascade and populates both stage caches.
+	out, supported, err := service.RerankCascade(context.Background(), domain.RerankCascadeInput{
+		UserID:      "u1",
+		Query:       "Where did Alice travel?",
+		Stage1Model: "mlx:qwen3-0.6b",
+		Stage2Model: "mlx:qwen3-4b",
+		PromoteK:    2,
+		Documents:   docs,
+	})
+	if err != nil || !supported || out.Stage2Err != nil {
+		t.Fatalf("cold MLX cascade failed: out=%+v supported=%v err=%v", out, supported, err)
+	}
+	if cascadeCalls.Load() != 1 || len(out.Stage1Results) != 3 || len(out.Stage2Results) != 2 {
+		t.Fatalf("unexpected cascade result: calls=%d out=%+v", cascadeCalls.Load(), out)
+	}
+	if out.Stage2Results[0].DocumentID != "d0" || out.Stage2Results[0].Score != 0.96 {
+		t.Fatalf("unexpected stage2 top hit: %+v", out.Stage2Results)
+	}
+
+	// Subsequent single-stage Rerank on Stage-2 cached docs must hit scoreCache (0 HTTP calls!).
+	cachedS2, err := service.Rerank(context.Background(), domain.RerankInput{
+		UserID:    "u1",
+		Query:     "Where did Alice travel?",
+		Model:     "mlx:qwen3-4b",
+		Documents: []domain.RerankDocument{docs[0], docs[2]},
+	})
+	if err != nil || rerankCalls.Load() != 0 || len(cachedS2) != 2 || cachedS2[0].DocumentID != "d0" {
+		t.Fatalf("expected stage2 scoreCache hit after cascade, got calls=%d res=%+v err=%v", rerankCalls.Load(), cachedS2, err)
+	}
+
+	// Warm Stage-1 cache returns supported=false so caller reuses cached scores cleanly.
+	if _, warmSupported, err := service.RerankCascade(context.Background(), domain.RerankCascadeInput{
+		UserID:      "u1",
+		Query:       "Where did Alice travel?",
+		Stage1Model: "mlx:qwen3-0.6b",
+		Stage2Model: "mlx:qwen3-4b",
+		PromoteK:    2,
+		Documents:   docs,
+	}); err != nil || warmSupported {
+		t.Fatalf("expected warm cache to defer to standard cached path, got supported=%v err=%v", warmSupported, err)
+	}
+
+	// Stage-2 failure inside /rerank/cascade retains valid Stage-1 results + sets Stage2Err.
+	failStage2.Store(true)
+	degraded, supported, err := service.RerankCascade(context.Background(), domain.RerankCascadeInput{
+		UserID:      "u2",
+		Query:       "Where did Alice travel?",
+		Stage1Model: "mlx:qwen3-0.6b",
+		Stage2Model: "mlx:qwen3-4b",
+		PromoteK:    2,
+		Documents:   docs,
+	})
+	if err != nil || !supported || degraded.Stage2Err == nil || len(degraded.Stage1Results) != 3 {
+		t.Fatalf("expected stage2 degraded result with stage1 preserved, got out=%+v supported=%v err=%v", degraded, supported, err)
 	}
 }

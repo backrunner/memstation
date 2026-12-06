@@ -1,10 +1,12 @@
 package rerank
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"sort"
@@ -347,7 +349,286 @@ func (s *Service) withTimeout(ctx context.Context) (context.Context, context.Can
 	return context.WithTimeout(ctx, timeout)
 }
 
-var _ ports.Reranker = (*Service)(nil)
+// PrepareQuery triggers non-blocking speculative query-prefix KV prefill on
+// local MLX rerankers while upstream DB/entity recall executes. Cloud rerankers
+// are ignored so no external network calls or billing events are generated.
+func (s *Service) PrepareQuery(ctx context.Context, query string, models []string) {
+	if s == nil || s.resolver == nil || s.client == nil {
+		return
+	}
+	trimmedQuery := strings.TrimSpace(query)
+	if trimmedQuery == "" || len(models) == 0 {
+		return
+	}
+	type endpointKey struct {
+		baseURL string
+		apiKey  string
+	}
+	grouped := make(map[endpointKey][]string)
+	seenModels := make(map[string]struct{}, len(models))
+	for _, rawModel := range models {
+		modelRef := strings.TrimSpace(rawModel)
+		if modelRef == "" {
+			continue
+		}
+		if _, dup := seenModels[modelRef]; dup {
+			continue
+		}
+		seenModels[modelRef] = struct{}{}
+		rt, err := s.resolveRuntime(ctx, modelRef)
+		if err != nil || rt.Provider != domain.ProviderMLX || rt.BaseURL == "" || rt.Model == "" {
+			continue
+		}
+		key := endpointKey{baseURL: strings.TrimRight(rt.BaseURL, "/"), apiKey: rt.APIKey}
+		grouped[key] = append(grouped[key], rt.Model)
+	}
+	if len(grouped) == 0 {
+		return
+	}
+	for ep, modelList := range grouped {
+		body, err := json.Marshal(map[string]any{
+			"query":  trimmedQuery,
+			"models": modelList,
+		})
+		if err != nil {
+			continue
+		}
+		endpoint := ep.baseURL + "/rerank/prepare"
+		apiKey := ep.apiKey
+		go func() {
+			prepCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+			defer cancel()
+			req, reqErr := http.NewRequestWithContext(prepCtx, http.MethodPost, endpoint, bytes.NewReader(body))
+			if reqErr != nil {
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json")
+			if apiKey != "" {
+				req.Header.Set("Authorization", "Bearer "+apiKey)
+			}
+			resp, doErr := s.client.Do(req)
+			if doErr != nil || resp == nil {
+				return
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+		}()
+	}
+}
+
+// RerankCascade executes a two-stage cascade in a single loopback HTTP call when
+// both Stage-1 and Stage-2 resolve to the same local MLX worker and Stage-1 has
+// no cached score hits. Returns supported=false whenever standard two-stage
+// orchestration should run instead (cloud/mixed providers, or warm cache hits).
+func (s *Service) RerankCascade(ctx context.Context, input domain.RerankCascadeInput) (out domain.RerankCascadeOutput, supported bool, resultErr error) {
+	if s == nil || len(input.Documents) == 0 {
+		return domain.RerankCascadeOutput{}, true, nil
+	}
+	rt1, err := s.resolveRuntime(ctx, input.Stage1Model)
+	if err != nil || rt1.Provider != domain.ProviderMLX {
+		return domain.RerankCascadeOutput{}, false, nil
+	}
+	rt2, err := s.resolveRuntime(ctx, input.Stage2Model)
+	if err != nil || rt2.Provider != domain.ProviderMLX {
+		return domain.RerankCascadeOutput{}, false, nil
+	}
+	base1 := strings.TrimRight(rt1.BaseURL, "/")
+	base2 := strings.TrimRight(rt2.BaseURL, "/")
+	if base1 == "" || base1 != base2 {
+		return domain.RerankCascadeOutput{}, false, nil
+	}
+
+	ctx = aicall.WithDefaults(ctx, "rerank", s.processingStrategy)
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+
+	workspace, err := s.resolveScope(ctx, input.UserID)
+	if err != nil {
+		return domain.RerankCascadeOutput{}, true, err
+	}
+
+	query := strings.TrimSpace(input.Query)
+	queryHash := sha256.Sum256([]byte(query))
+
+	docTexts := make([]string, len(input.Documents))
+	docIDs := make([]string, len(input.Documents))
+	stage1Keys := make([]rerankCacheKey, len(input.Documents))
+	stage2Keys := make([]rerankCacheKey, len(input.Documents))
+	for i, item := range input.Documents {
+		text := strings.TrimSpace(item.Text)
+		docTexts[i] = text
+		docIDs[i] = item.ID
+		docHash := sha256.Sum256([]byte(text))
+		k1 := rerankCacheKey{
+			userID:    input.UserID,
+			workspace: workspace,
+			provider:  rt1.Provider,
+			baseURL:   rt1.BaseURL,
+			model:     rt1.Model,
+			queryHash: queryHash,
+			docHash:   docHash,
+		}
+		// If any Stage-1 document is already cached in the Go LRU, let the standard
+		// two-stage path reuse cached scores cleanly rather than re-scoring it.
+		if s.scoreCache != nil {
+			if _, ok := s.scoreCache.Get(k1); ok {
+				return domain.RerankCascadeOutput{}, false, nil
+			}
+		}
+		stage1Keys[i] = k1
+		stage2Keys[i] = rerankCacheKey{
+			userID:    input.UserID,
+			workspace: workspace,
+			provider:  rt2.Provider,
+			baseURL:   rt2.BaseURL,
+			model:     rt2.Model,
+			queryHash: queryHash,
+			docHash:   docHash,
+		}
+	}
+
+	promoteK := input.PromoteK
+	if promoteK <= 0 || promoteK > len(input.Documents) {
+		promoteK = len(input.Documents)
+	}
+
+	rec1, err := aicall.Start(ctx, s.ledger, input.UserID, "rerank", rt1.Model, "memstation")
+	if err != nil {
+		return domain.RerankCascadeOutput{}, true, err
+	}
+	var s1FinishErr error
+	defer func() { resultErr = errors.Join(resultErr, rec1.Finish(ctx, s1FinishErr)) }()
+
+	endpoint := base1 + "/rerank/cascade"
+	raw, _, err := provider.DoJSONRequest(
+		ctx,
+		s.client,
+		rt1.Provider,
+		http.MethodPost,
+		endpoint,
+		rerankHeaders(rt1.APIKey),
+		map[string]any{
+			"stage1_model": rt1.Model,
+			"stage2_model": rt2.Model,
+			"query":        query,
+			"documents":    docTexts,
+			"document_ids": docIDs,
+			"promote_k":    promoteK,
+		},
+	)
+	if err != nil {
+		s1FinishErr = err
+		return domain.RerankCascadeOutput{}, true, err
+	}
+
+	type cascadeItem struct {
+		Index          *int     `json:"index"`
+		RelevanceScore *float64 `json:"relevance_score"`
+	}
+	type cascadeResponse struct {
+		Stage1Results []cascadeItem `json:"stage1_results"`
+		Stage2Results []cascadeItem `json:"stage2_results"`
+		Stage2Error   string        `json:"stage2_error"`
+		Meta          struct {
+			Stage1MS float64 `json:"stage1_ms"`
+			Stage2MS float64 `json:"stage2_ms"`
+		} `json:"meta"`
+	}
+	var resp cascadeResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		s1FinishErr = err
+		return domain.RerankCascadeOutput{}, true, err
+	}
+	if len(resp.Stage1Results) != len(input.Documents) {
+		s1FinishErr = errors.New("cascade stage1 response is incomplete")
+		return domain.RerankCascadeOutput{}, true, s1FinishErr
+	}
+
+	seen1 := make([]bool, len(input.Documents))
+	stage1Results := make([]domain.RerankResult, 0, len(resp.Stage1Results))
+	for _, item := range resp.Stage1Results {
+		if item.Index == nil || item.RelevanceScore == nil {
+			s1FinishErr = errors.New("cascade stage1 response is missing index or relevance_score")
+			return domain.RerankCascadeOutput{}, true, s1FinishErr
+		}
+		idx, score := *item.Index, *item.RelevanceScore
+		if idx < 0 || idx >= len(input.Documents) || seen1[idx] || math.IsNaN(score) || math.IsInf(score, 0) || score < 0 || score > 1 {
+			s1FinishErr = errors.New("cascade stage1 response contains invalid index or relevance_score")
+			return domain.RerankCascadeOutput{}, true, s1FinishErr
+		}
+		seen1[idx] = true
+		stage1Results = append(stage1Results, domain.RerankResult{
+			DocumentID: input.Documents[idx].ID,
+			Index:      idx,
+			Score:      score,
+		})
+	}
+	if s.scoreCache != nil {
+		for _, r := range stage1Results {
+			s.scoreCache.Set(stage1Keys[r.Index], r.Score)
+		}
+	}
+
+	out = domain.RerankCascadeOutput{
+		Stage1Results: stage1Results,
+		Stage1Millis:  resp.Meta.Stage1MS,
+		Stage2Millis:  resp.Meta.Stage2MS,
+	}
+
+	// Record Stage-2 ledger entry cleanly to match two-call observability.
+	rec2, ledgerErr := aicall.Start(ctx, s.ledger, input.UserID, "rerank", rt2.Model, "memstation")
+	if ledgerErr != nil {
+		out.Stage2Err = ledgerErr
+		return out, true, nil
+	}
+	if strings.TrimSpace(resp.Stage2Error) != "" {
+		out.Stage2Err = errors.New(strings.TrimSpace(resp.Stage2Error))
+		_ = rec2.Finish(ctx, out.Stage2Err)
+		return out, true, nil
+	}
+	if len(resp.Stage2Results) != promoteK {
+		out.Stage2Err = errors.New("cascade stage2 response is incomplete")
+		_ = rec2.Finish(ctx, out.Stage2Err)
+		return out, true, nil
+	}
+
+	seen2 := make([]bool, len(input.Documents))
+	stage2Results := make([]domain.RerankResult, 0, len(resp.Stage2Results))
+	for _, item := range resp.Stage2Results {
+		if item.Index == nil || item.RelevanceScore == nil {
+			out.Stage2Err = errors.New("cascade stage2 response is missing index or relevance_score")
+			_ = rec2.Finish(ctx, out.Stage2Err)
+			return out, true, nil
+		}
+		idx, score := *item.Index, *item.RelevanceScore
+		if idx < 0 || idx >= len(input.Documents) || seen2[idx] || math.IsNaN(score) || math.IsInf(score, 0) || score < 0 || score > 1 {
+			out.Stage2Err = errors.New("cascade stage2 response contains invalid index or relevance_score")
+			_ = rec2.Finish(ctx, out.Stage2Err)
+			return out, true, nil
+		}
+		seen2[idx] = true
+		stage2Results = append(stage2Results, domain.RerankResult{
+			DocumentID: input.Documents[idx].ID,
+			Index:      idx,
+			Score:      score,
+		})
+	}
+	if s.scoreCache != nil {
+		for _, r := range stage2Results {
+			s.scoreCache.Set(stage2Keys[r.Index], r.Score)
+		}
+	}
+	_ = rec2.Finish(ctx, nil)
+	out.Stage2Results = stage2Results
+	return out, true, nil
+}
+
+var (
+	_ ports.Reranker        = (*Service)(nil)
+	_ ports.QueryPreparer   = (*Service)(nil)
+	_ ports.CascadeReranker = (*Service)(nil)
+)
 
 func rerankHeaders(key string) map[string]string {
 	headers := map[string]string{}

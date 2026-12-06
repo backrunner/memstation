@@ -23,6 +23,19 @@ type Reranker interface {
 	Rerank(ctx context.Context, input domain.RerankInput) ([]domain.RerankResult, error)
 }
 
+// QueryPreparer is an optional capability implemented by local rerankers (e.g. MLX)
+// to speculatively prefill query prefix KV caches while DB/entity recall runs.
+type QueryPreparer interface {
+	PrepareQuery(ctx context.Context, query string, models []string)
+}
+
+// CascadeReranker is an optional capability implemented when both Stage-1 and
+// Stage-2 models reside on the same local runtime, collapsing two sequential
+// HTTP round-trips into one single-call cascade.
+type CascadeReranker interface {
+	RerankCascade(ctx context.Context, input domain.RerankCascadeInput) (domain.RerankCascadeOutput, bool, error)
+}
+
 type VectorStore interface {
 	Search(ctx context.Context, input domain.VectorSearchInput) ([]domain.VectorSearchResult, error)
 	Upsert(ctx context.Context, input domain.VectorUpsertRequest) error

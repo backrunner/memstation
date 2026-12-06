@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"memstation/apps/server/internal/aicall"
@@ -80,16 +81,35 @@ func (s *Service) Search(ctx context.Context, input domain.SearchInput) (domain.
 			return domain.SearchResult{Memories: []domain.MemoryDocument{}}, nil
 		}
 	}
+	var (
+		watermarks        []domain.StreamWatermark
+		watermarksPartial bool
+		watermarksErr     error
+		wmWG              sync.WaitGroup
+	)
+	wmCtx, wmCancel := context.WithCancel(ctx)
+	defer func() {
+		wmCancel()
+		wmWG.Wait()
+	}()
+	if s.watermarks != nil {
+		wmWG.Go(func() {
+			watermarks, watermarksPartial, watermarksErr = s.watermarks.Watermarks(wmCtx)
+		})
+	}
 	result, err := s.engine.Search(ctx, input)
 	if err != nil {
 		return domain.SearchResult{}, err
 	}
-	if input.AsOf == nil && input.KnownAt == nil {
-		s.hydrateRelatedDocumentsBatch(ctx, memoryDocumentPointers(result.Memories))
-	}
 	returned := len(result.Memories)
-	if err = s.filterLiveSearch(ctx, input.UserID, &result, input.AsOf != nil || input.KnownAt != nil); err != nil {
-		return domain.SearchResult{}, err
+	if input.AsOf == nil && input.KnownAt == nil {
+		if err = s.hydrateAndFilterLiveSearch(ctx, input.UserID, &result); err != nil {
+			return domain.SearchResult{}, err
+		}
+	} else {
+		if err = s.filterLiveSearch(ctx, input.UserID, &result, true); err != nil {
+			return domain.SearchResult{}, err
+		}
 	}
 	if err = security.RequireCapability(ctx, domain.CapabilityMemoryRead); err != nil {
 		return domain.SearchResult{}, err
@@ -117,7 +137,8 @@ func (s *Service) Search(ctx context.Context, input domain.SearchInput) (domain.
 	}
 	result.Trace.Watermarks = []domain.StreamWatermark{}
 	if s.watermarks != nil {
-		result.Trace.Watermarks, result.Trace.WatermarksPartial, err = s.watermarks.Watermarks(ctx)
+		wmWG.Wait()
+		result.Trace.Watermarks, result.Trace.WatermarksPartial, err = watermarks, watermarksPartial, watermarksErr
 		if err != nil {
 			result.Trace.Degraded = true
 			if result.Trace.FailureCode == "" {
@@ -956,15 +977,52 @@ func firstNonEmptyString(values ...string) string {
 	return ""
 }
 
+type relatedInfo struct {
+	weight       float64
+	relationType string
+}
+
+type hydratedRelatedGroup struct {
+	userID         string
+	generationID   string
+	items          []*domain.MemoryDocument
+	docByNodeID    map[string]domain.MemoryDocument
+	relatedBySeed  map[string]map[string]relatedInfo
+	relatedNodeIDs map[string]struct{}
+}
+
 func (s *Service) hydrateRelatedDocuments(ctx context.Context, item *domain.MemoryDocument) {
 	s.hydrateRelatedDocumentsBatch(ctx, []*domain.MemoryDocument{item})
 }
 
 func (s *Service) hydrateRelatedDocumentsBatch(ctx context.Context, items []*domain.MemoryDocument) {
-	if s.repo == nil || len(items) == 0 {
-		return
+	groups := s.prepareRelatedHydrationGroups(ctx, items)
+	for _, group := range groups {
+		if len(group.relatedBySeed) == 0 {
+			continue
+		}
+		if len(group.relatedNodeIDs) > 0 {
+			lookupIDs := make([]string, 0, len(group.relatedNodeIDs))
+			for nodeID := range group.relatedNodeIDs {
+				lookupIDs = append(lookupIDs, nodeID)
+			}
+			if documents, err := s.repo.ListDocumentsByNodeIDsInGeneration(ctx, group.userID, group.generationID, lookupIDs); err == nil && len(documents) > 0 {
+				for _, document := range documents {
+					if document.NodeID == "" {
+						continue
+					}
+					group.docByNodeID[document.NodeID] = document
+				}
+			}
+		}
+		applyHydratedRelatedDocuments(group.items, group.relatedBySeed, group.docByNodeID)
 	}
-	lineageCache := make(map[string]domain.FactLineage)
+}
+
+func (s *Service) prepareRelatedHydrationGroups(ctx context.Context, items []*domain.MemoryDocument) []*hydratedRelatedGroup {
+	if s.repo == nil || len(items) == 0 {
+		return nil
+	}
 	type batchGroup struct {
 		userID       string
 		generationID string
@@ -989,58 +1047,32 @@ func (s *Service) hydrateRelatedDocumentsBatch(ctx context.Context, items []*dom
 		}
 		group.items = append(group.items, item)
 	}
+	out := make([]*hydratedRelatedGroup, 0, len(groupOrder))
+	lineageCache := make(map[string]domain.FactLineage)
 	for _, key := range groupOrder {
 		group := groups[key]
 		if group == nil || len(group.items) == 0 {
 			continue
 		}
 
-		seedNodeIDs := make([]string, 0, len(group.items))
 		seedSet := make(map[string]struct{}, len(group.items))
 		docByNodeID := make(map[string]domain.MemoryDocument, len(group.items))
 		for _, item := range group.items {
 			if item == nil || item.NodeID == "" {
 				continue
 			}
-			seedNodeIDs = append(seedNodeIDs, item.NodeID)
 			seedSet[item.NodeID] = struct{}{}
 			docByNodeID[item.NodeID] = *item
 		}
-		if len(seedNodeIDs) == 0 {
+		if len(seedSet) == 0 {
 			continue
 		}
-		seedNodeIDs = seedNodeIDs[:0]
+		seedNodeIDs := make([]string, 0, len(seedSet))
 		for nodeID := range seedSet {
 			seedNodeIDs = append(seedNodeIDs, nodeID)
 		}
 		sort.Strings(seedNodeIDs)
 
-		if evidences, err := s.repo.ListEvidencesByNodeIDs(ctx, group.userID, seedNodeIDs); err == nil && len(evidences) > 0 {
-			evidenceByNodeID := make(map[string][]domain.MemoryEvidence, len(seedNodeIDs))
-			for _, evidence := range evidences {
-				if evidence.NodeID == "" {
-					continue
-				}
-				evidenceByNodeID[evidence.NodeID] = append(evidenceByNodeID[evidence.NodeID], evidence)
-			}
-			for _, item := range group.items {
-				if item == nil || item.NodeID == "" {
-					continue
-				}
-				if nodeEvidences, ok := evidenceByNodeID[item.NodeID]; ok {
-					item.Evidences = nodeEvidences
-				}
-			}
-		}
-
-		for _, item := range group.items {
-			s.hydrateFactLineageWithCache(ctx, item, lineageCache)
-		}
-
-		type relatedInfo struct {
-			weight       float64
-			relationType string
-		}
 		relatedBySeed := make(map[string]map[string]relatedInfo, len(seedNodeIDs))
 		relatedNodeIDs := make(map[string]struct{})
 		precomputedSeeds := make(map[string]struct{})
@@ -1048,13 +1080,13 @@ func (s *Service) hydrateRelatedDocumentsBatch(ctx context.Context, items []*dom
 			if seedNodeID == "" || relatedNodeID == "" || seedNodeID == relatedNodeID {
 				return
 			}
-			items := relatedBySeed[seedNodeID]
-			if items == nil {
-				items = map[string]relatedInfo{}
-				relatedBySeed[seedNodeID] = items
+			relItems := relatedBySeed[seedNodeID]
+			if relItems == nil {
+				relItems = map[string]relatedInfo{}
+				relatedBySeed[seedNodeID] = relItems
 			}
-			if current, ok := items[relatedNodeID]; !ok || info.weight > current.weight {
-				items[relatedNodeID] = info
+			if current, ok := relItems[relatedNodeID]; !ok || info.weight > current.weight {
+				relItems[relatedNodeID] = info
 			}
 			if _, ok := seedSet[relatedNodeID]; !ok {
 				relatedNodeIDs[relatedNodeID] = struct{}{}
@@ -1086,86 +1118,196 @@ func (s *Service) hydrateRelatedDocumentsBatch(ctx context.Context, items []*dom
 			}
 			relationSeedNodeIDs = append(relationSeedNodeIDs, nodeID)
 		}
-		if len(relationSeedNodeIDs) > 0 {
-			if relations, err := s.repo.RecallRelations(ctx, domain.RelationQuery{UserID: group.userID, GenerationID: group.generationID, NodeIDs: relationSeedNodeIDs, MaxHops: 1}); err == nil {
-				for _, relation := range relations {
-					if isTemporalRelationTypeForHydration(relation.RelationType) {
-						continue
-					}
-					if _, ok := seedSet[relation.SrcNodeID]; ok {
-						if _, precomputed := precomputedSeeds[relation.SrcNodeID]; !precomputed {
-							addRelated(relation.SrcNodeID, relation.DstNodeID, relatedInfo{weight: relation.Weight, relationType: relation.RelationType})
-						}
-					}
-					if _, ok := seedSet[relation.DstNodeID]; ok {
-						if _, precomputed := precomputedSeeds[relation.DstNodeID]; !precomputed {
-							addRelated(relation.DstNodeID, relation.SrcNodeID, relatedInfo{weight: relation.Weight, relationType: relation.RelationType})
-						}
-					}
-				}
-			}
-		}
-		if len(relatedBySeed) == 0 {
-			continue
-		}
 
-		if len(relatedNodeIDs) > 0 {
-			lookupIDs := make([]string, 0, len(relatedNodeIDs))
-			for nodeID := range relatedNodeIDs {
-				lookupIDs = append(lookupIDs, nodeID)
-			}
-			if documents, err := s.repo.ListDocumentsByNodeIDsInGeneration(ctx, group.userID, group.generationID, lookupIDs); err == nil && len(documents) > 0 {
-				for _, document := range documents {
-					if document.NodeID == "" {
-						continue
-					}
-					docByNodeID[document.NodeID] = document
-				}
-			}
+		// Collect unique fact-lineage lookups not yet cached so evidences,
+		// lineages, and 1-hop relations all execute concurrently.
+		type lineageLookup struct {
+			cacheKey       string
+			userID         string
+			generationID   string
+			lineageGroupID string
+			factID         string
 		}
-
+		lineageLookups := make([]lineageLookup, 0)
+		seenLookups := make(map[string]struct{})
 		for _, item := range group.items {
-			if item == nil || item.NodeID == "" {
+			if item == nil || item.Type != domain.MemoryTypeFact {
 				continue
 			}
-			items := relatedBySeed[item.NodeID]
-			if len(items) == 0 {
-				item.Related = nil
+			lineageGroupID := ""
+			if item.Lineage != nil {
+				lineageGroupID = strings.TrimSpace(item.Lineage.LineageGroupID)
+			}
+			if lineageGroupID == "" {
+				lineageGroupID = strings.TrimSpace(stringMetadataValue(item.Metadata, "lineage_group_id"))
+			}
+			cacheKey := ""
+			if lineageGroupID != "" {
+				cacheKey = "group:" + item.GenerationID + ":" + lineageGroupID
+			} else {
+				cacheKey = "fact:" + item.GenerationID + ":" + item.ID
+			}
+			if _, ok := lineageCache[cacheKey]; ok {
 				continue
 			}
-			related := make([]domain.RelatedMemory, 0, len(items))
-			for nodeID, info := range items {
-				document, ok := docByNodeID[nodeID]
-				if !ok || document.ID == "" {
-					continue
-				}
-				related = append(related, domain.RelatedMemory{
-					NodeID:       document.NodeID,
-					DocumentID:   document.ID,
-					DocumentType: string(document.Type),
-					RelationType: info.relationType,
-					Weight:       info.weight,
+			if _, dup := seenLookups[cacheKey]; dup {
+				continue
+			}
+			seenLookups[cacheKey] = struct{}{}
+			lineageLookups = append(lineageLookups, lineageLookup{
+				cacheKey:       cacheKey,
+				userID:         item.UserID,
+				generationID:   item.GenerationID,
+				lineageGroupID: lineageGroupID,
+				factID:         item.ID,
+			})
+		}
+
+		var (
+			evidences    []domain.MemoryEvidence
+			evidenceErr  error
+			relations    []domain.MemoryRelation
+			relationErr  error
+			fetchedLines = make([]domain.FactLineage, len(lineageLookups))
+			fetchedOK    = make([]bool, len(lineageLookups))
+			wg           sync.WaitGroup
+		)
+		wg.Go(func() {
+			evidences, evidenceErr = s.repo.ListEvidencesByNodeIDs(ctx, group.userID, seedNodeIDs)
+		})
+		if len(relationSeedNodeIDs) > 0 {
+			wg.Go(func() {
+				relations, relationErr = s.repo.RecallRelations(ctx, domain.RelationQuery{
+					UserID:       group.userID,
+					GenerationID: group.generationID,
+					NodeIDs:      relationSeedNodeIDs,
+					MaxHops:      1,
+				})
+			})
+		}
+		if len(lineageLookups) > 0 {
+			sem := make(chan struct{}, 8)
+			for i, lookup := range lineageLookups {
+				i, lookup := i, lookup
+				sem <- struct{}{}
+				wg.Go(func() {
+					defer func() { <-sem }()
+					var (
+						lv   domain.FactLineage
+						lErr error
+					)
+					if lookup.lineageGroupID != "" {
+						lv, lErr = s.repo.ListFactLineageByKey(ctx, lookup.userID, lookup.generationID, lookup.lineageGroupID)
+					} else {
+						lv, lErr = s.repo.ListFactLineage(ctx, lookup.userID, lookup.generationID, lookup.factID)
+					}
+					if lErr == nil && len(lv.Entries) > 0 {
+						fetchedLines[i] = lv
+						fetchedOK[i] = true
+					}
 				})
 			}
-			sort.Slice(related, func(i, j int) bool {
-				if related[i].Weight == related[j].Weight {
-					return related[i].DocumentID < related[j].DocumentID
-				}
-				return related[i].Weight > related[j].Weight
-			})
-			item.Related = related
 		}
+		wg.Wait()
+
+		if evidenceErr == nil && len(evidences) > 0 {
+			evidenceByNodeID := make(map[string][]domain.MemoryEvidence, len(seedNodeIDs))
+			for _, evidence := range evidences {
+				if evidence.NodeID == "" {
+					continue
+				}
+				evidenceByNodeID[evidence.NodeID] = append(evidenceByNodeID[evidence.NodeID], evidence)
+			}
+			for _, item := range group.items {
+				if item == nil || item.NodeID == "" {
+					continue
+				}
+				if nodeEvidences, ok := evidenceByNodeID[item.NodeID]; ok {
+					item.Evidences = nodeEvidences
+				}
+			}
+		}
+
+		for i, lookup := range lineageLookups {
+			if fetchedOK[i] {
+				lineageCache[lookup.cacheKey] = fetchedLines[i]
+			}
+		}
+		for _, item := range group.items {
+			applyFactLineageFromCache(item, lineageCache)
+		}
+
+		if relationErr == nil && len(relations) > 0 {
+			for _, relation := range relations {
+				if isTemporalRelationTypeForHydration(relation.RelationType) {
+					continue
+				}
+				if _, ok := seedSet[relation.SrcNodeID]; ok {
+					if _, precomputed := precomputedSeeds[relation.SrcNodeID]; !precomputed {
+						addRelated(relation.SrcNodeID, relation.DstNodeID, relatedInfo{weight: relation.Weight, relationType: relation.RelationType})
+					}
+				}
+				if _, ok := seedSet[relation.DstNodeID]; ok {
+					if _, precomputed := precomputedSeeds[relation.DstNodeID]; !precomputed {
+						addRelated(relation.DstNodeID, relation.SrcNodeID, relatedInfo{weight: relation.Weight, relationType: relation.RelationType})
+					}
+				}
+			}
+		}
+
+		out = append(out, &hydratedRelatedGroup{
+			userID:         group.userID,
+			generationID:   group.generationID,
+			items:          group.items,
+			docByNodeID:    docByNodeID,
+			relatedBySeed:  relatedBySeed,
+			relatedNodeIDs: relatedNodeIDs,
+		})
+	}
+	return out
+}
+
+func applyHydratedRelatedDocuments(items []*domain.MemoryDocument, relatedBySeed map[string]map[string]relatedInfo, docByNodeID map[string]domain.MemoryDocument) {
+	if len(relatedBySeed) == 0 {
+		return
+	}
+	for _, item := range items {
+		if item == nil || item.NodeID == "" {
+			continue
+		}
+		relItems := relatedBySeed[item.NodeID]
+		if len(relItems) == 0 {
+			item.Related = nil
+			continue
+		}
+		related := make([]domain.RelatedMemory, 0, len(relItems))
+		for nodeID, info := range relItems {
+			document, ok := docByNodeID[nodeID]
+			if !ok || document.ID == "" {
+				continue
+			}
+			related = append(related, domain.RelatedMemory{
+				NodeID:       document.NodeID,
+				DocumentID:   document.ID,
+				DocumentType: string(document.Type),
+				RelationType: info.relationType,
+				Weight:       info.weight,
+			})
+		}
+		sort.Slice(related, func(i, j int) bool {
+			if related[i].Weight == related[j].Weight {
+				return related[i].DocumentID < related[j].DocumentID
+			}
+			return related[i].Weight > related[j].Weight
+		})
+		item.Related = related
 	}
 }
 
-func (s *Service) hydrateFactLineageWithCache(ctx context.Context, item *domain.MemoryDocument, cache map[string]domain.FactLineage) {
-	if item == nil || item.Type != domain.MemoryTypeFact {
+func applyFactLineageFromCache(item *domain.MemoryDocument, cache map[string]domain.FactLineage) {
+	if item == nil || item.Type != domain.MemoryTypeFact || len(cache) == 0 {
 		return
 	}
-	if s.repo == nil {
-		return
-	}
-	cacheKey := ""
 	lineageGroupID := ""
 	if item.Lineage != nil {
 		lineageGroupID = strings.TrimSpace(item.Lineage.LineageGroupID)
@@ -1173,37 +1315,13 @@ func (s *Service) hydrateFactLineageWithCache(ctx context.Context, item *domain.
 	if lineageGroupID == "" {
 		lineageGroupID = strings.TrimSpace(stringMetadataValue(item.Metadata, "lineage_group_id"))
 	}
+	cacheKey := "fact:" + item.GenerationID + ":" + item.ID
 	if lineageGroupID != "" {
 		cacheKey = "group:" + item.GenerationID + ":" + lineageGroupID
 	}
-
-	var lineage domain.FactLineage
-	if cache != nil && cacheKey != "" {
-		if cached, ok := cache[cacheKey]; ok {
-			lineage = cached
-		}
-	}
-	if len(lineage.Entries) == 0 {
-		var err error
-		if lineageGroupID != "" {
-			lineage, err = s.repo.ListFactLineageByKey(ctx, item.UserID, item.GenerationID, lineageGroupID)
-		} else {
-			cacheKey = "fact:" + item.GenerationID + ":" + item.ID
-			if cache != nil {
-				if cached, ok := cache[cacheKey]; ok {
-					lineage = cached
-				}
-			}
-			if len(lineage.Entries) == 0 {
-				lineage, err = s.repo.ListFactLineage(ctx, item.UserID, item.GenerationID, item.ID)
-			}
-		}
-		if err != nil || len(lineage.Entries) == 0 {
-			return
-		}
-		if cache != nil && cacheKey != "" {
-			cache[cacheKey] = lineage
-		}
+	lineage, ok := cache[cacheKey]
+	if !ok || len(lineage.Entries) == 0 {
+		return
 	}
 	aliases := make([]string, 0, len(lineage.Entries))
 	for _, entry := range lineage.Entries {

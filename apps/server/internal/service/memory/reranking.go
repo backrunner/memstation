@@ -11,6 +11,7 @@ import (
 
 	"memstation/apps/server/internal/domain"
 	"memstation/apps/server/internal/observability"
+	"memstation/apps/server/internal/ports"
 )
 
 // RerankDiagnostics distinguishes an absent reranker from failed inference and
@@ -45,6 +46,27 @@ type RerankAdmissionDiagnostics struct {
 	QueryScored   RerankAdmissionCounts `json:"query_scored"`
 	ExpansionOnly RerankAdmissionCounts `json:"expansion_only"`
 	SourceMention RerankAdmissionCounts `json:"source_mention"`
+}
+
+// prewarmRerankQuery kicks off non-blocking query-prefix KV warmup on local
+// rerankers (e.g. MLX) while DB and entity recall execute.
+func (e *Engine) prewarmRerankQuery(ctx context.Context, query string) {
+	if e == nil || e.reranker == nil || strings.TrimSpace(query) == "" {
+		return
+	}
+	preparer, ok := e.reranker.(ports.QueryPreparer)
+	if !ok {
+		return
+	}
+	cfg := e.RerankConfig()
+	if !cfg.enabled() {
+		return
+	}
+	models := []string{cfg.Model}
+	if cfg.cascadeEnabled() {
+		models = append(models, cfg.Stage2Model)
+	}
+	preparer.PrepareQuery(ctx, query, models)
 }
 
 func (e *Engine) rerankCandidates(ctx context.Context, input domain.SearchInput, candidates []searchCandidate) (scores map[string]float64, ranks map[string]int, diagnostic RerankDiagnostics) {
@@ -165,6 +187,54 @@ func (e *Engine) rerankCandidates(ctx context.Context, input domain.SearchInput,
 		return
 	}
 
+	// Single-call local MLX cascade fast path when both stages reside on the
+	// same local runtime and Stage-1 has no cached score hits.
+	if cascader, ok := e.reranker.(ports.CascadeReranker); ok {
+		cascadeStart := time.Now()
+		cascadeOut, supported, cascadeErr := cascader.RerankCascade(ctx, domain.RerankCascadeInput{
+			UserID:      input.UserID,
+			Query:       input.Query,
+			Stage1Model: cfg.Model,
+			Stage2Model: cfg.Stage2Model,
+			PromoteK:    promoteK,
+			Documents:   documents,
+		})
+		if supported {
+			totalMS := float64(time.Since(cascadeStart).Microseconds()) / 1000
+			if cascadeOut.Stage1Millis > 0 {
+				diagnostic.Stage1Millis = cascadeOut.Stage1Millis
+			} else {
+				diagnostic.Stage1Millis = totalMS
+			}
+			if cascadeErr != nil {
+				diagnostic.Reason = "provider_error"
+				return
+			}
+			stage1Results, s1Fail := validateAndSortRerankResults(cascadeOut.Stage1Results, len(documents), allowed)
+			if s1Fail != "" {
+				diagnostic.Reason = s1Fail
+				return
+			}
+			stage2Allowed := make(map[string]bool, promoteK)
+			for _, item := range stage1Results[:promoteK] {
+				stage2Allowed[item.DocumentID] = true
+			}
+			diagnostic.Stage2Candidates = len(stage2Allowed)
+			diagnostic.Stage2Millis = cascadeOut.Stage2Millis
+			if cascadeOut.Stage2Err != nil {
+				applySingleStageRerank(scores, ranks, stage1Results, len(candidates), "stage2_degraded", &diagnostic)
+				return
+			}
+			stage2Results, s2Fail := validateAndSortRerankResults(cascadeOut.Stage2Results, len(stage2Allowed), stage2Allowed)
+			if s2Fail != "" {
+				applySingleStageRerank(scores, ranks, stage1Results, len(candidates), "stage2_degraded", &diagnostic)
+				return
+			}
+			applyCascadeRerankScores(scores, ranks, stage1Results, stage2Results, promoteK, len(candidates), &diagnostic)
+			return
+		}
+	}
+
 	// Stage 1: fast broad filter over the full candidate pool.
 	s1Start := time.Now()
 	stage1Results, s1Fail := e.runRerankStage(ctx, input.UserID, input.Query, cfg.Model, documents, allowed)
@@ -195,15 +265,24 @@ func (e *Engine) rerankCandidates(ctx context.Context, input domain.SearchInput,
 	if s2Fail != "" {
 		// Stage 2 failed (e.g., transient cloud outage), retain validated Stage-1
 		// full-pool ordering rather than discarding all reranking signal.
-		for i, item := range stage1Results {
-			scores[item.DocumentID], ranks[item.DocumentID] = item.Score, i+1
-		}
-		diagnostic.Status, diagnostic.Reason, diagnostic.Scored = "applied", "stage2_degraded", len(stage1Results)
-		diagnostic.ScorePolicy = "relevance_v1"
-		diagnostic.Excluded = len(candidates) - len(stage1Results)
+		applySingleStageRerank(scores, ranks, stage1Results, len(candidates), "stage2_degraded", &diagnostic)
 		return
 	}
 
+	applyCascadeRerankScores(scores, ranks, stage1Results, stage2Results, promoteK, len(candidates), &diagnostic)
+	return
+}
+
+func applySingleStageRerank(scores map[string]float64, ranks map[string]int, results []domain.RerankResult, totalCandidates int, reason string, diagnostic *RerankDiagnostics) {
+	for i, item := range results {
+		scores[item.DocumentID], ranks[item.DocumentID] = item.Score, i+1
+	}
+	diagnostic.Status, diagnostic.Reason, diagnostic.Scored = "applied", reason, len(results)
+	diagnostic.ScorePolicy = "relevance_v1"
+	diagnostic.Excluded = totalCandidates - len(results)
+}
+
+func applyCascadeRerankScores(scores map[string]float64, ranks map[string]int, stage1Results, stage2Results []domain.RerankResult, promoteK, totalCandidates int, diagnostic *RerankDiagnostics) {
 	// Top-K survivors keep pure Stage-2 scores & ordering. Tail documents remain
 	// strictly below the lowest Stage-2 score so Top-K ordering is 100% Stage-2.
 	minStage2 := stage2Results[len(stage2Results)-1].Score
@@ -226,21 +305,13 @@ func (e *Engine) rerankCandidates(ctx context.Context, input domain.SearchInput,
 	}
 	diagnostic.Status, diagnostic.Reason, diagnostic.Scored = "applied", "", len(scores)
 	diagnostic.ScorePolicy = "relevance_v1"
-	diagnostic.Excluded = len(candidates) - len(scores)
-	return
+	diagnostic.Excluded = totalCandidates - len(scores)
 }
 
-func (e *Engine) runRerankStage(ctx context.Context, userID, query, model string, documents []domain.RerankDocument, allowed map[string]bool) ([]domain.RerankResult, string) {
-	results, err := e.reranker.Rerank(ctx, domain.RerankInput{
-		UserID: userID, Query: query, Model: model,
-		TopN: len(documents), Documents: documents,
-	})
-	if err != nil {
-		return nil, "provider_error"
-	}
+func validateAndSortRerankResults(results []domain.RerankResult, expectedCount int, allowed map[string]bool) ([]domain.RerankResult, string) {
 	// The engine requests every submitted document. Applying a partial batch
 	// mixes reranked and unranked candidates without a common score scale.
-	if len(results) != len(documents) {
+	if len(results) != expectedCount {
 		return nil, "incomplete_response"
 	}
 	seen := make(map[string]bool, len(results))
@@ -259,6 +330,17 @@ func (e *Engine) runRerankStage(ctx context.Context, userID, query, model string
 		return sorted[i].Score > sorted[j].Score
 	})
 	return sorted, ""
+}
+
+func (e *Engine) runRerankStage(ctx context.Context, userID, query, model string, documents []domain.RerankDocument, allowed map[string]bool) ([]domain.RerankResult, string) {
+	results, err := e.reranker.Rerank(ctx, domain.RerankInput{
+		UserID: userID, Query: query, Model: model,
+		TopN: len(documents), Documents: documents,
+	})
+	if err != nil {
+		return nil, "provider_error"
+	}
+	return validateAndSortRerankResults(results, len(documents), allowed)
 }
 
 func describeRerankAdmission(candidates []searchCandidate, submitted map[string]bool) RerankAdmissionDiagnostics {

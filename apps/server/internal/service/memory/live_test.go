@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -77,5 +78,96 @@ func TestRecallExposesDegradedBrokerResultWithoutDiscardingFallback(t *testing.T
 	result, err := service.Search(context.Background(), domain.SearchInput{UserID: "owner", Query: "fact"})
 	if err != nil || len(result.Memories) != 1 || result.Trace == nil || !result.Trace.Degraded || result.Trace.FailureCode != "broker_rerank_failed" {
 		t.Fatalf("degraded result lost: %+v %v", result, err)
+	}
+}
+
+type countingLiveRepository struct {
+	ports.MemoryRepository
+	listDocCalls atomic.Int32
+	documents    []domain.MemoryDocument
+}
+
+func (r *countingLiveRepository) ListDocumentsByNodeIDsInGeneration(_ context.Context, _, _ string, _ []string) ([]domain.MemoryDocument, error) {
+	r.listDocCalls.Add(1)
+	return r.documents, nil
+}
+
+type overlapWatermarkReader struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (w *overlapWatermarkReader) Watermarks(ctx context.Context) ([]domain.StreamWatermark, bool, error) {
+	close(w.started)
+	select {
+	case <-w.release:
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	}
+	return []domain.StreamWatermark{{StreamID: "s1", Accepted: 10, Indexed: 10}}, false, nil
+}
+
+type overlapSearchEngine struct {
+	ports.MemoryEngine
+	doc     domain.MemoryDocument
+	started chan struct{}
+	release chan struct{}
+}
+
+func (e overlapSearchEngine) Search(ctx context.Context, _ domain.SearchInput) (domain.SearchResult, error) {
+	// Proves Watermarks was started concurrently BEFORE Search finished.
+	select {
+	case <-e.started:
+		close(e.release)
+	case <-time.After(2 * time.Second):
+		return domain.SearchResult{}, context.DeadlineExceeded
+	}
+	return domain.SearchResult{Memories: []domain.MemoryDocument{e.doc}, Total: 1}, nil
+}
+
+func TestFusedLiveHydrationSingleReadAndParallelWatermarks(t *testing.T) {
+	liveSeed := domain.MemoryDocument{
+		ID:           "fact-1",
+		NodeID:       "node-1",
+		UserID:       "owner",
+		Type:         domain.MemoryTypeFact,
+		GenerationID: "gen-1",
+		Content:      "Alice visited Kyoto",
+		Revision:     1,
+		Related: []domain.RelatedMemory{
+			{NodeID: "rel-live", RelationType: "related_to", Weight: 0.8},
+			{NodeID: "rel-revoked", RelationType: "related_to", Weight: 0.7},
+		},
+	}
+	liveRelated := domain.MemoryDocument{
+		ID:           "sum-2",
+		NodeID:       "rel-live",
+		UserID:       "owner",
+		Type:         domain.MemoryTypeSummary,
+		GenerationID: "gen-1",
+		Content:      "Summer travel summary",
+		Revision:     1,
+	}
+	repo := &countingLiveRepository{
+		MemoryRepository: memorystore.NewInMemoryMemoryRepository(),
+		documents:        []domain.MemoryDocument{liveSeed, liveRelated},
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	svc := NewService(overlapSearchEngine{doc: liveSeed, started: started, release: release}, repo)
+	svc.SetWatermarks(&overlapWatermarkReader{started: started, release: release})
+
+	got, err := svc.Search(context.Background(), domain.SearchInput{UserID: "owner", Query: "Kyoto"})
+	if err != nil {
+		t.Fatalf("search failed: %v", err)
+	}
+	if repo.listDocCalls.Load() != 1 {
+		t.Fatalf("expected fused live hydration+revalidation to issue 1 ListDocuments call, got %d", repo.listDocCalls.Load())
+	}
+	if len(got.Memories) != 1 || len(got.Memories[0].Related) != 1 || got.Memories[0].Related[0].DocumentID != "sum-2" {
+		t.Fatalf("expected live related doc hydrated and revoked related doc stripped, got %+v", got.Memories)
+	}
+	if got.Trace == nil || len(got.Trace.Watermarks) != 1 || got.Trace.Watermarks[0].StreamID != "s1" {
+		t.Fatalf("expected concurrent watermarks attached to trace, got %+v", got.Trace)
 	}
 }

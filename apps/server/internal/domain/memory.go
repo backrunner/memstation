@@ -225,6 +225,23 @@ type RerankResult struct {
 	Score      float64 `json:"score"`
 }
 
+type RerankCascadeInput struct {
+	UserID      string           `json:"user_id"`
+	Query       string           `json:"query"`
+	Stage1Model string           `json:"stage1_model"`
+	Stage2Model string           `json:"stage2_model"`
+	PromoteK    int              `json:"promote_k"`
+	Documents   []RerankDocument `json:"documents"`
+}
+
+type RerankCascadeOutput struct {
+	Stage1Results []RerankResult `json:"stage1_results"`
+	Stage2Results []RerankResult `json:"stage2_results,omitempty"`
+	Stage1Millis  float64        `json:"stage1_millis,omitempty"`
+	Stage2Millis  float64        `json:"stage2_millis,omitempty"`
+	Stage2Err     error          `json:"-"`
+}
+
 // VectorDeleteRequest deletes a confirmed tombstone revision or an absent node.
 // Exactly one condition must be supplied; cleanup cannot erase a recreated node.
 type VectorDeleteRequest struct {

@@ -403,3 +403,85 @@ func TestTwoStageCascadeRerank(t *testing.T) {
 		}
 	})
 }
+
+type cascadeCapableReranker struct {
+	prepareCalls int
+	prepareQuery string
+	prepareMods  []string
+	cascadeCalls int
+	rerankCalls  int
+	stage2Err    error
+}
+
+func (c *cascadeCapableReranker) PrepareQuery(_ context.Context, query string, models []string) {
+	c.prepareCalls++
+	c.prepareQuery = query
+	c.prepareMods = append([]string(nil), models...)
+}
+
+func (c *cascadeCapableReranker) Rerank(_ context.Context, _ domain.RerankInput) ([]domain.RerankResult, error) {
+	c.rerankCalls++
+	return nil, errors.New("unexpected separate rerank call")
+}
+
+func (c *cascadeCapableReranker) RerankCascade(_ context.Context, in domain.RerankCascadeInput) (domain.RerankCascadeOutput, bool, error) {
+	c.cascadeCalls++
+	stage1Map := map[string]float64{"d1": 0.1, "d2": 0.2, "d3": 0.7, "d4": 0.8, "d5": 0.9}
+	stage2Map := map[string]float64{"d3": 0.95, "d4": 0.40, "d5": 0.60}
+	out := domain.RerankCascadeOutput{
+		Stage1Millis: 8.5,
+		Stage2Millis: 24.0,
+		Stage2Err:    c.stage2Err,
+	}
+	for i, d := range in.Documents {
+		out.Stage1Results = append(out.Stage1Results, domain.RerankResult{DocumentID: d.ID, Index: i, Score: stage1Map[d.ID]})
+		if c.stage2Err == nil {
+			if s2, ok := stage2Map[d.ID]; ok {
+				out.Stage2Results = append(out.Stage2Results, domain.RerankResult{DocumentID: d.ID, Index: i, Score: s2})
+			}
+		}
+	}
+	return out, true, nil
+}
+
+func TestEngineSingleCallCascadeAndPrewarmParity(t *testing.T) {
+	e := NewEngine(nil, nil)
+	e.SetRerankConfig(RerankConfig{
+		Model:         "mlx:fast-0.6b",
+		Stage2Model:   "mlx:precision-4b",
+		CascadeTopK:   3,
+		MinCandidates: 5,
+		MaxCandidates: 10,
+	})
+	stub := &cascadeCapableReranker{}
+	e.SetReranker(stub)
+
+	e.prewarmRerankQuery(context.Background(), "test query")
+	if stub.prepareCalls != 1 || stub.prepareQuery != "test query" || len(stub.prepareMods) != 2 {
+		t.Fatalf("unexpected prewarm call: %+v", stub)
+	}
+
+	candidates := make([]searchCandidate, 0, 5)
+	for _, id := range []string{"d1", "d2", "d3", "d4", "d5"} {
+		candidates = append(candidates, searchCandidate{
+			Document: domain.MemoryDocument{NodeID: id, Content: "content " + id},
+		})
+	}
+	scores, ranks, d := e.rerankCandidates(context.Background(), domain.SearchInput{Query: "test query", TopN: 2}, candidates)
+	if stub.cascadeCalls != 1 || stub.rerankCalls != 0 {
+		t.Fatalf("expected single-call cascade fast path, got cascade=%d rerank=%d", stub.cascadeCalls, stub.rerankCalls)
+	}
+	if d.Status != "applied" || d.Reason != "" || d.Scored != 5 || d.Stage2Candidates != 3 || d.Stage1Millis != 8.5 || d.Stage2Millis != 24.0 {
+		t.Fatalf("unexpected cascade diagnostics: %+v", d)
+	}
+	if ranks["d3"] != 1 || ranks["d5"] != 2 || ranks["d4"] != 3 || scores["d3"] != 0.95 || scores["d2"] > 0.01 {
+		t.Fatalf("cascade parity mismatch: ranks=%v scores=%v", ranks, scores)
+	}
+
+	// Verify Stage-2 degraded fallback preserves exact Stage-1 ordering.
+	stub.stage2Err = errors.New("stage2 unavailable")
+	scores2, ranks2, d2 := e.rerankCandidates(context.Background(), domain.SearchInput{Query: "test query", TopN: 2}, candidates)
+	if d2.Status != "applied" || d2.Reason != "stage2_degraded" || ranks2["d5"] != 1 || scores2["d5"] != 0.9 {
+		t.Fatalf("unexpected degraded single-call cascade fallback: ranks=%v scores=%v diag=%+v", ranks2, scores2, d2)
+	}
+}
