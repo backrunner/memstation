@@ -76,56 +76,69 @@ v1.0 的最终目标：
 ```text
 memstation/
 ├── apps/
-│   ├── server/   # Go 核心服务
+│   ├── server/   # Pure-Rust 核心服务（4 层架构 11-crate Cargo workspace，零 Go / 零 Python）
 │   └── manager/  # SvelteKit 管理面板
-├── .plan/
+├── docs/         # 分层文档：guides/ architecture/ contracts/ manager/ assets/
+├── scripts/      # 分层脚本：dev/ ci/ eval/ ops/ tools/
+├── deploy/       # 部署基线：compose/ k8s/ nginx/ otel/
 └── AGENTS.md
 ```
 
-- `apps/server` 是唯一的业务核心，承担 gateway、api、grpc、worker、scheduler、migrate
+- `apps/server` 是唯一的业务核心，承担 gateway、api、grpc、worker、scheduler、migrate、seed、extractor、reranker、eval
 - `apps/manager` 独立部署，通过管理接口和 GraphQL 访问 `apps/server`
-- Go 服务以单二进制交付，但必须支持不同角色独立启动
+- Rust 服务以单二进制 `memstation` 交付，但必须支持不同角色独立启动
 
 ### 4.2 服务角色
 
 `memstation` CLI 至少包含以下命令：
 
-- `serve`: HTTP 网关 + REST + GraphQL + gRPC
-- `worker`: 异步任务消费
+- `serve`: HTTP 网关 + REST + GraphQL + gRPC（内置 Apple Silicon `memstation-metal` 推理与 `memstation-extractor` ONNX 抽取）
+- `worker`: 异步任务消费（基于原生 Rust Redis Streams/ZSET 队列）
 - `scheduler`: 定时任务和 outbox relay
-- `migrate`: Atlas 迁移执行
-- `seed`: 初始化默认管理员、系统配置、模型能力注册表
+- `migrate`: 版本化 PostgreSQL SQL 迁移执行（`apps/server/migrations/`）
+- `seed`: 初始化默认管理员、系统配置、模型能力注册表（含 `--verify-recovery` 删除日志恢复校验）
+- `extractor`: 独立纯 Rust ONNX Runtime GLiNER 实体与路由抽取 HTTP 服务
+- `reranker`: 独立纯 Rust `objc2-metal` 本地 Reranker 与因果 Embedding HTTP 服务
+- `prepare-reranker`: 纯 Rust Qwen3 Reranker GGUF 排名分类头转换工具
+- `integration` / `eval`: 集成验证与评测命令
 
-### 4.3 包结构规范
+### 4.3 包结构规范（2026-12-08 纯 Rust Workspace）
 
-推荐的 `apps/server` 包边界：
+当前 `apps/server` 为 11-crate Cargo Workspace（Edition 2024，Resolver 3）：
 
 ```text
-cmd/memstation/                # CLI 入口
-ent/                           # Ent schema + generated code
-graph/                         # GraphQL schema + resolvers
-internal/app/                  # 应用装配
-internal/bootstrap/            # config, logger, telemetry, db, redis
-internal/transport/http/       # REST handlers, adapters, middleware
-internal/transport/graphql/    # GraphQL wiring
-internal/transport/grpc/       # gRPC wiring, interceptors, handlers
-internal/service/              # 业务编排
-internal/store/sql/            # Ent repositories
-internal/store/vector/         # VectorStore 实现
-internal/cache/                # L1/L2 cache
-internal/provider/             # OpenAI/Anthropic/Gemini 上游适配
-internal/worker/               # asynq task handlers
-internal/security/             # auth, crypto, rate limit, audit
-internal/observability/        # metrics, tracing, logging helpers
-internal/modelcap/             # 模型能力注册表
+apps/server/
+├── Cargo.toml                              # Workspace manifest（统一版本锁定）
+├── migrations/                             # 37 份版本化 PostgreSQL + pgvector SQL 迁移
+├── schemas/
+│   ├── proto/memstation/v1/api.proto       # gRPC 契约（构建期由 tonic-prost-build + protoc-bin-vendored 生成）
+│   └── graphql/                            # GraphQL schema（与 async-graphql 实现保持契约一致）
+├── tests/eval/                             # 评测文档与仓库内置黄金/冒烟数据集
+└── crates/
+    ├── core/                               # 领域、配置与业务编排层
+    │   ├── memstation-domain/              # 领域模型、错误、时间衰减与业务不变量
+    │   ├── memstation-config/              # 配置加载、AES-256-GCM 加密、API Key 哈希、Session、限流、OTel/OTLP
+    │   └── memstation-service/             # 全部 27 个业务服务编排层
+    ├── storage/                            # 缓存与持久化存储层
+    │   ├── memstation-cache/               # L1（DashMap/TTL-LRU）+ L2（Redis + Pub/Sub 失效）两级缓存
+    │   └── memstation-store/               # 18 个 Store traits、sqlx PostgreSQL、pgvector/Qdrant/Milvus、InMemory、DeletionJournal、迁移器
+    ├── inference/                          # 模型适配与本地推理引擎层
+    │   ├── memstation-provider/            # OpenAI / Anthropic / Gemini 上游适配（含 prompt cache 统计与控制）
+    │   ├── memstation-metal/               # 纯 Rust objc2-metal Apple Silicon GPU（Metal 4 NAX W8A8/W8A16 + Metal 3 SIMD + FlashAttention + KV 缓存 + llama-server 回退）
+    │   └── memstation-extractor/           # 纯 Rust ort (ONNX Runtime) GLiNER 抽取、FIFO 推理闸门与独立 HTTP 服务
+    └── runtime/                            # 任务运行时、协议接入与统一 CLI 层
+        ├── memstation-worker/              # 原生 Rust Redis Streams/ZSET 队列、OutboxRelay、WorkerRuntime、Scheduler
+        ├── memstation-transport/           # Axum 0.8 HTTP/REST + async-graphql 7.2 + tonic 0.14 gRPC
+        └── memstation-cli/                 # 单二进制 memstation CLI（全部角色与评测工具）
 ```
 
 约束：
 
 - Handler 只做协议解析和响应格式化，不写业务逻辑
 - Service 负责编排，不直接拼 SQL
-- Ent/SQL 和 VectorStore 必须通过 store 层暴露
+- SQL 与 VectorStore 必须通过 `memstation-store` trait 层暴露
 - GraphQL resolver 必须薄，不允许承载复杂业务逻辑
+- 仓库内彻底消除 Go 与 Python 运行时及脚本代码（`.artifacts/` 等被忽略的本地历史运行归档按既有规则保留）
 
 ---
 
@@ -259,7 +272,7 @@ ReAct Agent 可以保留，但必须受控：
 
 - 最大工具轮次：`2-3`
 - 必须有 token budget 和超时
-- 当前记忆处理明确支持 `generative`、`lightweight`、`hybrid` 三种策略，共用来源、作用域、验证与存储契约。语义事实、画像、叙述摘要、事实替代及 Key Memory 合并由配置的 LLM 完成；轻量编码器仅生成有精确原文区间的实体提及及路由信号，不推断 Actor 身份，不把实体提及当作用户事实。原文先独立索引，原文片段使用显式中性评分，禁止恢复关键词、模板事实或隐式故障兜底。混合策略保留固定抽样复核、输入预算与独立 deferred 状态；模型失败进入任务重试，不切换策略或伪装为空记忆。ReAct 如启用，失败只能回到同样受验证的单轮 LLM 结构化抽取。处理策略与用量契约见 `docs/memory-processing.md`；此规则替代历史实施记录中的 LLM-only 限制。
+- 当前记忆处理明确支持 `generative`、`lightweight`、`hybrid` 三种策略，共用来源、作用域、验证与存储契约。语义事实、画像、叙述摘要、事实替代及 Key Memory 合并由配置的 LLM 完成；轻量编码器仅生成有精确原文区间的实体提及及路由信号，不推断 Actor 身份，不把实体提及当作用户事实。原文先独立索引，原文片段使用显式中性评分，禁止恢复关键词、模板事实或隐式故障兜底。混合策略保留固定抽样复核、输入预算与独立 deferred 状态；模型失败进入任务重试，不切换策略或伪装为空记忆。ReAct 如启用，失败只能回到同样受验证的单轮 LLM 结构化抽取。处理策略与用量契约见 `docs/architecture/memory-processing.md`；此规则替代历史实施记录中的 LLM-only 限制。
 - Agent 不允许直接修改核心事实，写入必须走验证层
 
 ### 6.6 Tool Injection 规则
@@ -437,13 +450,27 @@ v1.0 默认目标：
 | Charting | `echarts` | `6.0.0` |
 | Lint | `eslint` | `10.0.3` |
 
-### 10.3 当前依赖基线（2026-10-23）
+### 10.3 当前依赖基线（2026-12-08 纯 Rust 迁移完成）
 
-以上初始化表保留为历史背景，当前以 manifest / lockfile 与 升级说明（本地归档：`.agents/archive/docs/ui-dependencies-2026-10-23.md`） 为准：Go `1.27.3`、Node `26.12.1`、pnpm `12.15.0`、SvelteKit `3.1.0`、Svelte `5.57.2`、Bits UI `2.20.2`、adapter-node `6.0.0`、Vite `8.3.5`、Vitest `5.0.5`、TypeScript `6.0.3`。TypeScript 保持 `6.x`；其他依赖升级跟进官方 breaking changes，Atlas CE lint 工具等兼容性例外需在升级说明记录。
+以上 Go 初始化表保留为历史背景。`apps/server` 及原 Python 抽取/推理/评测脚本已于 **2026-12-08** 整体迁移至纯 Rust 实现，彻底消除仓库中的 Go 与 Python 代码。当前以 `apps/server/Cargo.toml`、`apps/server/Cargo.lock` 与 `apps/manager/package.json` 为准：
+
+| 类别 | 依赖 | 锁定版本 |
+|------|------|----------|
+| Rust toolchain | `rustc` / Edition 2024 | `1.100.0` |
+| Async runtime | `tokio` | `1.54.1` |
+| HTTP / REST | `axum` / `tower-http` / `reqwest` | `0.8.9` / `0.7.1` / `0.13.5` |
+| gRPC / Protobuf | `tonic` / `tonic-prost` / `prost` / `protoc-bin-vendored` | `0.14.9` / `0.14.9` / `0.14.6` / `3.3.0` |
+| GraphQL | `async-graphql` / `async-graphql-axum` | `7.2.1` |
+| PostgreSQL / SQL | `sqlx` | `0.9.1` |
+| Redis / Streams | `redis` | `1.8.4` |
+| Telemetry | `opentelemetry` / `opentelemetry-otlp` / `tracing-opentelemetry` | `0.33.1` / `0.33.1` / `0.34.0` |
+| Apple Silicon GPU | `objc2` / `objc2-metal` / `safetensors` / `tokenizers` / `hf-hub` | `0.6.5` / `0.3.2` / `0.8.0` / `0.23.2` / `1.0.0` |
+| ONNX Extractor | `ort` | `2.0.0-rc.15`（兼容性例外：当前 ORT 1.31 Rust 主线版本） |
+| Frontend | Node `26.12.1` / pnpm `12.15.0` / SvelteKit `3.1.0` / Svelte `5.57.2` / Bits UI `2.20.2` / Vite `8.3.5` / Vitest `5.0.5` / TypeScript `6.0.3` | 锁定于 `pnpm-lock.yaml` |
 
 ### 10.4 版本策略
 
-- `go.mod`, `package.json`, Docker image 都必须写明确版本
+- `Cargo.toml`、`Cargo.lock`、`package.json`、Docker image 都必须写明确版本
 - 禁止 `latest`
 - 依赖升级必须附变更说明、兼容性评估和回归测试结果
 
@@ -489,7 +516,7 @@ v1.0 默认目标：
 - 各端优先展示搜索、结果和主要操作，次要筛选按需展开并保留所选条件；不重复展示导航已有入口、无操作意义的正常状态或原始记录
 - 同类按钮、输入框、表单和记录列表使用共享尺寸与间距；普通记录用分隔线组织，避免卡片层层嵌套。高频编辑内容优先，运行元数据和原始 JSON 按需展开；关系视图必须有可读标识与真实跳转入口
 - 折叠区域统一使用基于 Bits UI 的 `CollapsibleSection`；选择器统一使用 `SelectField`，输入使用 `TextInputField` / `TextareaField`，普通操作按钮使用基于 Bits UI Button 的 `Button`。有对应 Bits UI primitive 时优先复用，禁止各页面重复实现折叠、Select 或原始表单控件；保持紧凑布局、键盘可用、草稿保留及 reduced-motion 支持。
-- 筛选工具栏通过 `FilterToolbar` 复用 `CollapsibleSection`，禁止页面自行使用原生 `details/summary` 或重复展开样式。收起后必须保留表单值，隐藏区域校验失败时自动展开并定位；设计及属性见 `docs/manager-components.md`
+- 筛选工具栏通过 `FilterToolbar` 复用 `CollapsibleSection`，禁止页面自行使用原生 `details/summary` 或重复展开样式。收起后必须保留表单值，隐藏区域校验失败时自动展开并定位；设计及属性见 `docs/manager/components.md`
 - 移动端主要控件保持至少 44px 触控高度，文本输入避免 iOS 聚焦缩放；短屏弹窗可滚动，保存操作不得遮住最后一组字段，横向栏目切换应露出当前项
 
 ---

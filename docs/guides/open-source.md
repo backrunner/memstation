@@ -26,7 +26,7 @@ and its [OSI listing](https://opensource.org/license/apache-2.0).
 
 The original source, documentation and brand assets use Apache-2.0. Third-party
 dependencies and fonts retain their own licenses, including MPL-2.0 and SIL OFL.
-The project license does not relicense those files. [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)
+The project license does not relicense those files. [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)
 records the installed dependency inventory and source-availability references;
 distribution must preserve each dependency's actual terms and notices.
 
@@ -45,5 +45,5 @@ gitleaks git --log-opts="--all --full-history" --redact --ignore-gitleaks-allow
 ```
 
 Also scan a clean export of the staged tree. Keep redacted reports private and
-inspect any finding before proceeding. Use [SECURITY.md](../SECURITY.md) for
-vulnerabilities and [CONTRIBUTING.md](../CONTRIBUTING.md) for contribution checks.
+inspect any finding before proceeding. Use [SECURITY.md](../../SECURITY.md) for
+vulnerabilities and [CONTRIBUTING.md](../../CONTRIBUTING.md) for contribution checks.

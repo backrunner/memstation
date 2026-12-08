@@ -5,7 +5,7 @@ MemStation keeps a resettable local Docker Compose stack for development.
 ## Start a full local stack
 
 For a first run with Server, Manager, Worker and Scheduler, use the following from
-the repository root. Docker with Compose and OpenSSL are required; Node.js and Go
+the repository root. Docker with Compose and OpenSSL are required; Node.js and Rust
 run in the build containers. This preserves existing volumes and applies pending
 migrations. Back up an existing installation before upgrading its schema.
 
@@ -20,7 +20,7 @@ if [ ! -f .env.memstation-dev ]; then
 fi
 
 # Entity recall is always active. The stack defaults to the extractor weights pinned in
-# scripts/dev/extractor.env; set these in .env.memstation-dev to use reviewed alternatives:
+# scripts/dev/local/extractor.env; set these in .env.memstation-dev to use reviewed alternatives:
 # MEMSTATION_MEMORY_PROCESSING_TOKEN, _MODEL, _REVISION
 # Set your own TOKEN for anything other than a private local stack.
 
@@ -49,8 +49,8 @@ production configuration; see [SECURITY.md](../../SECURITY.md).
 
 Entity-assisted retrieval is always active and the extractor is a normal
 Compose service. Set its token, model and immutable revision in the env file
-before running the server commands above; see [memory processing](../../docs/memory-processing.md).
-For a host-native Go server, start the local encoder separately and set its
+before running the server commands above; see [memory processing](../../docs/architecture/memory-processing.md).
+For a host-native Rust server, start the local encoder separately and set its
 reachable `MEMSTATION_MEMORY_PROCESSING_ENDPOINT` as well. Startup rejects missing
 configuration. Runtime query timeouts degrade the entity channel explicitly;
 configured source-index failures retry after preserving original text.
@@ -72,15 +72,15 @@ Portless full-stack flow
 - A `502 Bad Gateway` from `https://memstation-manager.localhost/manager/api/targets/...` usually means the manager proxy cannot reach the configured backend target.
 
 Reset flow
-- `./scripts/dev/reset-compose-stack.sh`: tears down the current stack, removes Postgres and Redis volumes, recreates the baseline database, runs `memstation migrate`, runs `memstation seed`, and starts server, worker, scheduler, and manager.
-- `./scripts/dev/reset-compose-stack.sh --no-seed`: same reset flow without reseeding.
-- `./scripts/dev/reset-compose-stack.sh --no-manager`: starts only server-side services after reset.
-- `./scripts/dev/reset-compose-stack.sh --no-start`: resets storage and reapplies schema without starting the app services.
+- `./scripts/dev/local/reset-compose-stack.sh`: tears down the current stack, removes Postgres and Redis volumes, recreates the baseline database, runs `memstation migrate`, runs `memstation seed`, and starts server, worker, scheduler, and manager.
+- `./scripts/dev/local/reset-compose-stack.sh --no-seed`: same reset flow without reseeding.
+- `./scripts/dev/local/reset-compose-stack.sh --no-manager`: starts only server-side services after reset.
+- `./scripts/dev/local/reset-compose-stack.sh --no-start`: resets storage and reapplies schema without starting the app services.
 
 Local env file
 - The reset script stores local development secrets in `.env.memstation-dev`.
 - If `.env.memstation-dev` does not exist, the script generates a fresh admin token, master key, and Manager session encryption key automatically. Existing files receive a Manager key if the setting is absent. It checks the required extractor settings before deleting volumes; add the selected model, immutable revision and separate extractor token before rerunning.
-- You can override the path with `MEMSTATION_ENV_FILE=/path/to/file ./scripts/dev/reset-compose-stack.sh`.
+- You can override the path with `MEMSTATION_ENV_FILE=/path/to/file ./scripts/dev/local/reset-compose-stack.sh`.
 
 Services
 - Devcontainer debug server: `http://127.0.0.1:8080`
@@ -90,10 +90,10 @@ Services
 - Redis: `127.0.0.1:6379`
 
 Manager sessions
-- The production Compose Manager requires `MEMSTATION_MANAGER_SESSION_KEY` (64 hexadecimal characters) in the environment file. For manual Compose startup, generate it once with `openssl rand -hex 32` and keep it across restarts; do not reuse the Go master key.
+- The production Compose Manager requires `MEMSTATION_MANAGER_SESSION_KEY` (64 hexadecimal characters) in the environment file. For manual Compose startup, generate it once with `openssl rand -hex 32` and keep it across restarts; do not reuse the server master key.
 - Manager connects to `http://memstation:8080` inside Compose. Select the registered **Local** service in the UI; the browser no longer needs to reach that address directly.
 - Redis DB 1 stores encrypted target sessions. Redis failure fails closed; development Vite without Manager Redis configuration uses memory and requires reconnecting after a restart.
-- For a reverse proxy, set Manager `ORIGIN` to the external HTTPS origin. See [Manager connection configuration](../../docs/manager-connections.md) for target registration, network policy, migration and cookie settings.
+- For a reverse proxy, set Manager `ORIGIN` to the external HTTPS origin. See [Manager connection configuration](../../docs/manager/connections.md) for target registration, network policy, migration and cookie settings.
 
 Notes
 - `deploy/compose/docker-compose.yml` keeps local-development defaults only. Rotate secrets before sharing or deploying.

@@ -40,7 +40,7 @@ HTTP Header 同名多值和非法受众 JSON 均拒绝。gRPC 使用小写同名
 | `POST /api/v1/exports` | `memory.export` | 当前选定分区导出 operation；结果保留 24 小时，下载再次复核来源 |
 | `GET /api/v1/operations/{id}` | 对应删除/撤回/导出权限 | read_blocked、online_cleaned、journal_persisted、backup_status、失败、到期时间及结果 |
 | `GET /api/v1/usage` | `usage.read` | 当前范围 direct / broker / 本地抽取调用；支持阶段、策略、模型、状态及时间筛选；`after` 为上一页最后 ID，最多 100 条 |
-| `GET /api/v1/usage/summary` | `usage.read` | 当前授权范围内的完整区间聚合，币种分开、缺失价格不视为零；见 [处理与用量](memory-processing.md) |
+| `GET /api/v1/usage/summary` | `usage.read` | 当前授权范围内的完整区间聚合，币种分开、缺失价格不视为零；见 [处理与用量](../architecture/memory-processing.md) |
 | `POST /api/v1/usage/{id}/reconcile` | `usage.read` | 向 broker 对账 unknown 调用；结果未知不宣称零费用 |
 
 `workspace:true` 的 forget 指整个选定 partition，不隐式擦除不可见私有分区。删除所有分区需要逐分区显式管理操作。导出权限不自动包含原文读取：缺少 `sources.read` 时剔除原文 segment、证据正文和源 metadata，保留派生内容与 sourceRefs。普通 recall/inspect 同样遵守这个边界。
@@ -110,7 +110,7 @@ HTTP 管理根为 `/api/admin/workspaces/{workspace}/lifecycle`：records/source
 
 管理 overview 使用独立集合位置编码的 `after`，返回 `next_cursor`，不会用某一列表的 ID 跳过另一列表。候选、发布和用量使用 `after=最后ID`。配置目录返回本空间的 Integration/partition 绑定，不列出他人空间。Manager 包含分区选择、接入配置、Actor/来源、水位/失败重放、候选/CAS、发布预览/撤回、删除/导出与 broker/generation。
 
-gRPC 使用增量 `MemoryDataService` 与 `WorkspaceAdminService`；已有 `MemoryService.Search` 复用检索链。消息、receipt、revision、水位均用正式 protobuf 字段；SearchResponse 的 `recall_trace` 保留精确 int64，旧 `trace` Struct 仅作兼容展示，客户端不要从浮点 Struct 读取水位。管理 schema 为 `graph/schema/memory_admin.graphqls`，Query/Mutation 复用相同服务；GraphQL Long 承载 revision/sequence。
+gRPC 使用增量 `MemoryDataService` 与 `WorkspaceAdminService`；已有 `MemoryService.Search` 复用检索链。消息、receipt、revision、水位均用正式 protobuf 字段；SearchResponse 的 `recall_trace` 保留精确 int64，旧 `trace` Struct 仅作兼容展示，客户端不要从浮点 Struct 读取水位。管理 schema 为 `apps/server/schemas/graphql/memory_admin.graphqls`，Query/Mutation 复用相同服务；GraphQL Long 承载 revision/sequence。
 
 | HTTP | gRPC | 稳定含义 |
 | --- | --- | --- |

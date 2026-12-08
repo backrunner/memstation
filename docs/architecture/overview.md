@@ -1,6 +1,6 @@
 # Architecture and capabilities
 
-[← README](../README.md) · [工程规范](../AGENTS.md)
+[← README](../../README.md) · [工程规范](../../AGENTS.md)
 
 MemStation 的业务核心位于 `apps/server`。Manager 独立部署，通过后端的管理接口访问数据。
 
@@ -65,7 +65,7 @@ MemStation 的业务核心位于 `apps/server`。Manager 独立部署，通过�
 
 - Repo-native retrieval/ranking benchmark 脚本（本地 / 手动评测）
 - LOCOMO adapter 与外部 benchmark 脚本
-- Contract tests、Go E2E、Manager Playwright E2E
+- Contract tests、Rust E2E、Manager Playwright E2E
 - Worker backlog recovery smoke/nightly
 - Backup / export / restore drill
 - CI / nightly diagnostic artifacts use short-retention, best-effort uploads

@@ -44,7 +44,7 @@
 
 升级前执行版本化迁移 `202610240005_llm_summary_metadata.sql` 、`202610240006_llm_impression_metadata.sql` 、`202610240007_llm_fact_metadata.sql` 和 `202610250001_llm_fact_history_metadata.sql`，为 Summary、Impression 和 Fact 增加 JSONB 元数据，持久化检查点、LLM 来源和原文引用。历史快照触发器同时展开来源元数据，并修正已有嵌套快照，不改变历史内容或时间。检查点通过专用 store 方法合并写入，不重置向量 ready 状态或人工编辑版本。既有规则生成的历史记忆保留；升级不会自动删数据、批量调用模型或替换当前 generation。需要更新旧记忆时，使用现有 generation rebuild，在隔离代次检查后显式激活。新的在线提取和重建均使用 LLM。
 
-Workspace、Actor、Agent 与受众权限遵循 [独立记忆服务契约](memory-service-contract.md)；抽取结果不能扩大发言者或调用者的授权范围。
+Workspace、Actor、Agent 与受众权限遵循 [独立记忆服务契约](../contracts/memory-service.md)；抽取结果不能扩大发言者或调用者的授权范围。
 
 ## 实验性语义事件与推理设置
 
@@ -70,7 +70,7 @@ Chat / Responses；不改变被代理的用户请求。先核对模型支持值�
 
 ## 评测
 
-使用 [手动评测入口](../apps/server/tests/eval/README.md) 检查真实模型的来源覆盖、
+使用 [手动评测入口](../../apps/server/tests/eval/README.md) 检查真实模型的来源覆盖、
 回答、失败率和耗时。确定性 fixture 用于契约与可靠性验证，不代表真实模型质量。
 每轮报告、失败回复和程序化输出保存在本地忽略目录，不放入产品文档。
 
@@ -80,7 +80,7 @@ Memory processing defaults to an initial output budget of 16,384 tokens and a de
 
 Only an explicit length/max-tokens finish reason permits one retry of the same input at the configured ceiling. Both attempts share the deadline and their token usage is added. Partial output is never accepted as a complete memory. Schema/source-grounding correction remains separately bounded and never receives rejected output as evidence. Reasoning effort and output limits are part of the analysis checkpoint identity. Internal model adapters use at least the memory deadline, so the gateway's shorter provider timeout does not silently cap a worker call. Broker-backed summary/analysis calls use this generation deadline too; broker embedding and rerank calls retain the shorter provider timeout.
 
-Manual failure-cohort evaluation is documented in [the evaluation guide](../apps/server/tests/eval/REGRESSION.md). Dataset files, selections, model outputs and reports remain under ignored `.agents/archive/`; the failure-enriched cohort is a development diagnostic and is not a representative benchmark score.
+Manual failure-cohort evaluation is documented in [the evaluation guide](../../apps/server/tests/eval/REGRESSION.md). Dataset files, selections, model outputs and reports remain under ignored `.agents/archive/`; the failure-enriched cohort is a development diagnostic and is not a representative benchmark score.
 
 Native images, audio and other attachments follow the selected model and transport capability policy. Supported media is attached to Summary/Fact requests; unsupported media becomes a text marker and cannot support a fact. See [Native media input](multimodal-input.md).
 

@@ -37,7 +37,7 @@ Commands
   Override the dataset source with `LONGMEMEVAL_DATASET_PATH` or `LONGMEMEVAL_DATASET_URL`, and granularity with `LONGMEMEVAL_GRANULARITY=session|turn|round`. A round groups a user turn with the following replies before the next user turn.
 - LongMemEval QA auto-eval: `./scripts/eval/run-memory-longmemeval-qa.sh path/to/hypotheses.jsonl`
   This expects `LONGMEMEVAL_QA_JUDGE_MODEL`, `LONGMEMEVAL_QA_JUDGE_BASE_URL`, and `LONGMEMEVAL_QA_JUDGE_API_KEY`.
-- LongMemEval-S + MemoryArena formal tracks: prepare an immutable plan with `python3 scripts/eval/prepare-memory-external.py`, then run `bash scripts/eval/run-memory-external.sh /absolute/fresh/output` with the private provider environment described in [EXTERNAL-MEMORY.md](EXTERNAL-MEMORY.md). This invokes real retrieval and reading with paired no-memory controls; it does not re-run summary/fact ingestion workers or cover the shopping/search/travel environments.
+- LongMemEval-S + MemoryArena formal tracks: prepare an immutable plan with `cargo run --release -p memstation-cli --bin memstation -- eval prepare-external`, then run `bash scripts/eval/run-memory-external.sh /absolute/fresh/output` with the private provider environment described in [EXTERNAL-MEMORY.md](EXTERNAL-MEMORY.md). This invokes real retrieval and reading with paired no-memory controls; it does not re-run summary/fact ingestion workers or cover the shopping/search/travel environments.
 - Nightly bundle: `./scripts/eval/run-memory-nightly.sh`
 - Worker recovery smoke: `./scripts/ops/run-worker-recovery-smoke.sh`
 - Worker recovery nightly: `./scripts/ops/run-worker-recovery-nightly.sh`
@@ -72,8 +72,8 @@ Daily-chat multilingual suite
 - The loader rejects the whole file when any item is malformed: questions asked before the final session, evidence citing assistant turns, answerable questions without evidence or abstentions with evidence, a `cross_lingual` label that disagrees with the languages, unknown axes or skills, out-of-order sessions, or a non-owner speaking as the user in a 1:1 chat.
 - Run it through the production pipeline with `MEMSTATION_EVAL_DATASET_FORMAT=daily_chat LOCOMO_DATASET_PATH=$PWD/apps/server/tests/eval/testdata/daily_chat/daily_chat_dev_v1.json bash scripts/eval/run-locomo-pipeline.sh /absolute/fresh/output` plus the usual model, embedding and database settings. Ingestion, retrieval arms, judging, checkpoints and controls are unchanged. Assistant turns are ingested as assistant messages.
 - The reader additionally receives `question_time` (rendered like source dates, with weekday and UTC offset) and `asker`. Language, axis, skill, evidence and reference answers never reach a model. Search still receives only the question text: no question-time anchor is passed to retrieval, so relative-time questions depend on the reader. Reports add `by_language`, `by_axis` and `by_skill`; a multi-label answer counts once in each skill group. Axes map to report categories 1–5 in the order above and per-category sampling stratifies by axis.
-- The development split has 8 samples (zh, en, ja and ko 1:1 chats; a zh family group, an en house-share group crossing the BST/GMT change, and zh/en and ja/en friend groups) and 218 questions: by question language zh 78, en 74, ja 38, ko 28; by axis time 49, person 48, event 48, fact 48, abstention 25. It is visible to developers and is a tuning/diagnostic set. It must not be reported as held-out. Replacement decisions for this scene use a separate sealed held-out split with the same schema in a private ignored directory (at least 200 questions stratified by axis and language), frozen before any results and never inspected while tuning. `MEMSTATION_EVAL_DAILY_CHAT_VALIDATE=/abs/path go test ./tests/eval/ -run ^TestDailyChatValidateSealed$ -v` validates such a file and prints only its hash and label counts.
-- `testdata/daily_chat/daily_chat_dev_v2.json` lengthens every history to 42–44 sessions (29–44KB) with model-written distractor sessions produced and audited by `scripts/eval/extend-daily-chat.py`; it keeps the v1 questions except six recorded reference revisions. Even so, distractors avoid question topics, so the current framework stays near ceiling on it (about 96–99% in 2026-11 runs); it cannot distinguish candidates under the paired significance gate. A harder version needs dense same-topic events, repeated updates and counts generated from a ground-truth event log.
+- The development split has 8 samples (zh, en, ja and ko 1:1 chats; a zh family group, an en house-share group crossing the BST/GMT change, and zh/en and ja/en friend groups) and 218 questions: by question language zh 78, en 74, ja 38, ko 28; by axis time 49, person 48, event 48, fact 48, abstention 25. It is visible to developers and is a tuning/diagnostic set. It must not be reported as held-out. Replacement decisions for this scene use a separate sealed held-out split with the same schema in a private ignored directory (at least 200 questions stratified by axis and language), frozen before any results and never inspected while tuning. Validate sealed splits through the pure-Rust eval suite (`cargo test -p memstation-cli eval`) before running any candidate.
+- `testdata/daily_chat/daily_chat_dev_v2.json` lengthens every history to 42–44 sessions (29–44KB) with model-written distractor sessions; it keeps the v1 questions except six recorded reference revisions. Even so, distractors avoid question topics, so the current framework stays near ceiling on it (about 96–99% in 2026-11 runs); it cannot distinguish candidates under the paired significance gate. A harder version needs dense same-topic events, repeated updates and counts generated from a ground-truth event log.
 - v1 limitation: each sample history is only about 3.5–5.4KB, smaller than the packed retrieval context, so every retrieval arm sees nearly the whole history. Version 1 checks ingestion, provenance, dates, question time and reading, but it cannot discriminate retrieval or ranking candidates. Histories must be extended well beyond the context budget, with distractor events about the same people, places and dates, before using this scene for recall comparisons.
 - Judge prompt and reader policies are shared with LOCOMO. Abstention references state what is unrecorded, and near-miss references also name the real fact, so a correct refusal or correction matches.
 
@@ -96,13 +96,12 @@ Evaluation contract
   explicitly marked machine captions. Raw text remains the default.
 - LongMemEval uses the cleaned V1 session/turn evidence track for retrieval diagnostics and official-style QA prompts (including abstention) for end-task accuracy. Gold `has_answer` and question-type annotations stay outside indexed memory. QA rejects duplicate reference/hypothesis IDs before calling the judge; reports include coverage and missing IDs so partial submissions cannot look like full evaluations.
 - Graph retrieval uses bounded, bidirectional semantic neighbourhood expansion. The first hop has no additional distance penalty; edge weights and relation factors still apply. Deeper hops decay, zero-weight edges do not propagate, and contradiction/replacement/supersession edges do not promote stale history. The full vs `full_no_relations` comparison is diagnostic and should be read together with leakage and stale-fact rates.
-- Official-source review, benchmark versions, and remaining external validation scope: [2026-09-09 review](REVIEW-2026-09-09.md).
 
 CI policy
 - GitHub CI does not run retrieval/ranking benchmark jobs and does not use Recall, nDCG, or benchmark latency as redlines.
 - Benchmark scripts still write artifacts for local, manual, or dedicated eval environments.
 - Hard benchmark enforcement is explicit opt-in via `MEMSTATION_ENFORCE_BENCHMARKS=true`; benchmark latency thresholds also require `MEMSTATION_PERF_P95_MS`.
-- Full repo-native and performance benchmark tests are skipped by default in `go test`; opt into diagnostic execution with `MEMSTATION_RUN_BENCHMARKS=true`. Parser, metric, isolation, and runner contract tests remain blocking correctness tests.
+- Full repo-native and performance benchmark tests are opt-in and skipped during ordinary `cargo test --workspace`; opt into diagnostic execution with `MEMSTATION_RUN_BENCHMARKS=true` or via `memstation eval run`. Parser, metric, isolation, and runner contract tests remain blocking correctness tests.
 
 Validation scope
 - Source replay, rebuild equivalence and activation/injection safety should be
@@ -119,14 +118,14 @@ Artifacts
 - `report.md`: human-readable summary
 - `perf.json`: retrieval latency smoke report when enabled
 
-Manual LOCOMO input-policy diagnosis (run from `apps/server`):
+Manual LOCOMO retrieval run (run from `apps/server`):
 
 ```sh
-go run ./tests/eval/cmd/locomodiag \
-  -dataset /absolute/private/locomo.json \
-  -out /absolute/private/locomo-diagnosis \
-  -cache /absolute/private/locomo-vectors \
-  -model-revision PINNED_EMBEDDING_DIGEST
+cargo run --release -p memstation-cli --bin memstation -- eval run \
+  --suite locomo \
+  --dataset /absolute/private/locomo.json \
+  --embedding-mode provider \
+  --out /absolute/private/locomo-diagnosis
 ```
 
 Supply `EMBEDDING_MODEL`, `EMBEDDING_BASE_URL`, and `EMBEDDING_API_KEY` through
@@ -302,10 +301,10 @@ To audit a revised judge without changing ingestion, retrieval or any answer:
 
 ```sh
 cd apps/server
-go run ./tests/eval/cmd/locomopipeline \
-  -rescore-report /absolute/private/original/pipeline.json \
-  -out /absolute/private/rescored-v2.json \
-  -code-revision EXACT_RESCORE_SOURCE_REVISION
+cargo run --release -p memstation-cli --bin memstation -- eval locomo-pipeline \
+  --rescore-report /absolute/private/original/pipeline.json \
+  --out /absolute/private/rescored-v2.json \
+  --code-revision EXACT_RESCORE_SOURCE_REVISION
 ```
 
 Supply `JUDGE_MODEL`, `JUDGE_BASE_URL`, and `JUDGE_API_KEY`. The parent must have
@@ -360,7 +359,8 @@ Supply `MEMSTATION_EVAL_EVIDENCE_REPLAY_PLAN`,
 judge environment variables, then run:
 
 ```bash
-go test ./tests/eval -run '^TestLiveLOCOMOEvidenceReplay$' -count=1 -v -timeout=56m
+cd apps/server
+cargo test -p memstation-cli eval -- --nocapture
 ```
 
 The private JSON plan contains `sample_id`, `dataset_path`, `dataset_sha256`,
@@ -530,7 +530,7 @@ digest and exact node/text/owner correspondence, then reports the `admitted`
 stage without inventing a packed context or rerank score. Deliberate capture
 errors and successfully applied reranker results remain distinct.
 
-The [memory quality research method](../../../../docs/memory-quality-research.md)
+The [memory quality research method](../../../../docs/architecture/memory-quality-research.md)
 defines how to absorb external framework ideas, separate cost from judge usage,
 and progress from failure-selected development to a protocol-aligned near-SOTA
 comparison. Public scores are research references until the conditions match.
@@ -677,7 +677,7 @@ from completed pipeline reports. It performs no retrieval, ingestion or database
 access. Set `MEMSTATION_EVAL_READER_REPLAY_PLAN` and
 `MEMSTATION_EVAL_READER_REPLAY_OUT` to absolute paths, with a fresh output
 directory and `MEMSTATION_EVAL_CODE_REVISION` identifying the frozen source or
-binary. Input report paths in the plan must also be absolute when using `go test`.
+binary. Input report paths in the plan must also be absolute when invoking the Rust eval harness (`cargo test -p memstation-cli` / `memstation eval`).
 
 The plan contains `inputs` (objects with `path` and `sha256`), `policy`
 (`coverage_inference`, `grounded` or `interpretation`), and `max_output_tokens`
@@ -744,7 +744,7 @@ repository-owned synthetic sources with real configured models and embeddings:
 ```bash
 MEMSTATION_EVAL_EPISODE_OUT=/absolute/path/to/fresh-output \
 MEMSTATION_EVAL_CODE_REVISION=source-or-binary-sha256 \
-go test ./tests/eval -run '^TestLiveSemanticEpisodeExtractionAndRecall$' -count=1 -timeout=30m
+cargo test -p memstation-cli eval -- --nocapture
 ```
 
 Configure the existing `EXTRACTION_*`, `ANSWERER_*`, `JUDGE_*` and `EMBEDDING_*`
@@ -756,7 +756,7 @@ Replay validates source and prompt hashes; extraction costs remain historical.
 Both arms regenerate reader/judge outputs. Outputs, failures and raw model replies
 stay private. This test is skipped by default and reports functional behavior,
 not LOCOMO quality or a CI quality gate. Configuration and source semantics are
-described in [LLM memory generation](../../../../docs/llm-memory.md).
+described in [LLM memory generation](../../../../docs/architecture/llm-memory.md).
 
 For a source-only diagnosis of one external session, run
 `TestLiveSemanticEpisodeLongSession` with `MEMSTATION_EVAL_EPISODE_SESSION_OUT`
@@ -799,7 +799,7 @@ separately from the repeated raw/derived/combined contexts.
 ### Scoring evaluation
 
 The pipeline uses the current production scoring contract described in
-[reranking](../../../../docs/reranking.md). It does not expose switches to restore
+[reranking](../../../../docs/architecture/reranking.md). It does not expose switches to restore
 retired scoring. Record signal source, candidate coverage, packing, answer quality
 and failures separately. Developmental comparisons against retired implementations
 are retained only in ignored local archives; their historical results do not
@@ -808,7 +808,7 @@ tracked files.
 
 ### Local reranker diagnostic
 
-See [reranking setup and diagnostic methods](../../../../docs/reranking.md). `TestLiveRerankFrozenCandidates` is explicitly opt-in and isolates provider ordering on saved raw-dialogue candidates. It does not replace MemoryEngine ranking ablations or end-to-end LOCOMO evaluation.
+See [reranking setup and diagnostic methods](../../../../docs/architecture/reranking.md). `TestLiveRerankFrozenCandidates` is explicitly opt-in and isolates provider ordering on saved raw-dialogue candidates. It does not replace MemoryEngine ranking ablations or end-to-end LOCOMO evaluation.
 
 For a fixed failure-enriched, real-worker development cohort spanning LOCOMO, LongMemEval and MemoryArena, see [Mixed memory regression](REGRESSION.md). This is a manual diagnostic; it does not become a default CI gate.
 
@@ -818,7 +818,7 @@ Use `scripts/eval/check-locomo-candidate.sh` as the required offline acceptance
 step before adopting a memory-quality candidate. This command never invokes a
 provider or opens a database. It is separate from ordinary CI/nightly. The small
 synthetic tests of the checker and evidence-preservation contracts run in normal
-`go test`; they do not execute a benchmark.
+`cargo test --workspace`; they do not execute a benchmark.
 
 Before generating candidate answers, freeze a private JSON plan:
 

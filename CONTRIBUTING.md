@@ -6,21 +6,21 @@ before changing the architecture. Use [SECURITY.md](SECURITY.md) for vulnerabili
 
 ## Development
 
-Start with the [README](README.md) and [local debugging guide](docs/local-debugging.md).
-The repository uses Go 1.27.3 and pnpm 12.15.0; CI uses Node.js 26.12.1.
+Start with the [README](README.md) and [local debugging guide](docs/guides/local-debugging.md).
+The repository uses Rust 1.100.0 and pnpm 12.15.0; CI uses Node.js 26.12.1.
 Install the locked workspace dependencies with `pnpm install --frozen-lockfile`.
 
 [AGENTS.md](AGENTS.md) defines the current engineering boundaries and takes precedence
 over historical planning documents. Business logic belongs in `apps/server`; Manager
-consumes its public management interfaces. Keep generated Ent, GraphQL and protobuf
-code synchronized with their sources.
+consumes its public management interfaces. Keep GraphQL and protobuf definitions
+synchronized with their Rust implementations.
 
 ## Before opening a pull request
 
 Run the checks appropriate to your change:
 
 ```bash
-bash scripts/go/format.sh --check
+bash scripts/ci/rust/format.sh --check
 pnpm lint
 pnpm test
 pnpm --dir apps/manager build
@@ -28,10 +28,9 @@ pnpm --dir apps/manager test:e2e:install
 pnpm test:e2e:manager
 ```
 
-For Go generation, run `go generate ./...` from `apps/server` and review the generated
-diff. Commit generated changes along with their schemas. CI regenerates everything
-and requires a clean diff. Database changes also require versioned Atlas migrations
-and the [CI migration checks](docs/ci.md), using a disposable database.
+Protobuf gRPC bindings are generated during `cargo build` via `tonic-prost-build`.
+Database changes require versioned SQL migrations in `apps/server/migrations/`
+and the [CI migration checks](docs/guides/ci.md), using a disposable database.
 
 Describe the concrete problem, resulting behavior and validation in your PR. Include
 screenshots for visual changes, using fixture data. Never commit credentials, private
@@ -46,7 +45,7 @@ gitleaks git --log-opts="--all --full-history" --redact --ignore-gitleaks-allow
 Store any local reports under the ignored `.artifacts/` directory. Do not suppress
 an alert without reviewing its origin. A clean scan complements manual review of
 fixtures, screenshots and third-party rights; it does not establish their provenance.
-See the [publication policy](docs/open-source.md).
+See the [publication policy](docs/guides/open-source.md).
 
 Keep reusable guides and API contracts in `docs/`. Local plans, validation reports,
 generated benchmark JSON and prototype captures belong in ignored `.agents/archive/`;
@@ -79,6 +78,6 @@ recovery uses a current-schema backup together with its independent deletion log
 
 ## Directory organization
 
-Group implementations by responsibility rather than accumulating unrelated files in a shared directory. SQL repositories live in `internal/store/sql/{conversation,identity,memory,media,ingestion,lifecycle,aicall,memorygeneration}`; SQL-only shared code and fixtures live under `sql/internal`. Keep transaction ownership and authorization intact when extracting packages. Tests stay with their owning package; cross-repository contracts belong in integration tests.
+Group implementations by responsibility rather than accumulating unrelated files in a shared directory. `apps/server` is organized into four architectural layers (`crates/core/`, `crates/storage/`, `crates/inference/`, `crates/runtime/`) across 11 Rust crates, with gRPC and GraphQL contracts under `apps/server/schemas/`. Keep transaction ownership and authorization intact across boundaries. Tests stay with their owning crate; cross-transport contracts belong in `memstation-transport` integration tests.
 
 Manager components are grouped into `ui`, `layout`, `content`, `charts` and business domains. Use `#lib/` imports and keep primitives independent of business components. Update imports, tests, scripts and maintained documentation together; remove old paths rather than adding compatibility re-exports. See AGENTS.md section 12.7 for the complete rules.

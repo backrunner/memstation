@@ -1,6 +1,6 @@
 # 独立记忆服务部署与 Mimic 接入
 
-MemStation 支持独立事件摄取、异步巩固、授权检索和来源生命周期。Mimic 继续使用自己的聊天 Runtime；不要把同一聊天再发送到 MemStation Gateway。接口字段和权限见 [契约 1.0](memory-service-contract.md)。
+MemStation 支持独立事件摄取、异步巩固、授权检索和来源生命周期。Mimic 继续使用自己的聊天 Runtime；不要把同一聊天再发送到 MemStation Gateway。接口字段和权限见 [契约 1.0](memory-service.md)。
 
 ## 升级与初始化
 
@@ -14,7 +14,7 @@ MemStation 支持独立事件摄取、异步巩固、授权检索和来源生命
 
 ## 外部 AI broker 配置
 
-配置项在 [server/.env.example](../apps/server/.env.example)。生产 broker 由 Mimic 交付；MemStation 的模拟 broker 仅用于契约验收。
+配置项在 [server/.env.example](../../apps/server/.env.example)。生产 broker 由 Mimic 交付；MemStation 的模拟 broker 仅用于契约验收。
 
 ```dotenv
 MEMSTATION_MEMORY_AI_BACKEND=broker
@@ -38,7 +38,7 @@ MEMSTATION_MEMORY_BROKER_EMBEDDING_FINGERPRINT=<index-fingerprint>
 | `POST /memory/rerank/v1` | `version:1,model,query,documents:[{id,text}],top_n`；响应完整 results `[{document_id,score}]`，每个 ID 恰好一次，有限分数在 `[0,1]` |
 | `GET /memory/calls/{call_id}` | 对账调用状态与 broker usage；实现形状见模拟 broker 和对账契约测试 |
 
-每次网络尝试携带 `X-MemStation-Internal-Call: memory-broker-v1`、`X-MemStation-Broker-Version: 1`、Role、Workspace、Job、Attempt、Call-Id 和 OTel trace context。响应要求同版本、同 Call-Id、非空 Request-Id/Usage-Id，并提供 Model-Version；embedding 还需 `X-MemStation-Embedding-Fingerprint`。费用通过 Reported-Cost/Currency 返回，详情见 [broker 客户端](../apps/server/internal/service/aibroker/client.go) 与 [模拟响应](../apps/server/tests/testutil/mockbroker/handler.go)。
+每次网络尝试携带 `X-MemStation-Internal-Call: memory-broker-v1`、`X-MemStation-Broker-Version: 1`、Role、Workspace、Job、Attempt、Call-Id 和 OTel trace context。响应要求同版本、同 Call-Id、非空 Request-Id/Usage-Id，并提供 Model-Version；embedding 还需 `X-MemStation-Embedding-Fingerprint`。费用通过 Reported-Cost/Currency 返回，详情见 `apps/server/crates/memstation-service` 中的 broker 调用实现。
 
 broker 是费用权威，MemStation 保存调用引用，不把同一 usage 再累计到 TokenUsage。真实重试有不同 call ID；网络结果未知保留 unknown，可在 Manager 对账。服务凭据限制由 broker 强制执行，不能只相信客户端 role Header。模拟 broker 覆盖此拒绝路径，但不能证明实际 Mimic broker 的权限实现。
 
@@ -56,29 +56,18 @@ broker 是费用权威，MemStation 保存调用引用，不把同一 usage 再�
 
 ## 可运行验收入口
 
-使用专用 PostgreSQL 与 Redis 测试库，测试建立/清除自己的 schema 与队列，不要指向业务库。默认 Go 测试在缺少外部测试配置时会跳过对应集成案例，因此须使用下面的显式入口确认外部依赖真正运行：
+使用专用 PostgreSQL 与 Redis 测试库，测试建立/清除自己的 schema 与队列，不要指向业务库。默认 Cargo 测试在缺少外部测试配置时会跳过对应集成案例，因此须使用下面的显式入口确认外部依赖真正运行：
 
 ```sh
 export MEMSTATION_TEST_DATABASE_URL='<dedicated-postgresql-url>'
 export MEMSTATION_TEST_REDIS_URL='<dedicated-redis-url>'
-bash scripts/integration/check-independent-memory.sh
+bash scripts/ci/integration/check-independent-memory.sh
 bash scripts/ops/check-memory-recovery.sh
 ```
 
 前者保存 contracts.jsonl/report.json；后者使用 `pg_dump`、`pg_restore` 做真实旧备份恢复和最新删除清单重放。客户端工具需匹配目标 PostgreSQL 主版本；不要把新客户端产生的服务器不支持的 SET 错误忽略掉。恢复测试需要可创建/删除测试 schema 的测试账号。
 
-模拟 broker 可独立运行：
-
-```sh
-cd apps/server
-# 从本地私密环境设置此值；不要复用数据面的 Agent key。
-export MEMSTATION_MOCK_BROKER_CREDENTIAL='<local-test-credential>'
-go run ./tests/contract/cmd/mockbroker -listen 127.0.0.1:18490
-```
-
-配套 fixture embedding 配置为实际 model `fixture-embedding-v1`、维度 `3`、指纹 `fixture-embedding-v1:3`，四个 alias 使用上文默认值。fixture 生成确定性输出，只用于验证管线，不能作为真实模型质量或容量证据。
-
-[双群脚本](../scripts/integration/two-groups.py) 使用已配置的两个测试空间和业务凭据。设置 `MEMSTATION_URL` 及两组 `MEMSTATION_WORKSPACE_A/B`、`MEMSTATION_KEY_A/B`、`MEMSTATION_INTEGRATION_A/B`、`MEMSTATION_SOURCE_SPACE_A/B`，运行 `python3 scripts/integration/two-groups.py`。它检查 probe、重复摄取、封存、水位、检索和跨群 ID 不可见，不调用 Gateway，也不需要 admin token。serve、worker、scheduler 必须运行，凭据需 events.write、memory.read、sources.read。`--dry-run` 只检查样例流程，不证明环境已连通。
+双群集成检查已内置到 `memstation integration two-groups` 子命令。设置 `MEMSTATION_URL` 及两组 `MEMSTATION_WORKSPACE_A/B`、`MEMSTATION_KEY_A/B`、`MEMSTATION_INTEGRATION_A/B`、`MEMSTATION_SOURCE_SPACE_A/B`，运行 `cargo run --manifest-path apps/server/Cargo.toml -p memstation-cli --bin memstation -- integration two-groups`（或使用已编译的 `memstation integration two-groups`）。它检查 probe、重复摄取、封存、水位、检索和跨群 ID 不可见，不调用 Gateway，也不需要 admin token。serve、worker、scheduler 必须运行，凭据需 events.write、memory.read、sources.read。`--dry-run` 只检查样例流程，不证明环境已连通。
 
 ## 删除清单与备份恢复
 

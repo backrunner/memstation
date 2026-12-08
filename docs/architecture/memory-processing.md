@@ -64,51 +64,44 @@ generation disposal continue through existing lifecycle controls.
 
 ## Local encoder service
 
-The local `apps/extractor` service implements the version-1 authenticated
+The pure-Rust `memstation-extractor` crate (running in-process or standalone via `memstation extractor`) implements the version-1 authenticated
 `POST /extract` (source extraction and routing) and `POST /entities`
-(query spans only) contracts. Query extraction skips the semantic-routing
-classifier. It contains model inference only; Go owns validation,
+(query spans only) contracts using ONNX Runtime (`ort`) with GLiNER ONNX models — zero Python required. Query extraction skips the semantic-routing
+classifier. MemStation owns validation,
 authorization, promotion, persistence and task scheduling. It serializes inference
-through a bounded FIFO and rejects queue overflow or expired waits, keeping
+through a bounded FIFO (`InferenceGate`) and rejects queue overflow or expired waits, keeping
 worker retry/backpressure explicit. Queries require `X-Memstation-Timeout-Ms`
 with the caller's remaining timeout (1–5,000 ms). Their queue wait is limited to
-half that budget and at most 100 ms; Go still enforces the total deadline. Its bind
+half that budget and at most 100 ms; the server still enforces the total deadline. Its bind
 address defaults to loopback. It does not log source text or credentials.
 
-Two installation profiles are provided, with a frozen `uv.lock`:
+Run the standalone extractor server with the unified `memstation` binary:
 
 ```sh
-cd apps/extractor
-uv sync --locked --extra gliner
-# Or, in a separate environment:
-uv sync --locked --extra uie
+bash scripts/dev/local/run-extractor.sh
+# Or directly:
+memstation extractor \
+  --host 127.0.0.1 --port 8092 \
+  --token "$MEMSTATION_EXTRACTOR_TOKEN" \
+  --model "$MEMSTATION_EXTRACTOR_MODEL" \
+  --revision "$MEMSTATION_EXTRACTOR_REVISION" \
+  --splitter char
 ```
 
-Set the following environment variables before running `.venv/bin/python server.py`:
+Environment variables for `memstation extractor`:
 
 | Variable | Meaning |
 | --- | --- |
-| `MEMSTATION_EXTRACTOR_BACKEND` | `gliner` or `uie` |
-| `MEMSTATION_EXTRACTOR_MODEL` | Configured model reference; no runtime model is hardcoded |
-| `MEMSTATION_EXTRACTOR_REVISION` | Immutable 40-character HF commit for GLiNER; `sha256:<manifest hash>` for UIE |
+| `MEMSTATION_EXTRACTOR_MODEL` | Configured GLiNER ONNX model reference (Hugging Face repo ID or local directory); no runtime model is hardcoded |
+| `MEMSTATION_EXTRACTOR_REVISION` | Immutable 40-character HF commit SHA for GLiNER |
 | `MEMSTATION_EXTRACTOR_SPLITTER` | `char` or `whitespace`; must match the server policy |
 | `MEMSTATION_EXTRACTOR_TOKEN` | Shared service credential |
 | `MEMSTATION_EXTRACTOR_HOST` / `PORT` | Defaults `127.0.0.1` / `8092` |
-| `MEMSTATION_EXTRACTOR_DEVICE` | GLiNER device; defaults `cpu` |
-| `MEMSTATION_EXTRACTOR_MODEL_PATH` | Required local UIE model directory |
+| `MEMSTATION_EXTRACTOR_MODEL_PATH` | Optional local directory containing pinned ONNX weights and tokenizer |
 
-GLiNER uses `AutoExtractor` and a pinned Hugging Face snapshot, supporting span
-and boundary checkpoints. The current UIE dependency graph requires Linux x86_64 (its `tool-helpers` dependency
-has no macOS/ARM wheel); other platforms are explicitly rejected rather than
-silently using another engine. Use a Linux x86_64 environment or an amd64 Docker
-build for this profile. UIE uses the small-model PaddleNLP Taskflow API, not
-generative PP-UIE. For UIE, provide a complete local model directory containing
-`memstation-manifest.json`: a JSON object mapping every reviewed model/config/
-tokenizer artifact filename to its SHA256. Set the revision to the SHA256 of the
-manifest's exact bytes. Startup verifies artifact hashes and path containment.
-Review each selected weight's license independently from the library license.
+GLiNER runs via `ort` (ONNX Runtime) and a pinned Hugging Face snapshot or verified local directory. Legacy Linux-only PaddleNLP UIE is no longer supported. Review each selected weight's license independently from the library license.
 
-For the Go service, set:
+For the Rust server (`memstation serve` / `worker`), set:
 
 | Variable | Default / requirement |
 | --- | --- |
@@ -137,7 +130,7 @@ source-span validation. Overflow or queue expiry returns `503 busy` with
 `Retry-After: 1`; the worker retains its bounded retry/failure contract. Query
 entity requests do not wait behind source jobs and keep their short caller
 deadline. Invalid requests are rejected before queue admission. HTTP rejection
-status codes are retained in Go task errors; response bodies, source text and
+status codes are retained in server task errors; response bodies, source text and
 credentials are never included in those errors. Queueing does not guarantee
 completion under sustained overload or a failed encoder.
 
@@ -185,18 +178,10 @@ without inventing missing usage, strategy or historical prices.
 
 ## Dependencies and validation boundaries
 
-Top-level inference dependencies were checked against PyPI when added:
-GLiNER2 `2.1.0`, Hugging Face Hub `2.3.0`, PaddleNLP `2.8.1`, PaddlePaddle `3.3.1`.
-Profiles are separate and the lockfile pins transitives. Python `3.12.13` is an
-explicit compatibility choice within the GLiNER2 documented/tested 3.10–3.12
-range. Transitive constraints such as NumPy 1.x follow the inference libraries;
-do not upgrade them independently without a runtime comparison.
+The extractor crate runs on Rust `ort` (`2.0.0-rc.15`, targeting ONNX Runtime 1.31) and `tokenizers` (`0.23.2`), pinned in `apps/server/Cargo.lock`, with zero Python runtime dependencies.
 
-The automated contract/provenance tests use deterministic fixtures, not model
-quality claims. `TestLiveLightweightSourceIndex` can explicitly exercise a real
-local encoder using `MEMSTATION_TEST_EXTRACTOR_ENDPOINT`, `TOKEN`, `MODEL` and
-`REVISION` variables with that same prefix. It checks actual Worker storage and
-source attribution without invoking an LLM. Model selection, router calibration,
+The automated contract/provenance tests use deterministic ONNX fixtures, not model
+quality claims. Model selection, router calibration,
 joint summary/extraction and reader-cost ablations remain manual paired
 experiments, outside default CI/nightly benchmark gates. Do not infer achieved
 cost savings or corpus quality from a transport smoke test.
@@ -204,5 +189,3 @@ cost savings or corpus quality from a transport smoke test.
 The memory preview uses the same deployment processing policy, including the hybrid
 semantic budget. Lightweight preview emits only source mentions; it does not call
 the generative pipeline. Preview calls are recorded with a `preview.` stage prefix.
-
-UIE classification uses PaddleNLP's [enumerated schema contract](https://paddlenlp.readthedocs.io/en/stable/_modules/paddlenlp/taskflow/information_extraction.html). The UIE adapter requires a separate Linux runtime validation; the local end-to-end smoke used GLiNER.

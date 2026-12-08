@@ -9,7 +9,7 @@
 
 ### 方式 A：前后端联调开发
 
-适合改 Go 服务和 Manager 页面，要求：
+适合改 Rust 服务和 Manager 页面，要求：
 
 - Docker
 - Node.js `26.12.1+`
@@ -33,7 +33,7 @@ pnpm dev
 - 自动带起 `postgres` 和 `redis`
 - 自动注入开发所需的基础环境变量，不需要手动配置 `DATABASE_URL`、`REDIS_URL`、`MEMSTATION_ADMIN_TOKEN`、`MEMSTATION_MASTER_KEY`
 - 在 devcontainer 里执行 `memstation migrate`
-- 启动后端 watch 脚本，Go 代码变更后自动重启
+- 启动后端 watch 脚本，Rust 代码变更后自动重新编译并重启
 - 同时启动 Manager 的前端调试服务
 
 启动后访问：
@@ -188,7 +188,7 @@ pnpm dev
 - 上游密钥加密存储依赖 `MEMSTATION_MASTER_KEY`
 - 端口、日志、Telemetry 也都属于服务启动前配置
 
-记忆处理必须连接 extractor 服务。开发入口（`pnpm dev`、`pnpm dev:server`、`pnpm dev:portless`、`pnpm dev:apple`）和评测入口（`scripts/eval/stack.sh up`）都会自动启动完整服务，默认权重固定在 `scripts/dev/extractor.env`，首次运行需要 `uv` 并下载模型。生产部署请自行设置 `MEMSTATION_MEMORY_PROCESSING_ENDPOINT`、`TOKEN`、`MODEL` 和固定的 `REVISION`，缺一服务会在启动时报错，详见 `docs/memory-processing.md`。
+记忆处理必须连接 extractor 服务（已内置为纯 Rust ONNX Runtime `memstation extractor`，无需 Python 或 `uv`）。开发入口（`pnpm dev`、`pnpm dev:server`、`pnpm dev:portless`、`pnpm dev:apple`）和评测入口（`scripts/eval/stack.sh up`）都会自动启动完整服务，默认权重固定在 `scripts/dev/local/extractor.env`。生产部署请自行设置 `MEMSTATION_MEMORY_PROCESSING_ENDPOINT`、`TOKEN`、`MODEL` 和固定的 `REVISION`，缺一服务会在启动时报错，详见 `docs/architecture/memory-processing.md`。
 
 ## 7. 推荐使用习惯
 

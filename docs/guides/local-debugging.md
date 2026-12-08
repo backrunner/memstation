@@ -65,7 +65,7 @@ memstation-local-admin-token
 
 执行 `memstation seed` 创建 Bootstrap agent 和凭据，明文 Key 仅显示一次。也可以在 Manager 中先创建 Agent，再为它选择工作区并签发 Key。代理请求只接受已注册的凭据。
 
-然后在 Manager 的 Provider 和 Model 设置中配置可用的 Chat、Summary、Analysis 模型及部署级 Embedding 模型。语义记忆仅使用 LLM，Summary／Analysis 未配置或调用失败会使对应任务失败重试，不会生成规则兜底记忆。配置与本机 Ollama 测试边界见 [LLM 记忆生成](llm-memory.md)。不要把真实密钥提交到仓库。
+然后在 Manager 的 Provider 和 Model 设置中配置可用的 Chat、Summary、Analysis 模型及部署级 Embedding 模型。语义记忆仅使用 LLM，Summary／Analysis 未配置或调用失败会使对应任务失败重试，不会生成规则兜底记忆。配置与本机 Ollama 测试边界见 [LLM 记忆生成](../architecture/llm-memory.md)。不要把真实密钥提交到仓库。
 
 Compose reset 会把随机生成的本地密钥写入 `.env.memstation-dev`，此时应使用该文件中的 `MEMSTATION_ADMIN_TOKEN`，而不是上述默认值。
 
@@ -91,23 +91,23 @@ Apple Container 启动后，另开两个终端：
 
 ```bash
 container exec --interactive --workdir /workspace/memstation/apps/server \
-  memstation-dev-workspace go run ./cmd/memstation worker
+  memstation-dev-workspace cargo run -p memstation-cli --bin memstation -- worker
 
 container exec --interactive --workdir /workspace/memstation/apps/server \
-  memstation-dev-workspace go run ./cmd/memstation scheduler
+  memstation-dev-workspace cargo run -p memstation-cli --bin memstation -- scheduler
 ```
 
 Docker devcontainer 启动后，另开两个终端：
 
 ```bash
 pnpm dlx @devcontainers/cli@0.85.0 exec --workspace-folder . \
-  bash -lc 'cd /workspace/memstation/apps/server && go run ./cmd/memstation worker'
+  bash -lc 'cd /workspace/memstation/apps/server && cargo run -p memstation-cli --bin memstation -- worker'
 
 pnpm dlx @devcontainers/cli@0.85.0 exec --workspace-folder . \
-  bash -lc 'cd /workspace/memstation/apps/server && go run ./cmd/memstation scheduler'
+  bash -lc 'cd /workspace/memstation/apps/server && cargo run -p memstation-cli --bin memstation -- scheduler'
 ```
 
-改动 Go server 代码会触发 `serve` 自动重启；worker 和 scheduler 改动后需要手动重启对应进程。Svelte 文件由 Vite 自动刷新。
+改动 Rust server 代码会触发 `serve` 自动重新编译并重启；worker 和 scheduler 改动后需要手动重启对应进程。Svelte 文件由 Vite 自动刷新。
 
 ## 5. 常用测试
 
@@ -121,9 +121,9 @@ pnpm install --frozen-lockfile
 日常提交前：
 
 ```bash
-bash ./scripts/go/format.sh --check
-bash ./scripts/go/lint.sh
-(cd apps/server && go test ./...)
+bash ./scripts/ci/rust/format.sh --check
+bash ./scripts/ci/rust/lint.sh
+(cd apps/server && cargo test --workspace)
 pnpm --filter @memstation/manager lint
 pnpm --filter @memstation/manager test
 pnpm --filter @memstation/manager build
@@ -149,16 +149,9 @@ pnpm --filter @memstation/manager test:e2e:install
 
 LOCOMO 评测使用 `pnpm test:eval:locomo`，它需要外部网络且会使用受许可证约束的外部数据，不属于日常门禁。
 
-## 6. Schema 与生成代码
+## 6. Schema 与版本化迁移
 
-修改 Ent、GraphQL 或 protobuf 定义后运行：
-
-```bash
-pnpm generate
-git diff --exit-code
-```
-
-`git diff --exit-code` 应在已提交基线或已暂存预期修改后使用，用来确认生成器没有留下意外差异。数据库结构必须通过 `apps/server/ent/migrate/migrations/` 中的版本化 migration 更新。
+修改 protobuf 定义（`apps/server/schemas/proto/memstation/v1/api.proto`）后，`tonic-prost-build` 会在 `cargo build` 时自动重新生成 gRPC Rust 代码；GraphQL schema 定义在 `apps/server/schemas/graphql/` 并由 `async-graphql` 对应实现。数据库结构必须通过 `apps/server/migrations/` 中的版本化 SQL migration 更新。
 
 需要从空库验证 migration 时：
 

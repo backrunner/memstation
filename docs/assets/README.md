@@ -24,7 +24,7 @@ them locally (no model request or API credentials needed):
 
 ```bash
 pnpm --dir apps/manager exec playwright install chromium
-node scripts/brand/generate.mjs
+node scripts/tools/brand/generate.mjs
 ```
 
 Original brand assets are covered by the project's [Apache-2.0 license](../../LICENSE).
@@ -38,7 +38,7 @@ To capture the running UI again, install the locked dependencies and Chromium, t
 
 ```bash
 pnpm --dir apps/manager exec playwright install chromium
-node scripts/brand/capture-manager.mjs
+node scripts/tools/brand/capture-manager.mjs
 ```
 
 The script starts isolated fixture and Manager development servers on loopback

@@ -130,7 +130,7 @@ separate. A later confirmation repeats the complete frozen cohort under a new
 declared budget; it does not selectively fill or replace the failed attempt.
 
 The executable helpers and their exact inputs are described in the
-[evaluation guide](../apps/server/tests/eval/README.md). Frozen per-document
+[evaluation guide](../../apps/server/tests/eval/README.md). Frozen per-document
 rerank scores support only exact matching inputs/subsets; missing scores cannot
 be fabricated or filled by an unbudgeted provider call.
 For an excerpt-based reranker, reconstruct the verified request-local view before

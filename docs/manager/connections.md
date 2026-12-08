@@ -64,5 +64,5 @@ Manager cookie 为 `httpOnly + SameSite=Strict`，生产环境始终使用 `Secu
 
 工作区目录、策略管理、访问授权、记忆与会话页面使用明确的 Target/Workspace URL，
 通过 Manager 服务端获取数据。范围、受众和事件摄取能力见
-[独立记忆服务契约](memory-service-contract.md)，部署和自动化接入检查见
-[接入说明](independent-memory-integration.md)。
+[独立记忆服务契约](../contracts/memory-service.md)，部署和自动化接入检查见
+[接入说明](../contracts/independent-memory-integration.md)。

@@ -9,7 +9,7 @@
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-28634f" alt="Apache 2.0" /></a>
     <a href="https://github.com/backrunner/memstation/actions/workflows/ci.yml"><img src="https://github.com/backrunner/memstation/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-    <a href="apps/server/go.mod"><img src="https://img.shields.io/badge/Go-1.27.3-00ADD8" alt="Go 1.27.3" /></a>
+    <a href="apps/server/Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.100.0-DEA584" alt="Rust 1.100.0" /></a>
     <a href="apps/manager/package.json"><img src="https://img.shields.io/badge/Svelte-5-FF3E00" alt="Svelte 5" /></a>
   </p>
   <p><a href="README.md">English</a> &nbsp; 简体中文</p>
@@ -18,7 +18,7 @@
 
 MemStation 连接 AI 客户端与模型服务，让有用的上下文跨对话保留。你可以查看一段对话如何变成记忆、修正提取结果，并控制后续请求如何检索和使用这些信息。
 
-**当前范围：单实例自托管，支持 Personal、group 和 project 工作区。** [独立记忆服务](docs/memory-service-contract.md) 提供事件摄取、Agent 权限、私有受众和来源删除。实际 Mimic 联调、组织、计费和生产量级性能仍需分别验收。
+**当前范围：单实例自托管，支持 Personal、group 和 project 工作区。** [独立记忆服务](docs/contracts/memory-service.md) 提供事件摄取、Agent 权限、私有受众和来源删除。实际 Mimic 联调、组织、计费和生产量级性能仍需分别验收。
 
 <a href="docs/assets/manager-preview.png"><img src="docs/assets/manager-preview.png" alt="Manager 总览：对话活动、记忆数量、任务队列和审计记录" width="1440" /></a>
 <p align="center"><sub>当前 Manager 界面，使用仓库内的模拟测试数据。</sub></p>
@@ -71,11 +71,11 @@ flowchart LR
 3. 服务端校验结构、作用域和来源引用。检查点让重试复用已验证结果，版本校验保护人工修改。
 4. 后续请求在授权范围内召回记忆，Manager 提供来源、历史和编辑入口。
 
-Go 核心服务以单二进制提供 `serve`、`worker`、`scheduler`、`migrate`、`seed` 五种角色。SvelteKit Manager 独立运行，会话加密保存在服务端。完整能力与边界见[架构说明](docs/architecture.md)、[LLM 生成](docs/llm-memory.md)和[图记忆](docs/graph-memory.md)。
+纯 Rust 核心服务以单二进制提供 `serve`、`worker`、`scheduler`、`migrate`、`seed`、`extractor`、`reranker` 和 `eval` 等角色（零 Go、零 Python 运行时依赖）。SvelteKit Manager 独立运行，会话加密保存在服务端。完整能力与边界见[架构说明](docs/architecture/overview.md)、[LLM 生成](docs/architecture/llm-memory.md)和[图记忆](docs/architecture/graph-memory.md)。
 
 ## 快速开始
 
-开发工作流需要 Docker / Compose、Node.js **26.12.1** 和 pnpm **12.15.0**。devcontainer 提供 Go **1.27.3**。
+开发工作流需要 Docker / Compose、Node.js **26.12.1** 和 pnpm **12.15.0**。devcontainer 提供 Rust **1.100.0**。
 
 ```bash
 git clone https://github.com/backrunner/memstation.git
@@ -89,7 +89,7 @@ pnpm dev
 3. 配置 Provider 凭据，以及 chat、summary、analysis、embedding 模型；通过 seed 或管理界面创建用户和 MemStation API Key。
 4. 测试自动记忆时，需同时启动 `worker` 和 `scheduler`。`pnpm dev` 启动基础设施、迁移、`serve` 与 Manager，不启动 Worker。
 
-**需要包含 Worker 的完整本地栈？** 使用 [Compose 非破坏性启动流程](deploy/compose/DEVELOPMENT.md#start-a-full-local-stack)。Apple Container 与本地 HTTPS 见[本地调试指南](docs/local-debugging.md)。开发默认配置用于本机访问；对外部署前需设置独立密钥、TLS、安全 Cookie 和 CORS，见[安全说明](SECURITY.md)。
+**需要包含 Worker 的完整本地栈？** 使用 [Compose 非破坏性启动流程](deploy/compose/DEVELOPMENT.md#start-a-full-local-stack)。Apple Container 与本地 HTTPS 见[本地调试指南](docs/guides/local-debugging.md)。开发默认配置用于本机访问；对外部署前需设置独立密钥、TLS、安全 Cookie 和 CORS，见[安全说明](SECURITY.md)。
 
 ## 接入客户端
 
@@ -110,20 +110,20 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 | Gateway | `/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/v1/models` |
 | Memory REST | `/api/v1/memory/search`、`/api/v1/memory/keys` |
 | 管理 | Admin REST、GraphQL Query/Mutation |
-| gRPC | Gateway、Memory、Admin、Health；[protobuf 定义](apps/server/proto/memstation/v1/api.proto) |
+| gRPC | Gateway、Memory、Admin、Health；[protobuf 定义](apps/server/schemas/proto/memstation/v1/api.proto) |
 | 健康检查 | `/health/live`、`/health/ready` |
 
 ## 文档导航
 
 | 目的 | 文档 |
 | --- | --- |
-| 开发与贡献 | [本地工作流](docs/local-debugging.md)、[贡献指南](CONTRIBUTING.md)、[工程规范](AGENTS.md) |
-| 配置 Manager | [服务连接、会话与网络策略](docs/manager-connections.md) |
-| 理解记忆机制 | [架构](docs/architecture.md)、[LLM 生成](docs/llm-memory.md)、[图关系与事实历史](docs/graph-memory.md) |
-| 工作区与多 Agent | [独立记忆服务契约](docs/memory-service-contract.md)、[部署与接入说明](docs/independent-memory-integration.md) |
-| 验证功能 | [CI 与测试](docs/ci.md)、[检索评测](apps/server/tests/eval/README.md)、[真实 Worker 失败小集协议](apps/server/tests/eval/REGRESSION.md) |
+| 开发与贡献 | [快速开始](docs/guides/quickstart.md)、[本地工作流](docs/guides/local-debugging.md)、[贡献指南](CONTRIBUTING.md)、[工程规范](AGENTS.md) |
+| 配置 Manager | [服务连接、会话与网络策略](docs/manager/connections.md)、[组件组织](docs/manager/components.md) |
+| 理解记忆机制 | [架构](docs/architecture/overview.md)、[LLM 生成](docs/architecture/llm-memory.md)、[图关系与事实历史](docs/architecture/graph-memory.md)、[重排与本地 Metal KV](docs/architecture/reranking.md) |
+| 工作区与多 Agent | [独立记忆服务契约](docs/contracts/memory-service.md)、[部署与接入说明](docs/contracts/independent-memory-integration.md) |
+| 验证功能 | [CI 与测试](docs/guides/ci.md)、[检索评测](apps/server/tests/eval/README.md)、[真实 Worker 失败小集协议](apps/server/tests/eval/REGRESSION.md) |
 | 部署与运维 | [Compose](deploy/compose/DEVELOPMENT.md)、[Kubernetes 基线](deploy/k8s)、[Nginx](deploy/nginx)、[Telemetry](deploy/otel)、[备份恢复](deploy/compose/BACKUP_RESTORE.md) |
-| 开源范围 | [发布政策与许可边界](docs/open-source.md)、[第三方声明](THIRD_PARTY_NOTICES.md) |
+| 开源范围 | [发布政策与许可边界](docs/guides/open-source.md)、[第三方声明](THIRD_PARTY_NOTICES.md) |
 
 检索 Benchmark 作为本地、手动诊断，不进入默认 CI / nightly 红线。仓库分发原生 golden dataset，LOCOMO 和 LongMemEval 等外部数据单独下载。确定性测试向量只验证评测链路，不代表真实模型召回质量。
 
@@ -139,4 +139,4 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 内置字体保留 SIL OFL 1.1，依赖保留各自许可证。模型权重和云端模型服务不随项目提供。LOCOMO 外部数据采用 CC BY-NC 4.0，不随仓库分发，也不转为 Apache-2.0。
 
-代码组织：SQL 仓库按业务职责放在 `apps/server/internal/store/sql/` 的子包中；Manager 组件区分基础控件、布局、内容与业务模块。目录迁移和依赖边界见 [开发规范](AGENTS.md#127-目录组织与职责边界)。
+代码组织：`apps/server` 按 4 层架构（`core` / `storage` / `inference` / `runtime`）组织 11 个 Rust crate 于 `apps/server/crates/`，协议契约统一放在 `apps/server/schemas/`；Manager 组件区分基础控件、布局、内容与业务模块。开发规范见 [AGENTS.md](AGENTS.md)。
