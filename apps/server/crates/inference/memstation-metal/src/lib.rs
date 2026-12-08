@@ -56,6 +56,7 @@ mod tests {
         supports_nax_rotation_width,
     };
     use std::sync::Arc;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     use std::time::Instant;
 
     struct DummyKv(usize);

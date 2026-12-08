@@ -6,19 +6,11 @@
 //!   asymmetric query/doc formatting, EOS appending, Matryoshka dimension truncation,
 //!   FP32 L2 normalization, and micro-batch preemption for interactive priority scheduling.
 
-use crate::cache::{TokenIDCache, pack_token_chunks, tokenizer_fingerprint};
+use crate::cache::{TokenIDCache, pack_token_chunks};
 use crate::config::{EmbedEngineConfig, EmbedInputType, EmbedMeta, RerankEngineConfig, RerankMeta};
 use crate::error::{MetalError, Result};
-use crate::kv_store::{
-    DEFAULT_DOC_KV_MIN_HIDDEN_SIZE, KvStoreStats, PersistentDocKvStore, QuantizedDocKv,
-    doc_kv_cache_key,
-};
-use crate::model_loader::{
-    ModelConfig, SafetensorsStore, load_tokenizer_and_specials, resolve_model_path,
-};
-use crate::profile::{
-    EmbeddingProfile, RerankerProfile, detect_embedding_profile, detect_reranker_profile,
-};
+use crate::kv_store::{KvStoreStats, PersistentDocKvStore, doc_kv_cache_key};
+use crate::profile::{EmbeddingProfile, RerankerProfile};
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,9 +18,15 @@ use std::time::Instant;
 use tokenizers::Tokenizer;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use crate::cache::QueryPrefixKVCache;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use crate::metal::{KvCachePrefix, MetalBuffer, MetalCausalRunner, MetalContext};
+use crate::{
+    cache::{QueryPrefixKVCache, tokenizer_fingerprint},
+    kv_store::{DEFAULT_DOC_KV_MIN_HIDDEN_SIZE, QuantizedDocKv},
+    metal::{KvCachePrefix, MetalBuffer, MetalCausalRunner, MetalContext},
+    model_loader::{
+        ModelConfig, SafetensorsStore, load_tokenizer_and_specials, resolve_model_path,
+    },
+    profile::{detect_embedding_profile, detect_reranker_profile},
+};
 
 /// CPU-prepared rerank payload ready for GPU execution.
 #[derive(Debug, Clone)]
@@ -1333,7 +1331,6 @@ impl EmbeddingEngine {
         start_batch_idx: usize,
         partial_vectors: Option<Vec<Option<Vec<f32>>>>,
     ) -> Result<EmbedStepResult> {
-        let t0 = Instant::now();
         if prepared.count == 0 {
             return Ok(EmbedStepResult::Completed {
                 vectors: Vec::new(),
@@ -1346,11 +1343,11 @@ impl EmbeddingEngine {
             });
         }
 
-        let target_dims = self.effective_dimensions(dimensions);
-        let mut vectors = partial_vectors.unwrap_or_else(|| vec![None; prepared.count]);
-
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
+            let t0 = Instant::now();
+            let target_dims = self.effective_dimensions(dimensions);
+            let mut vectors = partial_vectors.unwrap_or_else(|| vec![None; prepared.count]);
             for idx in start_batch_idx..prepared.batches.len() {
                 if idx > start_batch_idx
                     && let Some(check) = should_yield
@@ -1411,7 +1408,7 @@ impl EmbeddingEngine {
         }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
-            let _ = (should_yield, start_batch_idx, target_dims, vectors, t0);
+            let _ = (should_yield, start_batch_idx, partial_vectors);
             Err(MetalError::UnsupportedPlatform(
                 "Metal embedding engine requires macOS Apple Silicon".to_string(),
             ))
@@ -1582,6 +1579,7 @@ fn encode_batch(tokenizer: &Tokenizer, texts: &[String]) -> Result<Vec<Vec<u32>>
     texts.iter().map(|t| encode_single(tokenizer, t)).collect()
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn resolve_label_tokens(
     tokenizer: &Tokenizer,
     model_id: &str,

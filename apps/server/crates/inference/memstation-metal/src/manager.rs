@@ -7,10 +7,9 @@
 
 use crate::cache::TokenIDCache;
 use crate::config::{
-    BackendKind, CascadeMeta, CascadeOutput, EmbedEngineConfig, EmbedInputType, EmbedOutput,
-    EmbeddingKvStats, LocalKvCacheStats, LocalRuntimeConfig, RerankEngineConfig, RerankOutput,
-    RerankResult, RerankerKvStats, RuntimeHealth, clean_model_list, is_apple_silicon,
-    resolve_backend,
+    BackendKind, CascadeMeta, CascadeOutput, EmbedInputType, EmbedOutput, EmbeddingKvStats,
+    LocalKvCacheStats, LocalRuntimeConfig, RerankOutput, RerankResult, RerankerKvStats,
+    RuntimeHealth, clean_model_list, is_apple_silicon, resolve_backend,
 };
 use crate::engine::{EmbeddingEngine, RerankEngine};
 use crate::error::{MetalError, Result};
@@ -23,7 +22,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use crate::metal::MetalContext;
+use crate::{
+    config::{EmbedEngineConfig, RerankEngineConfig},
+    metal::MetalContext,
+};
 
 struct MetalHolder {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -98,6 +100,7 @@ impl MetalHolder {
         self.embed_engine.clone()
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn reconcile_shared_doc_caches(&mut self, cache_dir: Option<&std::path::Path>) {
         let mut active_sigs = HashSet::new();
         for mid in &self.rerank_order {
@@ -1068,9 +1071,9 @@ impl LocalRuntimeManager {
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
             let _ = (rerank_specs, embed_spec, update_embed);
-            return Err(MetalError::UnsupportedPlatform(
+            Err(MetalError::UnsupportedPlatform(
                 "pure-Rust Metal backend requires macOS Apple Silicon (macos/aarch64)".to_string(),
-            ));
+            ))
         }
 
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
