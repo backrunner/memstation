@@ -1,0 +1,25 @@
+[package]
+name = "memstation-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+memstation-domain.workspace = true
+aes-gcm.workspace = true
+base64.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+dotenvy.workspace = true
+hex.workspace = true
+hmac.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-otlp.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+serde.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tracing-opentelemetry.workspace = true
+tracing-subscriber.workspace = true

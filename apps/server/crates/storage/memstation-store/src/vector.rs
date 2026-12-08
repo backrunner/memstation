@@ -1,0 +1,1226 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use dashmap::DashMap;
+use memstation_domain::{DomainError, DomainResult, MemoryType, personal_workspace_id};
+use reqwest::Client;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::{PgPool, Postgres, QueryBuilder, Row};
+use uuid::Uuid;
+
+use crate::models::{VectorSearchInput, VectorSearchResult, VectorUpsert};
+use crate::traits::VectorStore;
+
+/// Format a dense float32 vector into pgvector literal syntax `[v0,v1,...]`.
+pub fn format_pgvector(vector: &[f32]) -> String {
+    let mut out = String::with_capacity(vector.len() * 10 + 2);
+    out.push('[');
+    for (idx, v) in vector.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!("{v:.6}"));
+    }
+    out.push(']');
+    out
+}
+
+/// Exact cosine similarity in `[-1.0, 1.0]`. Returns `0.0` on empty, mismatched, or zero-norm vectors.
+pub fn cosine_similarity(left: &[f32], right: &[f32]) -> f64 {
+    if left.is_empty() || left.len() != right.len() {
+        return 0.0;
+    }
+    let mut dot = 0.0_f64;
+    let mut norm_l = 0.0_f64;
+    let mut norm_r = 0.0_f64;
+    for (a, b) in left.iter().zip(right.iter()) {
+        let a = f64::from(*a);
+        let b = f64::from(*b);
+        dot += a * b;
+        norm_l += a * a;
+        norm_r += b * b;
+    }
+    let denom = norm_l.sqrt() * norm_r.sqrt();
+    if denom <= 0.0 || !denom.is_finite() {
+        0.0
+    } else {
+        (dot / denom).clamp(-1.0, 1.0)
+    }
+}
+
+fn validate_vector(vec: &[f32]) -> DomainResult<()> {
+    if vec.is_empty() {
+        return Err(DomainError::Validation(
+            "embedding vector cannot be empty".into(),
+        ));
+    }
+    if vec.iter().any(|v| !v.is_finite()) {
+        return Err(DomainError::Validation(
+            "embedding vector contains non-finite values".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn effective_workspace(user_id: &str, workspace_id: &str) -> String {
+    let ws = workspace_id.trim();
+    if !ws.is_empty() {
+        ws.to_string()
+    } else if !user_id.trim().is_empty() {
+        personal_workspace_id(user_id)
+    } else {
+        String::new()
+    }
+}
+
+fn matches_generation(requested: &str, actual: &str, node_type: &MemoryType) -> bool {
+    let req = requested.trim();
+    let act = actual.trim();
+    if req.is_empty() || req == act {
+        return true;
+    }
+    act.is_empty() && *node_type == MemoryType::KeyMemory
+}
+
+fn ann_vector_sql(dim: usize) -> (&'static str, &'static str, bool) {
+    match dim {
+        3 => ("e.vector::vector(3)", "::vector(3)", true),
+        768 => ("e.vector::vector(768)", "::vector(768)", true),
+        1024 => ("e.vector::vector(1024)", "::vector(1024)", true),
+        1536 => ("e.vector::vector(1536)", "::vector(1536)", true),
+        3072 => ("e.vector::halfvec(3072)", "::halfvec(3072)", true),
+        _ => ("e.vector", "::vector", false),
+    }
+}
+
+fn vector_item_key(user_id: &str, workspace_id: &str, node_id: &str, version: i32) -> String {
+    format!("{user_id}:{workspace_id}:{node_id}:{version}")
+}
+
+fn deterministic_point_uuid(key: &str) -> String {
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, key.as_bytes()).to_string()
+}
+
+// ============================================================================
+// PgVectorStore
+// ============================================================================
+
+/// Production PostgreSQL `pgvector` store operating over `memory_embeddings`.
+#[derive(Debug, Clone)]
+pub struct PgVectorStore {
+    pool: PgPool,
+}
+
+impl PgVectorStore {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+}
+
+#[async_trait]
+impl VectorStore for PgVectorStore {
+    async fn upsert_embedding(&self, input: VectorUpsert) -> DomainResult<()> {
+        if input.user_id.trim().is_empty() || input.node_id.trim().is_empty() {
+            return Err(DomainError::Validation(
+                "user_id and node_id are required for vector upsert".into(),
+            ));
+        }
+        validate_vector(&input.vector)?;
+        let workspace_id = effective_workspace(&input.user_id, &input.workspace_id);
+        let version = input.embedding_version.max(1);
+        let embedding_id = if input.embedding_id.trim().is_empty() {
+            format!(
+                "emb:{}:{}:{}:{}",
+                input.user_id, workspace_id, input.node_id, version
+            )
+        } else {
+            input.embedding_id.clone()
+        };
+        let literal = format_pgvector(&input.vector);
+
+        sqlx::query(
+            r#"
+            INSERT INTO memory_embeddings (
+                embedding_id, user_id, workspace_id, node_id, node_type,
+                generation_id, embedding_version, embedding_model, content_hash,
+                vector, created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::vector, NOW(), NOW())
+            ON CONFLICT (user_id, node_id, embedding_version) DO UPDATE SET
+                workspace_id = EXCLUDED.workspace_id,
+                node_type = EXCLUDED.node_type,
+                generation_id = EXCLUDED.generation_id,
+                embedding_model = EXCLUDED.embedding_model,
+                content_hash = EXCLUDED.content_hash,
+                vector = EXCLUDED.vector,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(&embedding_id)
+        .bind(&input.user_id)
+        .bind(&workspace_id)
+        .bind(&input.node_id)
+        .bind(input.node_type.as_str())
+        .bind(&input.generation_id)
+        .bind(version)
+        .bind(&input.embedding_model)
+        .bind(&input.content_hash)
+        .bind(&literal)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("pgvector upsert_embedding: {e}")))?;
+
+        sqlx::query(
+            r#"
+            UPDATE memory_nodes
+            SET embedding_status = 'ready', updated_at = NOW()
+            WHERE user_id = $1 AND workspace_id = $2 AND id = $3
+            "#,
+        )
+        .bind(&input.user_id)
+        .bind(&workspace_id)
+        .bind(&input.node_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("pgvector mark node ready: {e}")))?;
+
+        Ok(())
+    }
+
+    async fn delete_embedding(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        node_id: &str,
+    ) -> DomainResult<()> {
+        let workspace = effective_workspace(user_id, workspace_id);
+        sqlx::query(
+            "DELETE FROM memory_embeddings WHERE user_id = $1 AND workspace_id = $2 AND node_id = $3",
+        )
+        .bind(user_id)
+        .bind(&workspace)
+        .bind(node_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("pgvector delete_embedding: {e}")))?;
+        Ok(())
+    }
+
+    async fn delete_by_generation(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        generation_id: &str,
+    ) -> DomainResult<u64> {
+        let workspace = effective_workspace(user_id, workspace_id);
+        let result = sqlx::query(
+            "DELETE FROM memory_embeddings WHERE user_id = $1 AND workspace_id = $2 AND generation_id = $3",
+        )
+        .bind(user_id)
+        .bind(&workspace)
+        .bind(generation_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("pgvector delete_by_generation: {e}")))?;
+        Ok(result.rows_affected())
+    }
+
+    async fn search_similar(
+        &self,
+        input: VectorSearchInput,
+    ) -> DomainResult<Vec<VectorSearchResult>> {
+        validate_vector(&input.query_vector)?;
+        let top_k = input.top_k.max(1);
+        let version = input.embedding_version.max(1);
+        let workspace = effective_workspace(&input.user_id, &input.workspace_id);
+        let literal = format_pgvector(&input.query_vector);
+        let dim = input.query_vector.len();
+
+        let (vec_col, cast_expr, has_ann_index) = ann_vector_sql(dim);
+
+        let mut qb: QueryBuilder<Postgres> =
+            QueryBuilder::new("SELECT e.node_id, e.node_type, 1.0 - (");
+        qb.push(vec_col);
+        qb.push(" <=> ");
+        qb.push_bind(literal.clone());
+        qb.push(cast_expr);
+        qb.push(") AS score FROM memory_embeddings e ");
+        qb.push(
+            "JOIN memory_nodes n ON n.id = e.node_id AND n.user_id = e.user_id \
+             AND n.workspace_id = e.workspace_id AND n.embedding_status = 'ready' \
+             AND n.access_status = 'active' ",
+        );
+        qb.push("WHERE e.user_id = ");
+        qb.push_bind(input.user_id.clone());
+        qb.push(" AND e.workspace_id = ");
+        qb.push_bind(workspace.clone());
+        qb.push(" AND e.embedding_version = ");
+        qb.push_bind(version);
+
+        if has_ann_index {
+            qb.push(" AND vector_dims(e.vector) = ");
+            qb.push_bind(dim as i32);
+        }
+
+        if !input.partition_id.trim().is_empty() {
+            qb.push(" AND (n.partition_id = ");
+            qb.push_bind(input.partition_id.clone());
+            qb.push(" OR n.partition_id = '')");
+        } else {
+            qb.push(" AND n.partition_id = ''");
+        }
+
+        if !input.generation_id.trim().is_empty() {
+            qb.push(" AND (e.generation_id = ");
+            qb.push_bind(input.generation_id.clone());
+            qb.push(" OR (e.generation_id = '' AND e.node_type = 'key_memory'))");
+        }
+
+        if !input.embedding_model.trim().is_empty() {
+            qb.push(" AND e.embedding_model = ");
+            qb.push_bind(input.embedding_model.clone());
+        }
+
+        if !input.allowed_types.is_empty() {
+            qb.push(" AND e.node_type IN (");
+            let mut separated = qb.separated(", ");
+            for ty in &input.allowed_types {
+                separated.push_bind(ty.as_str());
+            }
+            separated.push_unseparated(")");
+        }
+
+        qb.push(" ORDER BY ");
+        qb.push(vec_col);
+        qb.push(" <=> ");
+        qb.push_bind(literal);
+        qb.push(cast_expr);
+        qb.push(" ASC LIMIT ");
+        qb.push_bind(top_k as i64);
+
+        let rows = qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| DomainError::Internal(format!("pgvector search_similar: {e}")))?;
+
+        let mut results = Vec::with_capacity(rows.len());
+        for row in rows {
+            let node_id: String = row
+                .try_get("node_id")
+                .map_err(|e| DomainError::Internal(format!("decode node_id: {e}")))?;
+            let node_type_raw: String = row
+                .try_get("node_type")
+                .map_err(|e| DomainError::Internal(format!("decode node_type: {e}")))?;
+            let score: f64 = row
+                .try_get("score")
+                .map_err(|e| DomainError::Internal(format!("decode score: {e}")))?;
+            let node_type = MemoryType::parse(&node_type_raw).unwrap_or(MemoryType::Fact);
+            results.push(VectorSearchResult {
+                node_id,
+                node_type,
+                user_id: input.user_id.clone(),
+                workspace_id: workspace.clone(),
+                score,
+            });
+        }
+
+        Ok(results)
+    }
+
+    async fn health(&self) -> DomainResult<()> {
+        sqlx::query("SELECT 1")
+            .execute(&self.pool)
+            .await
+            .map_err(|e| DomainError::Unavailable(format!("pgvector health check failed: {e}")))?;
+        Ok(())
+    }
+}
+
+// ============================================================================
+// QdrantVectorStore
+// ============================================================================
+
+/// Qdrant HTTP JSON vector store client.
+#[derive(Debug, Clone)]
+pub struct QdrantVectorStore {
+    client: Client,
+    base_url: String,
+    collection: String,
+    api_key: Option<String>,
+}
+
+impl QdrantVectorStore {
+    pub fn new(
+        base_url: impl Into<String>,
+        collection: impl Into<String>,
+        api_key: Option<String>,
+    ) -> DomainResult<Self> {
+        let base_url = base_url.into().trim_end_matches('/').to_string();
+        if base_url.is_empty() {
+            return Err(DomainError::Validation(
+                "qdrant base_url is required".into(),
+            ));
+        }
+        let collection = collection.into();
+        let collection = if collection.trim().is_empty() {
+            "memstation_memories".to_string()
+        } else {
+            collection.trim().to_string()
+        };
+        Ok(Self {
+            client: Client::new(),
+            base_url,
+            collection,
+            api_key: api_key.filter(|k| !k.trim().is_empty()),
+        })
+    }
+
+    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(key) = &self.api_key {
+            req.header("api-key", key)
+        } else {
+            req
+        }
+    }
+
+    fn point_json(input: &VectorUpsert) -> Value {
+        let workspace_id = effective_workspace(&input.user_id, &input.workspace_id);
+        let version = input.embedding_version.max(1);
+        let key = vector_item_key(&input.user_id, &workspace_id, &input.node_id, version);
+        let id = deterministic_point_uuid(&key);
+        json!({
+            "id": id,
+            "vector": input.vector,
+            "payload": {
+                "user_id": input.user_id,
+                "workspace_id": workspace_id,
+                "partition_id": input.partition_id,
+                "generation_id": input.generation_id,
+                "node_id": input.node_id,
+                "node_type": input.node_type.as_str(),
+                "embedding_version": version,
+                "embedding_model": input.embedding_model,
+                "content_hash": input.content_hash,
+            }
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct QdrantSearchResponse {
+    #[serde(default)]
+    result: Vec<QdrantScoredPoint>,
+}
+
+#[derive(Debug, Deserialize)]
+struct QdrantScoredPoint {
+    score: f64,
+    #[serde(default)]
+    payload: Value,
+}
+
+#[async_trait]
+impl VectorStore for QdrantVectorStore {
+    async fn upsert_embedding(&self, input: VectorUpsert) -> DomainResult<()> {
+        self.upsert_embeddings_batch(vec![input]).await
+    }
+
+    async fn upsert_embeddings_batch(&self, inputs: Vec<VectorUpsert>) -> DomainResult<()> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        for item in &inputs {
+            validate_vector(&item.vector)?;
+        }
+        let points: Vec<Value> = inputs.iter().map(Self::point_json).collect();
+        let url = format!(
+            "{}/collections/{}/points?wait=true",
+            self.base_url, self.collection
+        );
+        let resp = self
+            .apply_auth(self.client.put(&url).json(&json!({ "points": points })))
+            .send()
+            .await
+            .map_err(|e| DomainError::Unavailable(format!("qdrant upsert request failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DomainError::Internal(format!(
+                "qdrant upsert failed ({status}): {body}"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn delete_embedding(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        node_id: &str,
+    ) -> DomainResult<()> {
+        let workspace = effective_workspace(user_id, workspace_id);
+        let url = format!(
+            "{}/collections/{}/points/delete?wait=true",
+            self.base_url, self.collection
+        );
+        let body = json!({
+            "filter": {
+                "must": [
+                    { "key": "user_id", "match": { "value": user_id } },
+                    { "key": "workspace_id", "match": { "value": workspace } },
+                    { "key": "node_id", "match": { "value": node_id } },
+                ]
+            }
+        });
+        let resp = self
+            .apply_auth(self.client.post(&url).json(&body))
+            .send()
+            .await
+            .map_err(|e| DomainError::Unavailable(format!("qdrant delete request failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(DomainError::Internal(format!(
+                "qdrant delete failed ({status}): {txt}"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn delete_by_generation(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        generation_id: &str,
+    ) -> DomainResult<u64> {
+        let workspace = effective_workspace(user_id, workspace_id);
+        let url = format!(
+            "{}/collections/{}/points/delete?wait=true",
+            self.base_url, self.collection
+        );
+        let body = json!({
+            "filter": {
+                "must": [
+                    { "key": "user_id", "match": { "value": user_id } },
+                    { "key": "workspace_id", "match": { "value": workspace } },
+                    { "key": "generation_id", "match": { "value": generation_id } },
+                ]
+            }
+        });
+        let resp = self
+            .apply_auth(self.client.post(&url).json(&body))
+            .send()
+            .await
+            .map_err(|e| {
+                DomainError::Unavailable(format!("qdrant delete_by_generation failed: {e}"))
+            })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(DomainError::Internal(format!(
+                "qdrant delete_by_generation failed ({status}): {txt}"
+            )));
+        }
+        Ok(0)
+    }
+
+    async fn search_similar(
+        &self,
+        input: VectorSearchInput,
+    ) -> DomainResult<Vec<VectorSearchResult>> {
+        validate_vector(&input.query_vector)?;
+        let workspace = effective_workspace(&input.user_id, &input.workspace_id);
+        let version = input.embedding_version.max(1);
+        let top_k = input.top_k.max(1);
+
+        let mut must = vec![
+            json!({ "key": "user_id", "match": { "value": input.user_id } }),
+            json!({ "key": "workspace_id", "match": { "value": workspace } }),
+            json!({ "key": "embedding_version", "match": { "value": version } }),
+        ];
+
+        if !input.generation_id.trim().is_empty() {
+            must.push(json!({
+                "should": [
+                    { "key": "generation_id", "match": { "value": input.generation_id } },
+                    {
+                        "must": [
+                            { "key": "generation_id", "match": { "value": "" } },
+                            { "key": "node_type", "match": { "value": "key_memory" } },
+                        ]
+                    }
+                ]
+            }));
+        }
+
+        if !input.embedding_model.trim().is_empty() {
+            must.push(
+                json!({ "key": "embedding_model", "match": { "value": input.embedding_model } }),
+            );
+        }
+
+        if !input.allowed_types.is_empty() {
+            let vals: Vec<&str> = input.allowed_types.iter().map(MemoryType::as_str).collect();
+            must.push(json!({ "key": "node_type", "match": { "any": vals } }));
+        }
+
+        let url = format!(
+            "{}/collections/{}/points/search",
+            self.base_url, self.collection
+        );
+        let body = json!({
+            "vector": input.query_vector,
+            "limit": top_k,
+            "with_payload": true,
+            "filter": { "must": must },
+        });
+
+        let resp = self
+            .apply_auth(self.client.post(&url).json(&body))
+            .send()
+            .await
+            .map_err(|e| DomainError::Unavailable(format!("qdrant search request failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(DomainError::Internal(format!(
+                "qdrant search failed ({status}): {txt}"
+            )));
+        }
+
+        let parsed: QdrantSearchResponse = resp
+            .json()
+            .await
+            .map_err(|e| DomainError::Internal(format!("decode qdrant response: {e}")))?;
+
+        let mut out = Vec::with_capacity(parsed.result.len());
+        for pt in parsed.result {
+            let node_id = pt
+                .payload
+                .get("node_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if node_id.is_empty() {
+                continue;
+            }
+            let node_type = pt
+                .payload
+                .get("node_type")
+                .and_then(Value::as_str)
+                .and_then(MemoryType::parse)
+                .unwrap_or(MemoryType::Fact);
+            out.push(VectorSearchResult {
+                node_id,
+                node_type,
+                user_id: input.user_id.clone(),
+                workspace_id: workspace.clone(),
+                score: pt.score,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn health(&self) -> DomainResult<()> {
+        let url = format!("{}/healthz", self.base_url);
+        let resp = self
+            .apply_auth(self.client.get(&url))
+            .send()
+            .await
+            .map_err(|e| DomainError::Unavailable(format!("qdrant health check failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(DomainError::Unavailable(format!(
+                "qdrant health check returned {}",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// MilvusVectorStore
+// ============================================================================
+
+/// Milvus v2 REST API HTTP JSON vector store client.
+#[derive(Debug, Clone)]
+pub struct MilvusVectorStore {
+    client: Client,
+    base_url: String,
+    collection: String,
+    token: Option<String>,
+}
+
+impl MilvusVectorStore {
+    pub fn new(
+        base_url: impl Into<String>,
+        collection: impl Into<String>,
+        token: Option<String>,
+    ) -> DomainResult<Self> {
+        let base_url = base_url.into().trim_end_matches('/').to_string();
+        if base_url.is_empty() {
+            return Err(DomainError::Validation(
+                "milvus base_url is required".into(),
+            ));
+        }
+        let collection = collection.into();
+        let collection = if collection.trim().is_empty() {
+            "memstation_memories".to_string()
+        } else {
+            collection.trim().to_string()
+        };
+        Ok(Self {
+            client: Client::new(),
+            base_url,
+            collection,
+            token: token.filter(|t| !t.trim().is_empty()),
+        })
+    }
+
+    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(tok) = &self.token {
+            req.bearer_auth(tok)
+        } else {
+            req
+        }
+    }
+
+    fn escape_expr_str(value: &str) -> String {
+        value.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MilvusSearchResponse {
+    #[serde(default)]
+    code: i32,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    data: Vec<MilvusHit>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MilvusHit {
+    #[serde(default)]
+    distance: f64,
+    #[serde(default)]
+    node_id: String,
+    #[serde(default)]
+    node_type: String,
+}
+
+#[async_trait]
+impl VectorStore for MilvusVectorStore {
+    async fn upsert_embedding(&self, input: VectorUpsert) -> DomainResult<()> {
+        self.upsert_embeddings_batch(vec![input]).await
+    }
+
+    async fn upsert_embeddings_batch(&self, inputs: Vec<VectorUpsert>) -> DomainResult<()> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let mut entities = Vec::with_capacity(inputs.len());
+        for item in inputs {
+            validate_vector(&item.vector)?;
+            let workspace_id = effective_workspace(&item.user_id, &item.workspace_id);
+            let version = item.embedding_version.max(1);
+            let id = if item.embedding_id.trim().is_empty() {
+                vector_item_key(&item.user_id, &workspace_id, &item.node_id, version)
+            } else {
+                item.embedding_id
+            };
+            entities.push(json!({
+                "embedding_id": id,
+                "user_id": item.user_id,
+                "workspace_id": workspace_id,
+                "partition_id": item.partition_id,
+                "generation_id": item.generation_id,
+                "node_id": item.node_id,
+                "node_type": item.node_type.as_str(),
+                "embedding_version": version,
+                "embedding_model": item.embedding_model,
+                "content_hash": item.content_hash,
+                "vector": item.vector,
+            }));
+        }
+
+        let url = format!("{}/v2/vectordb/entities/upsert", self.base_url);
+        let resp = self
+            .apply_auth(self.client.post(&url).json(&json!({
+                "collectionName": self.collection,
+                "data": entities,
+            })))
+            .send()
+            .await
+            .map_err(|e| DomainError::Unavailable(format!("milvus upsert request failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(DomainError::Internal(format!(
+                "milvus upsert failed ({status}): {txt}"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn delete_embedding(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        node_id: &str,
+    ) -> DomainResult<()> {
+        let workspace = effective_workspace(user_id, workspace_id);
+        let filter = format!(
+            "user_id == \"{}\" && workspace_id == \"{}\" && node_id == \"{}\"",
+            Self::escape_expr_str(user_id),
+            Self::escape_expr_str(&workspace),
+            Self::escape_expr_str(node_id),
+        );
+        let url = format!("{}/v2/vectordb/entities/delete", self.base_url);
+        let resp = self
+            .apply_auth(self.client.post(&url).json(&json!({
+                "collectionName": self.collection,
+                "filter": filter,
+            })))
+            .send()
+            .await
+            .map_err(|e| DomainError::Unavailable(format!("milvus delete request failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(DomainError::Internal(format!(
+                "milvus delete failed ({status}): {txt}"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn delete_by_generation(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        generation_id: &str,
+    ) -> DomainResult<u64> {
+        let workspace = effective_workspace(user_id, workspace_id);
+        let filter = format!(
+            "user_id == \"{}\" && workspace_id == \"{}\" && generation_id == \"{}\"",
+            Self::escape_expr_str(user_id),
+            Self::escape_expr_str(&workspace),
+            Self::escape_expr_str(generation_id),
+        );
+        let url = format!("{}/v2/vectordb/entities/delete", self.base_url);
+        let resp = self
+            .apply_auth(self.client.post(&url).json(&json!({
+                "collectionName": self.collection,
+                "filter": filter,
+            })))
+            .send()
+            .await
+            .map_err(|e| {
+                DomainError::Unavailable(format!("milvus delete_by_generation failed: {e}"))
+            })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(DomainError::Internal(format!(
+                "milvus delete_by_generation failed ({status}): {txt}"
+            )));
+        }
+        Ok(0)
+    }
+
+    async fn search_similar(
+        &self,
+        input: VectorSearchInput,
+    ) -> DomainResult<Vec<VectorSearchResult>> {
+        validate_vector(&input.query_vector)?;
+        let workspace = effective_workspace(&input.user_id, &input.workspace_id);
+        let version = input.embedding_version.max(1);
+        let top_k = input.top_k.max(1);
+
+        let mut filters = vec![
+            format!("user_id == \"{}\"", Self::escape_expr_str(&input.user_id)),
+            format!("workspace_id == \"{}\"", Self::escape_expr_str(&workspace)),
+            format!("embedding_version == {version}"),
+        ];
+        if !input.generation_id.trim().is_empty() {
+            filters.push(format!(
+                "(generation_id == \"{}\" || (generation_id == \"\" && node_type == \"key_memory\"))",
+                Self::escape_expr_str(&input.generation_id)
+            ));
+        }
+        if !input.embedding_model.trim().is_empty() {
+            filters.push(format!(
+                "embedding_model == \"{}\"",
+                Self::escape_expr_str(&input.embedding_model)
+            ));
+        }
+        if !input.allowed_types.is_empty() {
+            let list: Vec<String> = input
+                .allowed_types
+                .iter()
+                .map(|t| format!("\"{}\"", Self::escape_expr_str(t.as_str())))
+                .collect();
+            filters.push(format!("node_type in [{}]", list.join(", ")));
+        }
+
+        let url = format!("{}/v2/vectordb/entities/search", self.base_url);
+        let resp = self
+            .apply_auth(self.client.post(&url).json(&json!({
+                "collectionName": self.collection,
+                "annsField": "vector",
+                "data": [input.query_vector],
+                "limit": top_k,
+                "filter": filters.join(" && "),
+                "outputFields": ["node_id", "node_type"],
+            })))
+            .send()
+            .await
+            .map_err(|e| DomainError::Unavailable(format!("milvus search request failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(DomainError::Internal(format!(
+                "milvus search failed ({status}): {txt}"
+            )));
+        }
+
+        let parsed: MilvusSearchResponse = resp
+            .json()
+            .await
+            .map_err(|e| DomainError::Internal(format!("decode milvus response: {e}")))?;
+
+        if parsed.code != 0 && !parsed.message.is_empty() {
+            return Err(DomainError::Internal(format!(
+                "milvus search error ({}): {}",
+                parsed.code, parsed.message
+            )));
+        }
+
+        Ok(parsed
+            .data
+            .into_iter()
+            .filter(|h| !h.node_id.is_empty())
+            .map(|h| VectorSearchResult {
+                node_id: h.node_id,
+                node_type: MemoryType::parse(&h.node_type).unwrap_or(MemoryType::Fact),
+                user_id: input.user_id.clone(),
+                workspace_id: workspace.clone(),
+                score: h.distance,
+            })
+            .collect())
+    }
+
+    async fn health(&self) -> DomainResult<()> {
+        let url = format!("{}/v2/vectordb/collections/list", self.base_url);
+        let resp = self
+            .apply_auth(self.client.post(&url).json(&json!({})))
+            .send()
+            .await
+            .map_err(|e| DomainError::Unavailable(format!("milvus health check failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(DomainError::Unavailable(format!(
+                "milvus health check returned {}",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// InMemoryVectorStore
+// ============================================================================
+
+/// Zero-dependency thread-safe vector store computing exact cosine similarity over `DashMap`.
+#[derive(Debug, Default, Clone)]
+pub struct InMemoryVectorStore {
+    items: Arc<DashMap<String, VectorUpsert>>,
+}
+
+impl InMemoryVectorStore {
+    pub fn new() -> Self {
+        Self {
+            items: Arc::new(DashMap::new()),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+#[async_trait]
+impl VectorStore for InMemoryVectorStore {
+    async fn upsert_embedding(&self, mut input: VectorUpsert) -> DomainResult<()> {
+        if input.user_id.trim().is_empty() || input.node_id.trim().is_empty() {
+            return Err(DomainError::Validation(
+                "user_id and node_id are required for vector upsert".into(),
+            ));
+        }
+        validate_vector(&input.vector)?;
+        input.workspace_id = effective_workspace(&input.user_id, &input.workspace_id);
+        input.embedding_version = input.embedding_version.max(1);
+        let key = vector_item_key(
+            &input.user_id,
+            &input.workspace_id,
+            &input.node_id,
+            input.embedding_version,
+        );
+        if input.embedding_id.is_empty() {
+            input.embedding_id = format!("emb:{key}");
+        }
+        self.items.insert(key, input);
+        Ok(())
+    }
+
+    async fn delete_embedding(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        node_id: &str,
+    ) -> DomainResult<()> {
+        let workspace = effective_workspace(user_id, workspace_id);
+        self.items.retain(|_, v| {
+            !(v.user_id == user_id && v.workspace_id == workspace && v.node_id == node_id)
+        });
+        Ok(())
+    }
+
+    async fn delete_by_generation(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        generation_id: &str,
+    ) -> DomainResult<u64> {
+        let workspace = effective_workspace(user_id, workspace_id);
+        let before = self.items.len();
+        self.items.retain(|_, v| {
+            !(v.user_id == user_id
+                && v.workspace_id == workspace
+                && v.generation_id == generation_id)
+        });
+        let after = self.items.len();
+        Ok((before.saturating_sub(after)) as u64)
+    }
+
+    async fn search_similar(
+        &self,
+        input: VectorSearchInput,
+    ) -> DomainResult<Vec<VectorSearchResult>> {
+        validate_vector(&input.query_vector)?;
+        let workspace = effective_workspace(&input.user_id, &input.workspace_id);
+        let version = input.embedding_version.max(1);
+        let top_k = input.top_k.max(1);
+
+        let mut results: Vec<VectorSearchResult> = Vec::new();
+        for entry in self.items.iter() {
+            let item = entry.value();
+            if item.user_id != input.user_id
+                || item.workspace_id != workspace
+                || item.embedding_version != version
+            {
+                continue;
+            }
+            if !input.partition_id.trim().is_empty() {
+                if !item.partition_id.is_empty() && item.partition_id != input.partition_id {
+                    continue;
+                }
+            } else if !item.partition_id.is_empty() {
+                continue;
+            }
+            if !matches_generation(&input.generation_id, &item.generation_id, &item.node_type) {
+                continue;
+            }
+            if !input.embedding_model.trim().is_empty()
+                && item.embedding_model != input.embedding_model
+            {
+                continue;
+            }
+            if !input.allowed_types.is_empty() && !input.allowed_types.contains(&item.node_type) {
+                continue;
+            }
+            let score = cosine_similarity(&input.query_vector, &item.vector);
+            results.push(VectorSearchResult {
+                node_id: item.node_id.clone(),
+                node_type: item.node_type.clone(),
+                user_id: item.user_id.clone(),
+                workspace_id: item.workspace_id.clone(),
+                score,
+            });
+        }
+
+        results.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.node_id.cmp(&b.node_id))
+        });
+        results.truncate(top_k);
+        Ok(results)
+    }
+
+    async fn health(&self) -> DomainResult<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_pgvector_literal_and_computes_exact_cosine() {
+        assert_eq!(
+            format_pgvector(&[1.0, -0.5, 0.25]),
+            "[1.000000,-0.500000,0.250000]"
+        );
+        assert!((cosine_similarity(&[1.0, 0.0, 0.0], &[2.0, 0.0, 0.0]) - 1.0).abs() < 1e-9);
+        assert!((cosine_similarity(&[1.0, 0.0], &[0.0, 1.0])).abs() < 1e-9);
+        assert!((cosine_similarity(&[1.0, 0.0], &[-1.0, 0.0]) + 1.0).abs() < 1e-9);
+        assert_eq!(cosine_similarity(&[1.0, 0.0], &[1.0]), 0.0);
+        assert_eq!(cosine_similarity(&[0.0, 0.0], &[1.0, 0.0]), 0.0);
+    }
+
+    #[tokio::test]
+    async fn in_memory_vector_store_scoping_and_ranking() {
+        let store = InMemoryVectorStore::new();
+
+        store
+            .upsert_embeddings_batch(vec![
+                VectorUpsert {
+                    user_id: "u1".into(),
+                    workspace_id: "ws1".into(),
+                    generation_id: "g1".into(),
+                    node_id: "n-fact".into(),
+                    node_type: MemoryType::Fact,
+                    embedding_version: 1,
+                    embedding_model: "text-embedding-3-small".into(),
+                    vector: vec![1.0, 0.0, 0.0],
+                    ..Default::default()
+                },
+                VectorUpsert {
+                    user_id: "u1".into(),
+                    workspace_id: "ws1".into(),
+                    generation_id: "g1".into(),
+                    node_id: "n-summary".into(),
+                    node_type: MemoryType::Summary,
+                    embedding_version: 1,
+                    embedding_model: "text-embedding-3-small".into(),
+                    vector: vec![0.7, 0.7, 0.0],
+                    ..Default::default()
+                },
+                VectorUpsert {
+                    user_id: "u1".into(),
+                    workspace_id: "ws1".into(),
+                    generation_id: String::new(),
+                    node_id: "n-key".into(),
+                    node_type: MemoryType::KeyMemory,
+                    embedding_version: 1,
+                    embedding_model: "text-embedding-3-small".into(),
+                    vector: vec![0.9, 0.1, 0.0],
+                    ..Default::default()
+                },
+                VectorUpsert {
+                    user_id: "u1".into(),
+                    workspace_id: "ws1".into(),
+                    generation_id: "g2".into(),
+                    node_id: "n-other-gen".into(),
+                    node_type: MemoryType::Fact,
+                    embedding_version: 1,
+                    embedding_model: "text-embedding-3-small".into(),
+                    vector: vec![1.0, 0.0, 0.0],
+                    ..Default::default()
+                },
+            ])
+            .await
+            .unwrap();
+
+        let hits = store
+            .search_similar(VectorSearchInput {
+                user_id: "u1".into(),
+                workspace_id: "ws1".into(),
+                generation_id: "g1".into(),
+                embedding_version: 1,
+                embedding_model: "text-embedding-3-small".into(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                top_k: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Expect n-fact (1.0), n-key (~0.993), n-summary (~0.707); excludes g2.
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].node_id, "n-fact");
+        assert_eq!(hits[1].node_id, "n-key");
+        assert_eq!(hits[2].node_id, "n-summary");
+
+        // Filter by allowed_types.
+        let summary_only = store
+            .search_similar(VectorSearchInput {
+                user_id: "u1".into(),
+                workspace_id: "ws1".into(),
+                generation_id: "g1".into(),
+                embedding_version: 1,
+                allowed_types: vec![MemoryType::Summary],
+                query_vector: vec![1.0, 0.0, 0.0],
+                top_k: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(summary_only.len(), 1);
+        assert_eq!(summary_only[0].node_id, "n-summary");
+
+        // Delete by generation removes g1 facts/summaries, leaves key_memory ("") and g2.
+        let removed = store.delete_by_generation("u1", "ws1", "g1").await.unwrap();
+        assert_eq!(removed, 2);
+        assert_eq!(store.len(), 2);
+
+        store.delete_embedding("u1", "ws1", "n-key").await.unwrap();
+        assert_eq!(store.len(), 1);
+
+        // Non-finite and empty vectors are rejected.
+        assert!(matches!(
+            store
+                .upsert_embedding(VectorUpsert {
+                    user_id: "u1".into(),
+                    node_id: "bad".into(),
+                    vector: vec![f32::NAN, 1.0],
+                    ..Default::default()
+                })
+                .await,
+            Err(DomainError::Validation(_))
+        ));
+        assert!(matches!(
+            store
+                .upsert_embedding(VectorUpsert {
+                    user_id: "u1".into(),
+                    node_id: "empty".into(),
+                    vector: vec![],
+                    ..Default::default()
+                })
+                .await,
+            Err(DomainError::Validation(_))
+        ));
+
+        // Qdrant and Milvus constructors validate base URLs.
+        assert!(QdrantVectorStore::new("", "col", None).is_err());
+        assert!(QdrantVectorStore::new("http://localhost:6333", "", None).is_ok());
+        assert!(MilvusVectorStore::new("", "col", None).is_err());
+        assert!(MilvusVectorStore::new("http://localhost:19530", "", None).is_ok());
+    }
+}

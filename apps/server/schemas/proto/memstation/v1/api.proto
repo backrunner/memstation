@@ -2,8 +2,6 @@ syntax = "proto3";
 
 package memstation.v1;
 
-option go_package = "memstation/apps/server/proto/memstation/v1;memstationv1";
-
 import "google/protobuf/empty.proto";
 import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
@@ -151,6 +149,8 @@ message UsageRecord {
   int32 input_tokens = 1;
   int32 output_tokens = 2;
   int32 total_tokens = 3;
+  int32 cached_input_tokens = 4;
+  int32 cache_creation_tokens = 5;
 }
 
 message SearchRequest {
@@ -517,7 +517,7 @@ message AICall {
  string id = 1;string workspace_id = 2;string partition_id = 3;repeated string partition_ids = 4;string role = 5;
  string model_alias = 6;string model_version = 7;string trace_id = 8;string job_id = 9;int32 attempt = 10;
  string provider_request_id = 11;string broker_usage_id = 12;string status = 13;int32 input_tokens = 14;int32 output_tokens = 15;
- string reported_cost = 16;string currency = 17;string usage_authority = 18;string failure_code = 19;string created_at = 20;string updated_at = 21;string stage=22;string strategy=23;int64 duration_ms=24;bool usage_known=25;
+ string reported_cost = 16;string currency = 17;string usage_authority = 18;string failure_code = 19;string created_at = 20;string updated_at = 21;string stage=22;string strategy=23;int64 duration_ms=24;bool usage_known=25;int32 cached_input_tokens=26;int32 cache_creation_tokens=27;
 }
 message AIUsageResponse {repeated AICall items = 1;string usage_authority = 2;bool additional_charge = 3;google.protobuf.Struct report=4;}
 

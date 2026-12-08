@@ -65,5 +65,5 @@ type SearchMemoryItem {
   related: [RelatedMemory!]!
 }
 type SearchMemoriesResult { memories: [SearchMemoryItem!]!, total: Int!, queryEmbeddingTokens: Int!, entityRecall: JSON }
-type TokenUsageStats { inputTokens: Int!, outputTokens: Int!, totalTokens: Int! }
+type TokenUsageStats { inputTokens: Int!, outputTokens: Int!, totalTokens: Int!, cachedInputTokens: Int!, cacheCreationTokens: Int! }
 type SystemOverview { activeConversations: Int!, keyMemoryCount: Int!, recentAuditEvents: Int! }

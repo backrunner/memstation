@@ -1,0 +1,31 @@
+//! Memory retrieval engine, scoring policy, bounded graph recall, cascade reranking,
+//! evidence packing, and live-revalidated `MemoryService`.
+
+pub mod engine;
+pub mod evidence;
+pub mod graph;
+pub mod reranking;
+pub mod scoring;
+pub mod service;
+
+pub use engine::{DebugSearchResult, MemoryEngine, SearchTimings, SeedAdmissionDiagnostics};
+pub use evidence::{
+    EvidenceConfig, EvidenceCoverage, EvidenceDiagnostics, EvidenceOptions, EvidencePacket,
+    build_evidence_system_prompt, build_injection_system_prompt, build_memory_prompt,
+    estimate_evidence_tokens, format_evidence_document, injection_eligible,
+    measure_evidence_coverage, merge_injection_memories, pack_evidence, pack_injection_memories,
+};
+pub use graph::{
+    ExpandedRelations, RelationRecallConfig, apply_entity_seeds, expand_relation_paths,
+    is_temporal_relation_type, relation_boost_factor,
+};
+pub use reranking::{
+    RerankAdmissionCounts, RerankAdmissionDiagnostics, RerankConfig, RerankDiagnostics,
+    SearchCandidate, apply_cascade_rerank_scores, apply_single_stage_rerank,
+    balance_rerank_channels, describe_rerank_admission, rerank_candidates, rerank_document_text,
+    rerank_eligible, validate_and_sort_rerank_results,
+};
+pub use scoring::{
+    ScoreComponents, SearchVariant, balance_seed_channels, combine_direct_signal, score_document_at,
+};
+pub use service::MemoryService;

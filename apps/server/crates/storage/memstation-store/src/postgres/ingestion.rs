@@ -1,0 +1,714 @@
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use memstation_domain::{
+    ConversationWindow, DomainError, DomainResult, EventAcceptance, IngestBatch, IngestionReceipt,
+    MemoryJob, SourceRecord, StreamWatermark, WindowInput, access_id,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::postgres::{PostgresStore, decode_json, get_col, map_sqlx_err, resolve_workspace};
+use crate::traits::IngestionRepository;
+
+fn payload_sha256<T: serde::Serialize>(val: &T) -> String {
+    let raw = serde_json::to_vec(val).unwrap_or_default();
+    hex::encode(Sha256::digest(&raw))
+}
+
+#[async_trait]
+impl IngestionRepository for PostgresStore {
+    async fn ingest_batch(
+        &self,
+        user_id: &str,
+        idempotency_key: &str,
+        batch: IngestBatch,
+    ) -> DomainResult<IngestionReceipt> {
+        let workspace_id = resolve_workspace(user_id, &batch.workspace_id);
+        let stream_id = access_id(
+            "stream",
+            &format!(
+                "{}:{}:{}:{}:{}:{}",
+                user_id,
+                workspace_id,
+                batch.integration_id,
+                batch.external_space_id,
+                batch.thread_id,
+                batch.partition_id
+            ),
+        );
+        let payload_hash = payload_sha256(&batch);
+        let idem_key = if idempotency_key.trim().is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            idempotency_key.trim().to_string()
+        };
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("ingest_batch begin", e))?;
+
+        // Ensure stream exists and lock it for monotonic sequence allocation.
+        let conv_id = format!("conv:{stream_id}");
+        sqlx::query(
+            r#"
+            INSERT INTO memory_streams (
+                id, user_id, workspace_id, integration_id, external_space_id,
+                thread_id, partition_id, accepted_sequence, indexed_sequence,
+                current_conversation_id, generation_id, created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 0, $8, '', NOW(), NOW())
+            ON CONFLICT (user_id, workspace_id, integration_id, external_space_id, thread_id, partition_id)
+            DO NOTHING
+            "#,
+        )
+        .bind(&stream_id)
+        .bind(user_id)
+        .bind(&workspace_id)
+        .bind(&batch.integration_id)
+        .bind(&batch.external_space_id)
+        .bind(&batch.thread_id)
+        .bind(&batch.partition_id)
+        .bind(&conv_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("ingest_batch ensure stream", e))?;
+
+        let stream_row = sqlx::query(
+            r#"
+            SELECT id, accepted_sequence, indexed_sequence, current_conversation_id, generation_id
+            FROM memory_streams
+            WHERE user_id = $1 AND workspace_id = $2
+              AND integration_id = $3 AND external_space_id = $4
+              AND thread_id = $5 AND partition_id = $6
+            FOR UPDATE
+            "#,
+        )
+        .bind(user_id)
+        .bind(&workspace_id)
+        .bind(&batch.integration_id)
+        .bind(&batch.external_space_id)
+        .bind(&batch.thread_id)
+        .bind(&batch.partition_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("ingest_batch lock stream", e))?;
+
+        let actual_stream_id: String = get_col(&stream_row, "id")?;
+        let mut accepted_seq: i64 = get_col(&stream_row, "accepted_sequence")?;
+        let indexed_seq: i64 = get_col(&stream_row, "indexed_sequence")?;
+        let current_conv_id: String = get_col(&stream_row, "current_conversation_id")?;
+        let generation_id: String = get_col(&stream_row, "generation_id")?;
+
+        // Check idempotency receipt.
+        let existing_receipt = sqlx::query(
+            r#"
+            SELECT id, payload_hash, last_sequence, events
+            FROM ingestion_receipts
+            WHERE user_id = $1 AND workspace_id = $2 AND stream_id = $3 AND idempotency_key = $4
+            "#,
+        )
+        .bind(user_id)
+        .bind(&workspace_id)
+        .bind(&actual_stream_id)
+        .bind(&idem_key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("ingest_batch check idempotency", e))?;
+
+        if let Some(row) = existing_receipt {
+            let existing_hash: String = get_col(&row, "payload_hash")?;
+            if existing_hash != payload_hash {
+                return Err(DomainError::Conflict(
+                    "idempotency key reused with different payload".into(),
+                ));
+            }
+            let events_json: Value = get_col(&row, "events")?;
+            let last_seq: i64 = get_col(&row, "last_sequence")?;
+            tx.commit().await.ok();
+            return Ok(IngestionReceipt {
+                id: get_col(&row, "id")?,
+                workspace_id,
+                stream_id: actual_stream_id,
+                partition_id: batch.partition_id,
+                generation_id,
+                accepted_sequence: last_seq,
+                indexed_sequence: indexed_seq,
+                status: "accepted".into(),
+                stage: "ingested".into(),
+                failure_code: String::new(),
+                retry_count: 0,
+                next_retry_at: None,
+                dead_letter: false,
+                events: decode_json(events_json),
+            });
+        }
+
+        let first_seq = accepted_seq + 1;
+        let mut acceptances = Vec::with_capacity(batch.events.len());
+
+        for ev in &batch.events {
+            accepted_seq += 1;
+            let seq = accepted_seq;
+            let occurred_at = DateTime::parse_from_rfc3339(&ev.occurred_at)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let ext_msg_id = if ev.source_message_id.is_empty() {
+                Uuid::new_v4().to_string()
+            } else {
+                ev.source_message_id.clone()
+            };
+            let msg_row_id = access_id(
+                "srcmsg",
+                &format!(
+                    "{}:{}:{}:{}",
+                    user_id, workspace_id, batch.integration_id, ext_msg_id
+                ),
+            );
+            let speaker_actor = ev
+                .speaker
+                .as_ref()
+                .map(|s| s.actor_id.as_str())
+                .unwrap_or_default();
+            let parts_json = serde_json::to_value(&ev.parts).unwrap_or_else(|_| json!([]));
+            let reply_json = ev
+                .reply_to
+                .as_ref()
+                .and_then(|r| serde_json::to_value(r).ok());
+            let ev_hash = payload_sha256(ev);
+            let ev_payload = serde_json::to_value(ev).unwrap_or_else(|_| json!({}));
+
+            sqlx::query(
+                r#"
+                INSERT INTO source_messages (
+                    id, user_id, workspace_id, integration_id, external_message_id,
+                    partition_id, stream_id, revision, speaker_actor_id, parts,
+                    reply_to, occurred_at, tombstoned, payload_hash, content_status,
+                    created_at, updated_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, FALSE, $13, 'active', NOW(), NOW())
+                ON CONFLICT (user_id, workspace_id, integration_id, external_message_id) DO UPDATE SET
+                    revision = GREATEST(source_messages.revision, EXCLUDED.revision),
+                    parts = EXCLUDED.parts,
+                    reply_to = EXCLUDED.reply_to,
+                    payload_hash = EXCLUDED.payload_hash,
+                    updated_at = NOW()
+                "#,
+            )
+            .bind(&msg_row_id)
+            .bind(user_id)
+            .bind(&workspace_id)
+            .bind(&batch.integration_id)
+            .bind(&ext_msg_id)
+            .bind(&batch.partition_id)
+            .bind(&actual_stream_id)
+            .bind(ev.source_revision.max(1))
+            .bind(speaker_actor)
+            .bind(&parts_json)
+            .bind(&reply_json)
+            .bind(occurred_at)
+            .bind(&ev_hash)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("ingest_batch upsert source_messages", e))?;
+
+            let ext_ev_id = if ev.event_id.is_empty() {
+                Uuid::new_v4().to_string()
+            } else {
+                ev.event_id.clone()
+            };
+
+            sqlx::query(
+                r#"
+                INSERT INTO source_events (
+                    id, user_id, workspace_id, integration_id, external_event_id,
+                    source_message_id, source_revision, stream_id, sequence_num,
+                    event_type, payload_hash, payload, conversation_id,
+                    processing_conversation_id, operation_id, created_at, updated_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, '', '', NOW(), NOW())
+                ON CONFLICT (user_id, workspace_id, integration_id, external_event_id) DO NOTHING
+                "#,
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(user_id)
+            .bind(&workspace_id)
+            .bind(&batch.integration_id)
+            .bind(&ext_ev_id)
+            .bind(&msg_row_id)
+            .bind(ev.source_revision.max(1))
+            .bind(&actual_stream_id)
+            .bind(seq)
+            .bind(&ev.event_type)
+            .bind(&ev_hash)
+            .bind(&ev_payload)
+            .bind(&current_conv_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("ingest_batch insert source_events", e))?;
+
+            acceptances.push(EventAcceptance {
+                conversation_id: current_conv_id.clone(),
+                event_id: ext_ev_id,
+                message_id: msg_row_id,
+                status: "accepted".into(),
+                sequence: seq,
+            });
+        }
+
+        sqlx::query(
+            "UPDATE memory_streams SET accepted_sequence = $2, updated_at = NOW() WHERE id = $1",
+        )
+        .bind(&actual_stream_id)
+        .bind(accepted_seq)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("ingest_batch update stream sequence", e))?;
+
+        let receipt_id = Uuid::new_v4().to_string();
+        let events_json = serde_json::to_value(&acceptances).unwrap_or_else(|_| json!([]));
+        sqlx::query(
+            r#"
+            INSERT INTO ingestion_receipts (
+                id, user_id, workspace_id, partition_id, stream_id, idempotency_key,
+                payload_hash, first_sequence, last_sequence, events, created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW())
+            "#,
+        )
+        .bind(&receipt_id)
+        .bind(user_id)
+        .bind(&workspace_id)
+        .bind(&batch.partition_id)
+        .bind(&actual_stream_id)
+        .bind(&idem_key)
+        .bind(&payload_hash)
+        .bind(first_seq)
+        .bind(accepted_seq)
+        .bind(&events_json)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("ingest_batch insert receipt", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("ingest_batch commit", e))?;
+
+        Ok(IngestionReceipt {
+            id: receipt_id,
+            workspace_id,
+            stream_id: actual_stream_id,
+            partition_id: batch.partition_id,
+            generation_id,
+            accepted_sequence: accepted_seq,
+            indexed_sequence: indexed_seq,
+            status: "accepted".into(),
+            stage: "ingested".into(),
+            failure_code: String::new(),
+            retry_count: 0,
+            next_retry_at: None,
+            dead_letter: false,
+            events: acceptances,
+        })
+    }
+
+    async fn get_receipt(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        receipt_id: &str,
+    ) -> DomainResult<Option<IngestionReceipt>> {
+        let ws = resolve_workspace(user_id, workspace_id);
+        let row = sqlx::query(
+            r#"
+            SELECT r.id, r.workspace_id, r.stream_id, r.partition_id, r.last_sequence, r.events,
+                   s.indexed_sequence, s.generation_id
+            FROM ingestion_receipts r
+            JOIN memory_streams s ON s.id = r.stream_id
+            WHERE r.user_id = $1 AND r.workspace_id = $2 AND r.id = $3
+            "#,
+        )
+        .bind(user_id)
+        .bind(&ws)
+        .bind(receipt_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("get_receipt", e))?;
+
+        match row {
+            Some(r) => {
+                let events_val: Value = get_col(&r, "events")?;
+                Ok(Some(IngestionReceipt {
+                    id: get_col(&r, "id")?,
+                    workspace_id: get_col(&r, "workspace_id")?,
+                    stream_id: get_col(&r, "stream_id")?,
+                    partition_id: get_col(&r, "partition_id")?,
+                    generation_id: get_col(&r, "generation_id")?,
+                    accepted_sequence: get_col(&r, "last_sequence")?,
+                    indexed_sequence: get_col(&r, "indexed_sequence")?,
+                    status: "accepted".into(),
+                    stage: "ingested".into(),
+                    failure_code: String::new(),
+                    retry_count: 0,
+                    next_retry_at: None,
+                    dead_letter: false,
+                    events: decode_json(events_val),
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn list_receipts(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        limit: usize,
+    ) -> DomainResult<Vec<IngestionReceipt>> {
+        let ws = resolve_workspace(user_id, workspace_id);
+        let limit = if limit == 0 { 50 } else { limit as i64 };
+        let rows = sqlx::query(
+            r#"
+            SELECT r.id, r.workspace_id, r.stream_id, r.partition_id, r.last_sequence, r.events,
+                   s.indexed_sequence, s.generation_id
+            FROM ingestion_receipts r
+            JOIN memory_streams s ON s.id = r.stream_id
+            WHERE r.user_id = $1 AND r.workspace_id = $2
+            ORDER BY r.created_at DESC
+            LIMIT $3
+            "#,
+        )
+        .bind(user_id)
+        .bind(&ws)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("list_receipts", e))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let events_val: Value = get_col(&r, "events")?;
+            out.push(IngestionReceipt {
+                id: get_col(&r, "id")?,
+                workspace_id: get_col(&r, "workspace_id")?,
+                stream_id: get_col(&r, "stream_id")?,
+                partition_id: get_col(&r, "partition_id")?,
+                generation_id: get_col(&r, "generation_id")?,
+                accepted_sequence: get_col(&r, "last_sequence")?,
+                indexed_sequence: get_col(&r, "indexed_sequence")?,
+                status: "accepted".into(),
+                stage: "ingested".into(),
+                failure_code: String::new(),
+                retry_count: 0,
+                next_retry_at: None,
+                dead_letter: false,
+                events: decode_json(events_val),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn open_or_get_window(
+        &self,
+        user_id: &str,
+        input: WindowInput,
+    ) -> DomainResult<ConversationWindow> {
+        let workspace_id = resolve_workspace(user_id, &input.workspace_id);
+        let stream_id = access_id(
+            "stream",
+            &format!(
+                "{}:{}:{}:{}:{}:{}",
+                user_id,
+                workspace_id,
+                input.integration_id,
+                input.external_space_id,
+                input.thread_id,
+                input.partition_id
+            ),
+        );
+        let conv_id = format!("conv:{stream_id}");
+        let row = sqlx::query(
+            r#"
+            INSERT INTO memory_streams (
+                id, user_id, workspace_id, integration_id, external_space_id,
+                thread_id, partition_id, accepted_sequence, indexed_sequence,
+                current_conversation_id, generation_id, created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 0, $8, '', NOW(), NOW())
+            ON CONFLICT (user_id, workspace_id, integration_id, external_space_id, thread_id, partition_id)
+            DO UPDATE SET updated_at = memory_streams.updated_at
+            RETURNING id, workspace_id, partition_id, current_conversation_id
+            "#,
+        )
+        .bind(&stream_id)
+        .bind(user_id)
+        .bind(&workspace_id)
+        .bind(&input.integration_id)
+        .bind(&input.external_space_id)
+        .bind(&input.thread_id)
+        .bind(&input.partition_id)
+        .bind(&conv_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("open_or_get_window", e))?;
+
+        Ok(ConversationWindow {
+            id: get_col(&row, "current_conversation_id")?,
+            workspace_id: get_col(&row, "workspace_id")?,
+            partition_id: get_col(&row, "partition_id")?,
+            stream_id: get_col(&row, "id")?,
+            revision: 1,
+            status: "active".into(),
+        })
+    }
+
+    async fn get_source_record(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        source_id: &str,
+    ) -> DomainResult<Option<SourceRecord>> {
+        let ws = resolve_workspace(user_id, workspace_id);
+        let row = sqlx::query(
+            r#"
+            SELECT id, workspace_id, partition_id, integration_id, revision,
+                   speaker_actor_id, parts, reply_to, occurred_at
+            FROM source_messages
+            WHERE user_id = $1 AND workspace_id = $2 AND id = $3 AND tombstoned = FALSE
+            "#,
+        )
+        .bind(user_id)
+        .bind(&ws)
+        .bind(source_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("get_source_record", e))?;
+
+        match row {
+            Some(r) => {
+                let parts_val: Value = get_col(&r, "parts")?;
+                let reply_val: Option<Value> = get_col(&r, "reply_to")?;
+                Ok(Some(SourceRecord {
+                    id: get_col(&r, "id")?,
+                    workspace_id: get_col(&r, "workspace_id")?,
+                    partition_id: get_col(&r, "partition_id")?,
+                    integration_id: get_col(&r, "integration_id")?,
+                    revision: get_col(&r, "revision")?,
+                    speaker_actor_id: get_col(&r, "speaker_actor_id")?,
+                    parts: decode_json(parts_val),
+                    reply_to: reply_val.and_then(|v| serde_json::from_value(v).ok()),
+                    occurred_at: get_col(&r, "occurred_at")?,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn list_source_records(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        limit: usize,
+    ) -> DomainResult<Vec<SourceRecord>> {
+        let ws = resolve_workspace(user_id, workspace_id);
+        let limit = if limit == 0 { 50 } else { limit as i64 };
+        let rows = sqlx::query(
+            r#"
+            SELECT id, workspace_id, partition_id, integration_id, revision,
+                   speaker_actor_id, parts, reply_to, occurred_at
+            FROM source_messages
+            WHERE user_id = $1 AND workspace_id = $2 AND tombstoned = FALSE
+            ORDER BY occurred_at DESC
+            LIMIT $3
+            "#,
+        )
+        .bind(user_id)
+        .bind(&ws)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("list_source_records", e))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let parts_val: Value = get_col(&r, "parts")?;
+            let reply_val: Option<Value> = get_col(&r, "reply_to")?;
+            out.push(SourceRecord {
+                id: get_col(&r, "id")?,
+                workspace_id: get_col(&r, "workspace_id")?,
+                partition_id: get_col(&r, "partition_id")?,
+                integration_id: get_col(&r, "integration_id")?,
+                revision: get_col(&r, "revision")?,
+                speaker_actor_id: get_col(&r, "speaker_actor_id")?,
+                parts: decode_json(parts_val),
+                reply_to: reply_val.and_then(|v| serde_json::from_value(v).ok()),
+                occurred_at: get_col(&r, "occurred_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn list_stream_watermarks(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+    ) -> DomainResult<Vec<StreamWatermark>> {
+        let ws = resolve_workspace(user_id, workspace_id);
+        let rows = sqlx::query(
+            r#"
+            SELECT id, partition_id, generation_id, accepted_sequence, indexed_sequence
+            FROM memory_streams
+            WHERE user_id = $1 AND workspace_id = $2
+            ORDER BY id ASC
+            "#,
+        )
+        .bind(user_id)
+        .bind(&ws)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("list_stream_watermarks", e))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(StreamWatermark {
+                stream_id: get_col(&r, "id")?,
+                partition_id: get_col(&r, "partition_id")?,
+                generation_id: get_col(&r, "generation_id")?,
+                accepted: get_col(&r, "accepted_sequence")?,
+                indexed: get_col(&r, "indexed_sequence")?,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn advance_stream_indexed(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        stream_id: &str,
+        indexed_sequence: i64,
+        generation_id: &str,
+    ) -> DomainResult<()> {
+        let ws = resolve_workspace(user_id, workspace_id);
+        sqlx::query(
+            r#"
+            UPDATE memory_streams
+            SET indexed_sequence = GREATEST(indexed_sequence, $4),
+                generation_id = CASE WHEN $5 <> '' THEN $5 ELSE generation_id END,
+                updated_at = NOW()
+            WHERE user_id = $1 AND workspace_id = $2 AND id = $3
+            "#,
+        )
+        .bind(user_id)
+        .bind(&ws)
+        .bind(stream_id)
+        .bind(indexed_sequence)
+        .bind(generation_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("advance_stream_indexed", e))?;
+        Ok(())
+    }
+
+    async fn upsert_memory_job(&self, mut job: MemoryJob) -> DomainResult<MemoryJob> {
+        if job.id.is_empty() {
+            job.id = Uuid::new_v4().to_string();
+        }
+        if job.queue.is_empty() {
+            job.queue = "default".into();
+        }
+        job.workspace_id = resolve_workspace(&job.user_id, &job.workspace_id);
+
+        sqlx::query(
+            r#"
+            INSERT INTO memory_jobs (
+                id, user_id, workspace_id, partition_id, conversation_id, generation_id,
+                queue, operation_id, task_type, status, attempt, failure_code,
+                next_retry_at, created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW(), NOW())
+            ON CONFLICT (id) DO UPDATE SET
+                status = EXCLUDED.status,
+                attempt = EXCLUDED.attempt,
+                failure_code = EXCLUDED.failure_code,
+                next_retry_at = EXCLUDED.next_retry_at,
+                generation_id = EXCLUDED.generation_id,
+                queue = EXCLUDED.queue,
+                operation_id = EXCLUDED.operation_id,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(&job.id)
+        .bind(&job.user_id)
+        .bind(&job.workspace_id)
+        .bind(&job.partition_id)
+        .bind(&job.conversation_id)
+        .bind(&job.generation_id)
+        .bind(&job.queue)
+        .bind(&job.operation_id)
+        .bind(&job.task_type)
+        .bind(&job.status)
+        .bind(job.attempt)
+        .bind(&job.failure_code)
+        .bind(job.next_retry_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("upsert_memory_job", e))?;
+
+        Ok(job)
+    }
+
+    async fn list_memory_jobs(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        status: Option<&str>,
+        limit: usize,
+    ) -> DomainResult<Vec<MemoryJob>> {
+        let ws = resolve_workspace(user_id, workspace_id);
+        let limit = if limit == 0 { 50 } else { limit as i64 };
+        let status_filter = status.unwrap_or_default();
+
+        let rows = sqlx::query(
+            r#"
+            SELECT id, queue, operation_id, user_id, workspace_id, partition_id,
+                   conversation_id, generation_id, task_type, status, attempt,
+                   failure_code, next_retry_at
+            FROM memory_jobs
+            WHERE user_id = $1 AND workspace_id = $2
+              AND ($3 = '' OR status = $3)
+            ORDER BY updated_at DESC, id ASC
+            LIMIT $4
+            "#,
+        )
+        .bind(user_id)
+        .bind(&ws)
+        .bind(status_filter)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("list_memory_jobs", e))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(MemoryJob {
+                id: get_col(&r, "id")?,
+                queue: get_col(&r, "queue")?,
+                operation_id: get_col(&r, "operation_id")?,
+                user_id: get_col(&r, "user_id")?,
+                workspace_id: get_col(&r, "workspace_id")?,
+                partition_id: get_col(&r, "partition_id")?,
+                conversation_id: get_col(&r, "conversation_id")?,
+                task_type: get_col(&r, "task_type")?,
+                status: get_col(&r, "status")?,
+                attempt: get_col(&r, "attempt")?,
+                failure_code: get_col(&r, "failure_code")?,
+                next_retry_at: get_col(&r, "next_retry_at")?,
+                generation_id: get_col(&r, "generation_id")?,
+            });
+        }
+        Ok(out)
+    }
+}
