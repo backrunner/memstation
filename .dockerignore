@@ -17,6 +17,7 @@
 **/.DS_Store
 **/__pycache__
 **/*.py[cod]
+apps/server/target
 apps/server/bin
 apps/server/tmp
 apps/server/memstation

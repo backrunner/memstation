@@ -8,7 +8,7 @@ ROOT_DIR=$(cd "$(dirname "$0")/../.." && pwd)
 STATE_DIR="$ROOT_DIR/.artifacts/eval-stack"
 ENV_FILE=${MEMSTATION_EVAL_ENV_FILE:-"$ROOT_DIR/.env.memstation-eval"}
 # shellcheck source=../dev/extractor-lib.sh
-source "$ROOT_DIR/scripts/dev/extractor-lib.sh"
+source "$ROOT_DIR/scripts/dev/local/extractor-lib.sh"
 
 load_settings() {
   local key value
@@ -109,7 +109,7 @@ new_database() {
     exit 1
   fi
   runtime exec "$MEMSTATION_EVAL_POSTGRES_CONTAINER" createdb -U postgres "$name"
-  { echo "SET client_min_messages = warning;"; cat "$ROOT_DIR"/apps/server/ent/migrate/migrations/*.sql; } |
+  { echo "SET client_min_messages = warning;"; cat "$ROOT_DIR"/apps/server/migrations/*.sql; } |
     runtime exec -i "$MEMSTATION_EVAL_POSTGRES_CONTAINER" psql -q -U postgres -d "$name" -v ON_ERROR_STOP=1 >/dev/null
   database_url "$name"
 }
@@ -121,7 +121,7 @@ start_service() {
   fi
   : "${MEMSTATION_ADMIN_TOKEN:?Set MEMSTATION_ADMIN_TOKEN for the evaluation service}"
   : "${MEMSTATION_MASTER_KEY:?Set MEMSTATION_MASTER_KEY for the evaluation service}"
-  (cd "$ROOT_DIR/apps/server" && go build -o "$STATE_DIR/memstation" ./cmd/memstation)
+  (cd "$ROOT_DIR/apps/server" && cargo build --release -p memstation-cli --bin memstation && target_dir=$(cargo metadata --no-deps --format-version 1 | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p') && cp "$target_dir/release/memstation" "$STATE_DIR/memstation")
   export DATABASE_URL MEMSTATION_PORT=${MEMSTATION_EVAL_HTTP_PORT:-18080} MEMSTATION_GRPC_PORT=${MEMSTATION_EVAL_GRPC_PORT:-19090}
   DATABASE_URL=$(database_url "$name")
   export REDIS_URL="redis://127.0.0.1:$MEMSTATION_EVAL_REDIS_PORT/0" VECTOR_STORE_BACKEND=pgvector
@@ -140,15 +140,15 @@ up() {
   start_container "$MEMSTATION_EVAL_REDIS_CONTAINER" --publish "127.0.0.1:$MEMSTATION_EVAL_REDIS_PORT:6379" redis:7.4.2-alpine
   wait_for Redis 60 runtime exec "$MEMSTATION_EVAL_REDIS_CONTAINER" redis-cli ping
   if ! memstation_extractor_ready; then
-    start_background extractor bash "$ROOT_DIR/scripts/dev/run-extractor.sh"
+    start_background extractor bash "$ROOT_DIR/scripts/dev/local/run-extractor.sh"
     wait_for "memory extractor" "${MEMSTATION_EXTRACTOR_READY_TIMEOUT_SECONDS:-300}" memstation_extractor_ready
   fi
   if ! rerank_ready >/dev/null 2>&1; then
     if [[ "$MEMSTATION_RERANK_LOCAL_MODEL" == *.gguf && ! -f "$MEMSTATION_RERANK_LOCAL_MODEL" ]]; then
-      echo "reranker weights missing: $MEMSTATION_RERANK_LOCAL_MODEL (see docs/reranking.md)" >&2
+      echo "reranker weights missing: $MEMSTATION_RERANK_LOCAL_MODEL (see docs/architecture/reranking.md)" >&2
       exit 1
     fi
-    start_background reranker bash "$ROOT_DIR/scripts/dev/run-reranker.sh"
+    start_background reranker bash "$ROOT_DIR/scripts/dev/local/run-reranker.sh"
     wait_for reranker 120 rerank_ready
   fi
   if ! model_ready >/dev/null 2>&1; then

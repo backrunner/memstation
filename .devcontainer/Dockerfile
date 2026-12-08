@@ -1,10 +1,12 @@
-FROM golang:1.27.3
+FROM rust:1.100.0-bookworm
 
 ARG NODE_VERSION=26.12.1
 ARG PNPM_VERSION=12.15.0
 
+RUN rustup component add rustfmt clippy
+
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates curl git procps xz-utils \
+  && apt-get install -y --no-install-recommends ca-certificates curl git pkg-config libssl-dev procps xz-utils \
   && rm -rf /var/lib/apt/lists/*
 
 RUN arch="$(dpkg --print-architecture)" \

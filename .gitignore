@@ -20,6 +20,7 @@ apps/manager/output/playwright/
 apps/manager/playwright-report/
 apps/manager/test-results/
 apps/server/.turbo/
+apps/server/target/
 apps/server/memstation
 apps/server/bin/
 apps/server/coverage.out

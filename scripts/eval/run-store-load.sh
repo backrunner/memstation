@@ -8,9 +8,14 @@ ROOT_DIR=$(cd "$(dirname "$0")/../.." && pwd)
 : "${EMBEDDING_BASE_URL:?Set the embedding endpoint}"
 : "${EMBEDDING_API_KEY:?Set the embedding credential in the environment}"
 OUT_DIR=${1:-"$ROOT_DIR/.artifacts/eval/store-load"}
+if [[ -n "${MEMSTATION_BIN:-}" ]]; then
+  MEMSTATION_CMD=("$MEMSTATION_BIN")
+else
+  MEMSTATION_CMD=(cargo run --quiet -p memstation-cli --bin memstation --)
+fi
 cd "$ROOT_DIR/apps/server"
-args=(-base-url "$MEMSTATION_EVAL_BASE_URL" -out "$OUT_DIR"
-  -rows "${MEMSTATION_EVAL_ROWS:-10000}" -requests "${MEMSTATION_EVAL_REQUESTS:-100}"
-  -rps "${MEMSTATION_EVAL_RPS:-12}")
-if [[ -n "${MEMSTATION_PERF_P95_MS:-}" ]]; then args+=(-max-p95-ms "$MEMSTATION_PERF_P95_MS"); fi
-go run ./tests/eval/cmd/storeloadrun "${args[@]}"
+args=(--base-url "$MEMSTATION_EVAL_BASE_URL" --out "$OUT_DIR"
+  --rows "${MEMSTATION_EVAL_ROWS:-10000}" --requests "${MEMSTATION_EVAL_REQUESTS:-100}"
+  --rps "${MEMSTATION_EVAL_RPS:-12}")
+if [[ -n "${MEMSTATION_PERF_P95_MS:-}" ]]; then args+=(--max-p95-ms "$MEMSTATION_PERF_P95_MS"); fi
+"${MEMSTATION_CMD[@]}" eval store-load "${args[@]}"

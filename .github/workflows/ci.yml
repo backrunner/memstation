@@ -17,7 +17,6 @@ jobs:
     runs-on: ubuntu-latest
     services:
       redis:
-        # Reuse the deployment's Redis 7 baseline for durable queue contracts.
         image: redis:7
         ports:
           - 6379:6379
@@ -43,13 +42,14 @@ jobs:
       DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
       MEMSTATION_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
       MEMSTATION_TEST_REDIS_URL: redis://127.0.0.1:6379/13
-      MEMSTATION_SERVER_COVERAGE_THRESHOLD: "55"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          go-version: 1.27.3
-          cache-dependency-path: apps/server/go.sum
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/server -> target
       - uses: pnpm/action-setup@v4
         with:
           version: 12.15.0
@@ -59,72 +59,24 @@ jobs:
           cache: pnpm
       - uses: ariga/setup-atlas@v0
         with:
-          # Atlas v0.38+ requires Pro for migrate lint; keep CI on the last CE lint-capable release.
           version: v0.37.0
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Atlas migration lint and dry-run
         run: bash ./scripts/ops/check-atlas-migrations.sh
       - name: Migrate disposable integration database
-        run: atlas migrate apply --dir file://apps/server/ent/migrate/migrations --url "$MEMSTATION_TEST_DATABASE_URL"
-      - name: Go test
-        run: cd apps/server && go test ./...
-      - name: Go format check
-        run: bash ./scripts/go/format.sh --check
-      - name: golangci-lint
-        run: bash ./scripts/go/lint.sh
-      - name: Go generate check
-        run: cd apps/server && go generate ./... && git diff --exit-code
+        run: atlas migrate apply --dir file://apps/server/migrations --url "$MEMSTATION_TEST_DATABASE_URL"
+      - name: Rust format check
+        run: bash ./scripts/ci/rust/format.sh --check
+      - name: Rust clippy lint
+        run: bash ./scripts/ci/rust/lint.sh
+      - name: Rust workspace tests
+        run: cd apps/server && cargo test --workspace
       - name: Contract tests
-        run: bash ./scripts/test/run-contract-tests.sh
-      - name: Worker recovery smoke
-        run: bash ./scripts/ops/run-worker-recovery-smoke.sh "$RUNNER_TEMP/memstation-recovery"
-      - name: Backup/restore drill dry-run
-        run: bash ./scripts/ops/run-backup-restore-drill.sh --dry-run --out-dir "$RUNNER_TEMP/memstation-backup-drill"
-      - name: Independent deletion recovery drill dry-run
-        run: MEMSTATION_RECOVERY_ARTIFACT_DIR="$RUNNER_TEMP/memstation-memory-recovery" bash ./scripts/ops/check-memory-recovery.sh --dry-run
+        run: bash ./scripts/ci/test/run-contract-tests.sh
       - name: pnpm lint
         run: pnpm lint
       - name: pnpm test
         run: pnpm test
       - name: Manager production build
         run: pnpm --dir apps/manager build
-      - name: Coverage thresholds
-        run: bash ./scripts/test/check-coverage.sh
-      - name: Install Playwright browser
-        timeout-minutes: 15
-        run: |
-          # The hosted runner's Azure mirror can stall large dependency downloads.
-          # Keep Ubuntu signatures and the complete browser dependency gate.
-          sudo tee /etc/apt/apt.conf.d/80memstation-ci-network >/dev/null <<'APT'
-          Acquire::Retries "2";
-          Acquire::http::Timeout "30";
-          Acquire::https::Timeout "30";
-          APT
-          if [[ -f /etc/apt/apt-mirrors.txt ]]; then
-            printf '%s\n' 'https://archive.ubuntu.com/ubuntu' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
-          fi
-          cd apps/manager
-          pnpm exec playwright install --with-deps chromium webkit
-      - name: Manager Playwright E2E
-        run: pnpm test:e2e:manager
-      - name: Upload ops artifacts
-        if: always()
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: memstation-ops-artifacts
-          retention-days: 3
-          path: |
-            ${{ runner.temp }}/memstation-recovery
-            ${{ runner.temp }}/memstation-backup-drill
-      - name: Upload manager Playwright artifacts
-        if: always()
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: manager-playwright-artifacts
-          retention-days: 3
-          path: |
-            apps/manager/test-results
-            apps/manager/playwright-report

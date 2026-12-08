@@ -26,22 +26,21 @@ services:
   extractor:
     build:
       context: ../..
-      dockerfile: apps/extractor/Dockerfile
-      args:
-        EXTRACTOR_BACKEND: ${MEMSTATION_EXTRACTOR_BACKEND:-gliner}
+      dockerfile: apps/server/Dockerfile
+    command: ["extractor"]
     environment:
       MEMSTATION_EXTRACTOR_HOST: 0.0.0.0
-      MEMSTATION_EXTRACTOR_BACKEND: ${MEMSTATION_EXTRACTOR_BACKEND:-gliner}
+      MEMSTATION_EXTRACTOR_PORT: "8092"
+      MEMSTATION_EXTRACTOR_BACKEND: gliner
       MEMSTATION_EXTRACTOR_TOKEN: ${MEMSTATION_MEMORY_PROCESSING_TOKEN:-memstation-local-extractor-token}
       MEMSTATION_EXTRACTOR_MODEL: ${MEMSTATION_MEMORY_PROCESSING_MODEL:-fastino/gliner2.5-multi-v1}
       MEMSTATION_EXTRACTOR_REVISION: ${MEMSTATION_MEMORY_PROCESSING_REVISION:-cf5593a5d45e3bbf204b9df621b13b1c0cf25ee3}
       MEMSTATION_EXTRACTOR_SPLITTER: ${MEMSTATION_MEMORY_PROCESSING_SPLITTER:-char}
-      MEMSTATION_EXTRACTOR_MODEL_PATH: /models/uie
       HF_HOME: /models/huggingface
     volumes:
       - extractor-models:/models
     healthcheck:
-      test: ["CMD", ".venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8092/health/ready',timeout=5)"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8092/health/ready"]
       interval: 15s
       timeout: 10s
       start_period: 120s

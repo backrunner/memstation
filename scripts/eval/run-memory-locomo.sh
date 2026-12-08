@@ -34,15 +34,21 @@ if [[ "$EMBEDDING_MODE" == "provider" ]]; then
   fi
 fi
 
+if [[ -n "${MEMSTATION_BIN:-}" ]]; then
+  MEMSTATION_CMD=("$MEMSTATION_BIN")
+else
+  MEMSTATION_CMD=(cargo run --quiet -p memstation-cli --bin memstation --)
+fi
+
 cd "$ROOT_DIR/apps/server"
-go run ./tests/eval/cmd/evalrun \
-  -format locomo \
-  -dataset "$DATASET_PATH" \
-  -out "$OUT_DIR" \
-  -embedding-mode "$EMBEDDING_MODE" \
-  -embedding-model "$EMBEDDING_MODEL" \
-  -embedding-base-url "$EMBEDDING_BASE_URL" \
-  -embedding-api-key "$EMBEDDING_API_KEY" \
-  -locomo-skip-category-five="$LOCOMO_SKIP_CATEGORY_FIVE" \
-  -variants full,full_no_relations,semantic_only,semantic_importance \
-  -top-n 10
+"${MEMSTATION_CMD[@]}" eval run \
+  --format locomo \
+  --dataset "$DATASET_PATH" \
+  --out "$OUT_DIR" \
+  --embedding-mode "$EMBEDDING_MODE" \
+  --embedding-model "$EMBEDDING_MODEL" \
+  --embedding-base-url "$EMBEDDING_BASE_URL" \
+  --embedding-api-key "$EMBEDDING_API_KEY" \
+  --locomo-skip-category-five="$LOCOMO_SKIP_CATEGORY_FIVE" \
+  --variants full,full_no_relations,semantic_only,semantic_importance \
+  --top-n 10

@@ -15,7 +15,8 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: extractor
-          image: memstation/extractor:0.1.0
+          image: memstation/server:0.1.0
+          args: ["extractor"]
           ports:
             - containerPort: 8092
           env:

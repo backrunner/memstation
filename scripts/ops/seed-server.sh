@@ -4,4 +4,4 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 cd apps/server
 
-go run ./cmd/memstation seed
+cargo run -p memstation-cli --bin memstation -- seed

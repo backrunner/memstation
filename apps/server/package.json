@@ -2,16 +2,15 @@
   "name": "@memstation/server",
   "private": true,
   "scripts": {
-    "dev": "bash ../../scripts/dev/run-server-watch.sh",
-    "build": "mkdir -p dist && go build -o dist/memstation ./cmd/memstation",
-    "lint": "bash ../../scripts/go/lint.sh",
-    "test": "go test ./...",
-    "test:contract": "go test ./tests/contract/... -count=1",
-    "test:eval": "go test ./tests/eval/... -count=1",
-    "eval": "go run ./tests/eval/cmd/evalrun",
-    "generate": "go generate ./...",
-    "format": "bash ../../scripts/go/format.sh",
-    "format:check": "bash ../../scripts/go/format.sh --check"
+    "dev": "bash ../../scripts/dev/local/run-server-watch.sh",
+    "build": "mkdir -p dist && cargo build --release -p memstation-cli --bin memstation && cp \"$(cargo metadata --no-deps --format-version 1 | sed -n 's/.*\"target_directory\":\"\\([^\"]*\\)\".*/\\1/p')/release/memstation\" dist/memstation",
+    "lint": "bash ../../scripts/ci/rust/lint.sh",
+    "test": "cargo test --workspace",
+    "test:contract": "cargo test -p memstation-transport -p memstation-store -p memstation-service",
+    "test:eval": "cargo test -p memstation-cli eval",
+    "generate": "cargo check -p memstation-transport",
+    "format": "bash ../../scripts/ci/rust/format.sh",
+    "format:check": "bash ../../scripts/ci/rust/format.sh --check"
   },
   "license": "Apache-2.0"
 }

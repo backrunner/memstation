@@ -12,10 +12,10 @@ fi
 
 cd "$ROOT_DIR/apps/server"
 "$ATLAS_BIN" migrate lint \
-  --dir "file://ent/migrate/migrations" \
+  --dir "file://migrations" \
   --dev-url "$DATABASE_URL" \
   --latest 1
 "$ATLAS_BIN" migrate apply \
-  --dir "file://ent/migrate/migrations" \
+  --dir "file://migrations" \
   --url "$DATABASE_URL" \
   --dry-run

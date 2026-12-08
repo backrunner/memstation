@@ -89,53 +89,59 @@ fi
 
 mkdir -p "$OUT_DIR"
 
+if [[ -n "${MEMSTATION_BIN:-}" ]]; then
+  MEMSTATION_CMD=("$MEMSTATION_BIN")
+else
+  MEMSTATION_CMD=(cargo run --quiet -p memstation-cli --bin memstation --)
+fi
+
 cd "$ROOT_DIR/apps/server"
 repo_native_args=(
-  -format repo-native
-  -dataset ./tests/eval/testdata/repo_native_golden.json
-  -out "$OUT_DIR/repo-native"
-  -embedding-mode deterministic
-  -variants full,full_no_relations,semantic_only,semantic_importance
-  -top-n 5
-  -perf-smoke
-  -perf-iterations 100
+  --format repo-native
+  --dataset ./tests/eval/testdata/repo_native_golden.json
+  --out "$OUT_DIR/repo-native"
+  --embedding-mode deterministic
+  --variants full,full_no_relations,semantic_only,semantic_importance
+  --top-n 5
+  --perf-smoke
+  --perf-iterations 100
 )
 
 if [[ "$ENFORCE_BENCHMARKS" == "true" ]]; then
-  repo_native_args+=(-enforce-smoke)
+  repo_native_args+=(--enforce-smoke)
   if [[ -n "$PERF_P95_MS" ]]; then
-    repo_native_args+=(-perf-max-p95-ms "$PERF_P95_MS")
+    repo_native_args+=(--perf-max-p95-ms "$PERF_P95_MS")
   fi
 fi
 
-go run ./tests/eval/cmd/evalrun "${repo_native_args[@]}"
+"${MEMSTATION_CMD[@]}" eval run "${repo_native_args[@]}"
 
-go run ./tests/eval/cmd/evalrun \
-  -format locomo \
-  -dataset "$DATASET_PATH" \
-  -out "$OUT_DIR/locomo" \
-  -embedding-mode "$EMBEDDING_MODE" \
-  -embedding-model "$EMBEDDING_MODEL" \
-  -embedding-base-url "$EMBEDDING_BASE_URL" \
-  -embedding-api-key "$EMBEDDING_API_KEY" \
-  -locomo-skip-category-five="$LOCOMO_SKIP_CATEGORY_FIVE" \
-  -variants full,full_no_relations,semantic_only,semantic_importance \
-  -top-n 10 \
-  -perf-smoke \
-  -perf-iterations 25
+"${MEMSTATION_CMD[@]}" eval run \
+  --format locomo \
+  --dataset "$DATASET_PATH" \
+  --out "$OUT_DIR/locomo" \
+  --embedding-mode "$EMBEDDING_MODE" \
+  --embedding-model "$EMBEDDING_MODEL" \
+  --embedding-base-url "$EMBEDDING_BASE_URL" \
+  --embedding-api-key "$EMBEDDING_API_KEY" \
+  --locomo-skip-category-five="$LOCOMO_SKIP_CATEGORY_FIVE" \
+  --variants full,full_no_relations,semantic_only,semantic_importance \
+  --top-n 10 \
+  --perf-smoke \
+  --perf-iterations 25
 
 if [[ "$LONGMEMEVAL_ENABLED" == "true" ]]; then
-  go run ./tests/eval/cmd/evalrun \
-    -format longmemeval \
-    -dataset "$LONGMEMEVAL_DATASET_PATH" \
-    -out "$OUT_DIR/longmemeval" \
-    -embedding-mode "$EMBEDDING_MODE" \
-    -embedding-model "$EMBEDDING_MODEL" \
-    -embedding-base-url "$EMBEDDING_BASE_URL" \
-    -embedding-api-key "$EMBEDDING_API_KEY" \
-    -longmemeval-granularity "$LONGMEMEVAL_GRANULARITY" \
-    -variants full,full_no_relations,semantic_only,semantic_importance \
-    -top-n "$LONGMEMEVAL_TOP_N"
+  "${MEMSTATION_CMD[@]}" eval run \
+    --format longmemeval \
+    --dataset "$LONGMEMEVAL_DATASET_PATH" \
+    --out "$OUT_DIR/longmemeval" \
+    --embedding-mode "$EMBEDDING_MODE" \
+    --embedding-model "$EMBEDDING_MODEL" \
+    --embedding-base-url "$EMBEDDING_BASE_URL" \
+    --embedding-api-key "$EMBEDDING_API_KEY" \
+    --longmemeval-granularity "$LONGMEMEVAL_GRANULARITY" \
+    --variants full,full_no_relations,semantic_only,semantic_importance \
+    --top-n "$LONGMEMEVAL_TOP_N"
 fi
 
 if [[ -n "$LONGMEMEVAL_QA_HYPOTHESES_PATH" ]]; then
@@ -146,11 +152,11 @@ if [[ -n "$LONGMEMEVAL_QA_HYPOTHESES_PATH" ]]; then
   if [[ "$LONGMEMEVAL_QA_HYPOTHESES_PATH" != /* ]]; then
     LONGMEMEVAL_QA_HYPOTHESES_PATH="$ROOT_DIR/$LONGMEMEVAL_QA_HYPOTHESES_PATH"
   fi
-  go run ./tests/eval/cmd/qaevalrun \
-    -dataset "$LONGMEMEVAL_DATASET_PATH" \
-    -hypotheses "$LONGMEMEVAL_QA_HYPOTHESES_PATH" \
-    -out "$OUT_DIR/longmemeval-qa" \
-    -judge-model "$LONGMEMEVAL_QA_JUDGE_MODEL" \
-    -judge-base-url "$LONGMEMEVAL_QA_JUDGE_BASE_URL" \
-    -judge-api-key "$LONGMEMEVAL_QA_JUDGE_API_KEY"
+  "${MEMSTATION_CMD[@]}" eval qa-eval \
+    --dataset "$LONGMEMEVAL_DATASET_PATH" \
+    --hypotheses "$LONGMEMEVAL_QA_HYPOTHESES_PATH" \
+    --out "$OUT_DIR/longmemeval-qa" \
+    --judge-model "$LONGMEMEVAL_QA_JUDGE_MODEL" \
+    --judge-base-url "$LONGMEMEVAL_QA_JUDGE_BASE_URL" \
+    --judge-api-key "$LONGMEMEVAL_QA_JUDGE_API_KEY"
 fi

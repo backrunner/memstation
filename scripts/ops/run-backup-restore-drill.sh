@@ -275,8 +275,8 @@ apply_migrations() {
   local project=$1
   local file=$2
   local migration_path
-  for migration_path in "$ROOT_DIR"/apps/server/ent/migrate/migrations/*.sql; do
-    compose_cmd "$project" "$file" exec -T postgres psql -U memstation -d memstation -v ON_ERROR_STOP=1 -f "/workspace/memstation/apps/server/ent/migrate/migrations/$(basename "$migration_path")" >/dev/null
+  for migration_path in "$ROOT_DIR"/apps/server/migrations/*.sql; do
+    compose_cmd "$project" "$file" exec -T postgres psql -U memstation -d memstation -v ON_ERROR_STOP=1 -f "/workspace/memstation/apps/server/migrations/$(basename "$migration_path")" >/dev/null
   done
 }
 

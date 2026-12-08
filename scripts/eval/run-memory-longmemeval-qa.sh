@@ -60,11 +60,17 @@ if [[ -z "$JUDGE_MODEL" || -z "$JUDGE_BASE_URL" || -z "$JUDGE_API_KEY" ]]; then
   exit 1
 fi
 
+if [[ -n "${MEMSTATION_BIN:-}" ]]; then
+  MEMSTATION_CMD=("$MEMSTATION_BIN")
+else
+  MEMSTATION_CMD=(cargo run --quiet -p memstation-cli --bin memstation --)
+fi
+
 cd "$ROOT_DIR/apps/server"
-go run ./tests/eval/cmd/qaevalrun \
-  -dataset "$DATASET_PATH" \
-  -hypotheses "$HYPOTHESES_PATH" \
-  -out "$OUT_DIR" \
-  -judge-model "$JUDGE_MODEL" \
-  -judge-base-url "$JUDGE_BASE_URL" \
-  -judge-api-key "$JUDGE_API_KEY"
+"${MEMSTATION_CMD[@]}" eval qa-eval \
+  --dataset "$DATASET_PATH" \
+  --hypotheses "$HYPOTHESES_PATH" \
+  --out "$OUT_DIR" \
+  --judge-model "$JUDGE_MODEL" \
+  --judge-base-url "$JUDGE_BASE_URL" \
+  --judge-api-key "$JUDGE_API_KEY"

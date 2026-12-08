@@ -57,15 +57,21 @@ if [[ "$EMBEDDING_MODE" == "provider" ]]; then
   fi
 fi
 
+if [[ -n "${MEMSTATION_BIN:-}" ]]; then
+  MEMSTATION_CMD=("$MEMSTATION_BIN")
+else
+  MEMSTATION_CMD=(cargo run --quiet -p memstation-cli --bin memstation --)
+fi
+
 cd "$ROOT_DIR/apps/server"
-go run ./tests/eval/cmd/evalrun \
-  -format longmemeval \
-  -dataset "$DATASET_PATH" \
-  -out "$OUT_DIR" \
-  -embedding-mode "$EMBEDDING_MODE" \
-  -embedding-model "$EMBEDDING_MODEL" \
-  -embedding-base-url "$EMBEDDING_BASE_URL" \
-  -embedding-api-key "$EMBEDDING_API_KEY" \
-  -longmemeval-granularity "$LONGMEMEVAL_GRANULARITY" \
-  -variants full,full_no_relations,semantic_only,semantic_importance \
-  -top-n "$LONGMEMEVAL_TOP_N"
+"${MEMSTATION_CMD[@]}" eval run \
+  --format longmemeval \
+  --dataset "$DATASET_PATH" \
+  --out "$OUT_DIR" \
+  --embedding-mode "$EMBEDDING_MODE" \
+  --embedding-model "$EMBEDDING_MODEL" \
+  --embedding-base-url "$EMBEDDING_BASE_URL" \
+  --embedding-api-key "$EMBEDDING_API_KEY" \
+  --longmemeval-granularity "$LONGMEMEVAL_GRANULARITY" \
+  --variants full,full_no_relations,semantic_only,semantic_importance \
+  --top-n "$LONGMEMEVAL_TOP_N"

@@ -17,11 +17,11 @@
   "customizations": {
     "vscode": {
       "settings": {
-        "go.useLanguageServer": true,
+        "rust-analyzer.linkedProjects": ["apps/server/Cargo.toml"],
         "typescript.tsdk": "apps/manager/node_modules/typescript/lib"
       },
       "extensions": [
-        "golang.go",
+        "rust-lang.rust-analyzer",
         "svelte.svelte-vscode",
         "ms-azuretools.vscode-docker",
         "esbenp.prettier-vscode"
