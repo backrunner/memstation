@@ -1,0 +1,107 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core/memstation-domain",
+    "crates/core/memstation-config",
+    "crates/core/memstation-service",
+    "crates/storage/memstation-cache",
+    "crates/storage/memstation-store",
+    "crates/inference/memstation-provider",
+    "crates/inference/memstation-metal",
+    "crates/inference/memstation-extractor",
+    "crates/runtime/memstation-worker",
+    "crates/runtime/memstation-transport",
+    "crates/runtime/memstation-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# Internal workspace crates
+memstation-domain = { path = "crates/core/memstation-domain" }
+memstation-config = { path = "crates/core/memstation-config" }
+memstation-service = { path = "crates/core/memstation-service" }
+memstation-cache = { path = "crates/storage/memstation-cache" }
+memstation-store = { path = "crates/storage/memstation-store" }
+memstation-provider = { path = "crates/inference/memstation-provider" }
+memstation-metal = { path = "crates/inference/memstation-metal" }
+memstation-extractor = { path = "crates/inference/memstation-extractor" }
+memstation-worker = { path = "crates/runtime/memstation-worker" }
+memstation-transport = { path = "crates/runtime/memstation-transport" }
+
+# Async runtime & networking
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+futures = "0.3.34"
+bytes = "1.12.2"
+async-trait = "0.1.92"
+
+# HTTP / GraphQL / gRPC
+axum = { version = "0.8.9", features = ["multipart", "macros", "ws"] }
+tower = { version = "0.5.3", features = ["util", "timeout", "limit"] }
+tower-http = { version = "0.7.1", features = ["cors", "trace", "limit", "compression-gzip"] }
+tonic = { version = "0.14.9", features = ["transport", "codegen", "gzip"] }
+tonic-prost = "0.14.9"
+tonic-prost-build = "0.14.9"
+prost = "0.14.6"
+prost-types = "0.14.6"
+protoc-bin-vendored = "3.3.0"
+async-graphql = { version = "7.2.1", features = ["chrono", "uuid", "dataloader"] }
+async-graphql-axum = "7.2.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "multipart", "gzip"] }
+
+# Data stores & caching
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "macros"] }
+redis = { version = "1.8.4", features = ["tokio-comp", "connection-manager", "streams"] }
+lru = "0.19.2"
+dashmap = "6.2.1"
+parking_lot = "0.13.0"
+
+# Serialization, CLI & utilities
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+dotenvy = "0.15.7"
+uuid = { version = "1.29.3", features = ["v4", "v5", "serde"] }
+chrono = { version = "0.4.45", features = ["serde"] }
+thiserror = "2.0.21"
+anyhow = "1.0.105"
+regex = "1.13.2"
+rand = "0.10.4"
+
+# Security & crypto
+aes-gcm = "0.11.1"
+sha2 = "0.11.3"
+hmac = "0.13.0"
+subtle = "2.6.1"
+hex = "0.4.3"
+base64 = "0.23.1"
+
+# Observability
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json", "fmt"] }
+tracing-opentelemetry = "0.34.0"
+opentelemetry = { version = "0.33.1", features = ["trace"] }
+opentelemetry_sdk = { version = "0.33.1", features = ["rt-tokio", "trace"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "reqwest-client", "trace"] }
+
+# Pure-Rust Apple Silicon Metal GPU + ONNX Runtime inference
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", features = ["NSString", "NSError", "NSArray", "NSData", "NSURL", "NSAutoreleasePool"] }
+objc2-metal = "0.3.2"
+safetensors = "0.8.0"
+memmap2 = "0.9.12"
+half = { version = "2.7.1", features = ["bytemuck", "serde"] }
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig", "http"] }
+hf-hub = { version = "1.0.0", default-features = false, features = ["blocking", "rustls-tls"] }
+ndarray = "0.17.2"
+ort = { version = "2.0.0-rc.15", features = ["ndarray", "download-binaries", "copy-dylibs"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

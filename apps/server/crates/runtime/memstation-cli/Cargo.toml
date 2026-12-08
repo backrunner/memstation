@@ -1,0 +1,40 @@
+[package]
+name = "memstation-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "memstation"
+path = "src/main.rs"
+
+[dependencies]
+memstation-domain.workspace = true
+memstation-config.workspace = true
+memstation-cache.workspace = true
+memstation-store.workspace = true
+memstation-provider.workspace = true
+memstation-metal.workspace = true
+memstation-extractor.workspace = true
+memstation-service.workspace = true
+memstation-worker.workspace = true
+memstation-transport.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+clap.workspace = true
+chrono.workspace = true
+dotenvy.workspace = true
+half.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+uuid.workspace = true
