@@ -224,8 +224,9 @@ export function fetchOverview(target: MemStationTarget): Promise<DashboardOvervi
   return adminRequest(target, '/api/admin/overview');
 }
 
-export function fetchTokenStats(target: MemStationTarget): Promise<TokenStatsResponse> {
-  return adminRequest(target, '/api/admin/stats/tokens');
+export function fetchTokenStats(target: MemStationTarget, options?: { userId?: string }): Promise<TokenStatsResponse> {
+  const suffix = options?.userId?.trim() ? `?user_id=${encodeURIComponent(options.userId.trim())}` : '';
+  return adminRequest(target, `/api/admin/stats/tokens${suffix}`);
 }
 
 export async function fetchQueues(target: MemStationTarget): Promise<QueueInfo[]> {
@@ -694,6 +695,24 @@ export function fetchTaskDetail(target: MemStationTarget, queue: string, id: str
 
 export function fetchCacheStatus(target: MemStationTarget): Promise<CacheStatusPayload> {
   return adminRequest(target, '/api/admin/cache');
+}
+
+export function clearCaches(
+  target: MemStationTarget,
+  scope: 'all' | 'score_caches' | 'inference_kv' = 'all'
+): Promise<{ cleared: boolean; scope: string; cleared_scopes: string[] }> {
+  return adminRequest(target, '/api/admin/cache/clear', {
+    method: 'POST',
+    body: JSON.stringify({ scope })
+  });
+}
+
+export function flushTokenCaches(
+  target: MemStationTarget
+): Promise<{ flushed: boolean; files_written: number }> {
+  return adminRequest(target, '/api/admin/cache/flush', {
+    method: 'POST'
+  });
 }
 
 export async function requeueTask(

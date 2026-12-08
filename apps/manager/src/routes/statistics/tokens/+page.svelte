@@ -6,12 +6,12 @@
   import SelectField from '#lib/components/ui/SelectField.svelte';
   import { onMount } from 'svelte';
 
-  import { fetchConversations, fetchUsers } from '#lib/api/client.ts';
+  import { fetchConversations, fetchTokenStats, fetchUsers } from '#lib/api/client.ts';
   import EChart from '#lib/components/charts/EChart.svelte';
   import KpiCard from '#lib/components/charts/KpiCard.svelte';
   import PageHeader from '#lib/components/layout/PageHeader.svelte';
   import { selectedTarget, targetState } from '#lib/stores/targets.ts';
-  import type { ConversationListItem, UserSummary } from '#lib/types.ts';
+  import type { ConversationListItem, TokenStatsItem, UserSummary } from '#lib/types.ts';
 
   const rangeItems = [
     { value: '7', label: 'Last 7 days' },
@@ -21,9 +21,11 @@
 
   let loading = true;
   let error = '';
+  let statsWarning = '';
   let lastLoadKey = '';
   let users: UserSummary[] = [];
   let conversationsByUser: Record<string, ConversationListItem[]> = {};
+  let tokenStatsByUser: Record<string, TokenStatsItem> = {};
   let range = '30';
   let selectedUserId = 'all';
   let selectedProvider = 'all';
@@ -45,15 +47,37 @@
     }
     loading = true;
     error = '';
+    statsWarning = '';
     try {
       users = await fetchUsers($selectedTarget);
+      const statsErrors: string[] = [];
       const entries = await Promise.all(
-        users.map(async (user) => ({
-          userId: user.user_id,
-          conversations: await fetchConversations($selectedTarget, { userId: user.user_id, limit: 60 })
-        }))
+        users.map(async (user) => {
+          const [conversations, statsRes] = await Promise.all([
+            fetchConversations($selectedTarget, { userId: user.user_id, limit: 60 }),
+            fetchTokenStats($selectedTarget, { userId: user.user_id }).catch((cause) => {
+              statsErrors.push(
+                `${user.user_id}: ${cause instanceof Error ? cause.message : 'failed to load token totals'}`
+              );
+              return { items: [] };
+            })
+          ]);
+          return {
+            userId: user.user_id,
+            conversations,
+            stats: statsRes.items[0] ?? null
+          };
+        })
       );
+      if (statsErrors.length > 0) {
+        statsWarning = `Prompt cache totals unavailable for ${statsErrors.length} user(s): ${statsErrors[0]}`;
+      }
       conversationsByUser = Object.fromEntries(entries.map((entry) => [entry.userId, entry.conversations]));
+      tokenStatsByUser = Object.fromEntries(
+        entries
+          .filter((entry): entry is typeof entry & { stats: TokenStatsItem } => entry.stats !== null)
+          .map((entry) => [entry.userId, entry.stats])
+      );
     } catch (cause) {
       error = cause instanceof Error ? cause.message : 'Failed to load token statistics';
     } finally {
@@ -89,6 +113,17 @@
   $: averageTokens = filteredConversations.length > 0 ? Math.round(totalTokens / filteredConversations.length) : 0;
   $: activeUsers = new Set(filteredConversations.map((item) => item.user_id)).size;
   $: topConversations = [...filteredConversations].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 8);
+
+  $: scopedTokenStats = selectedUserId === 'all'
+    ? Object.values(tokenStatsByUser)
+    : (tokenStatsByUser[selectedUserId] ? [tokenStatsByUser[selectedUserId]] : []);
+  $: lifetimeInputTokens = scopedTokenStats.reduce((sum, item) => sum + (item.input_tokens ?? 0), 0);
+  $: lifetimeOutputTokens = scopedTokenStats.reduce((sum, item) => sum + (item.output_tokens ?? 0), 0);
+  $: lifetimeTotalTokens = scopedTokenStats.reduce((sum, item) => sum + (item.total_tokens ?? 0), 0);
+  $: cachedInputTokens = scopedTokenStats.reduce((sum, item) => sum + (item.cached_input_tokens ?? 0), 0);
+  $: cacheCreationTokens = scopedTokenStats.reduce((sum, item) => sum + (item.cache_creation_tokens ?? 0), 0);
+  $: promptCacheDenom = Math.max(lifetimeTotalTokens - lifetimeOutputTokens, lifetimeInputTokens, cachedInputTokens);
+  $: promptCacheHitRate = promptCacheDenom > 0 ? Math.min(1, cachedInputTokens / promptCacheDenom) : 0;
 
   $: trendBuckets = buildTrend(filteredConversations, Number(range));
   $: trendOption = {
@@ -191,10 +226,13 @@
   {#if !$targetState.session.authenticated}
     <div class="notice-card">Connect this target to inspect token statistics.</div>
   {:else if error}
-    <div class="error-state">{error}</div>
+    <div class="error-state" role="alert">{error}</div>
   {:else if loading}
     <div class="notice-card">Loading token analytics…</div>
   {:else}
+    {#if statsWarning}
+      <div class="error-state" role="alert">{statsWarning}</div>
+    {/if}
     <section class="filter-bar">
       <div class="filters three-up">
         <SelectField label="Time range" bind:value={range} items={rangeItems} />
@@ -208,6 +246,24 @@
       <KpiCard label="Conversations" value={String(filteredConversations.length)} />
       <KpiCard label="Active users" value={String(activeUsers)} />
       <KpiCard label="Avg tokens / session" value={averageTokens.toLocaleString()} />
+    </div>
+
+    <div class="kpi-grid">
+      <KpiCard
+        label="Lifetime prompt cache hit rate"
+        value={`${(promptCacheHitRate * 100).toFixed(1)}%`}
+        meta={promptCacheDenom > 0 ? `${cachedInputTokens.toLocaleString()} / ${promptCacheDenom.toLocaleString()} all-time prompt tokens (ignores date/provider filter)` : 'No prompt usage yet (all-time user total)'}
+      />
+      <KpiCard
+        label="Lifetime cached input tokens"
+        value={cachedInputTokens.toLocaleString()}
+        meta="All-time upstream prompt cache reads"
+      />
+      <KpiCard
+        label="Lifetime cache write tokens"
+        value={cacheCreationTokens.toLocaleString()}
+        meta="All-time upstream cache creation writes"
+      />
     </div>
 
     <div class="grid-2">
@@ -233,29 +289,30 @@
     <section class="card is-flush">
       <div class="card-header">
         <div class="page-header-meta">
-          <h2 class="section-title">Top conversations by tokens</h2>
+          <h2 id="top-conversations-heading" class="section-title">Top conversations by tokens</h2>
         </div>
       </div>
-      <div class="table-scroll">
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <div class="table-scroll" tabindex="0" role="region" aria-labelledby="top-conversations-heading">
         <table class="data-table">
           <thead>
             <tr>
-              <th>Conversation</th>
-              <th>User</th>
-              <th>Provider</th>
-              <th>Tokens</th>
-              <th>Updated</th>
+              <th scope="col">Conversation</th>
+              <th scope="col">User</th>
+              <th scope="col">Provider</th>
+              <th scope="col">Tokens</th>
+              <th scope="col">Updated</th>
             </tr>
           </thead>
           <tbody>
             {#each topConversations as item}
               <tr>
-                <td>
+                <th scope="row">
                   <a href={workspaceLink($selectedTarget?.id, 'conversations', {owner:item.user_id, record:item.conversation_id})}>
                     <strong class="mono">{item.conversation_id}</strong>
                   </a>
                   <MetadataRow items={[item.protocol, item.mode]} />
-                </td>
+                </th>
                 <td class="mono">{item.user_id}</td>
                 <td class="mono">{item.provider}</td>
                 <td class="mono">{item.total_tokens.toLocaleString()}</td>

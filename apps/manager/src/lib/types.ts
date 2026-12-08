@@ -25,9 +25,13 @@ export interface UsageRecord {
   input_tokens?: number;
   output_tokens?: number;
   total_tokens?: number;
+  cached_input_tokens?: number;
+  cache_creation_tokens?: number;
   inputTokens?: number;
   outputTokens?: number;
   totalTokens?: number;
+  cachedInputTokens?: number;
+  cacheCreationTokens?: number;
 }
 
 export interface ToolCall {
@@ -442,13 +446,18 @@ export interface DashboardOverview {
   models?: Array<Record<string, unknown>>;
 }
 
+export interface TokenStatsItem {
+  user_id: string;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cached_input_tokens?: number;
+  cache_creation_tokens?: number;
+  cache_hit_rate?: number;
+}
+
 export interface TokenStatsResponse {
-  items: Array<{
-    user_id: string;
-    input_tokens: number;
-    output_tokens: number;
-    total_tokens: number;
-  }>;
+  items: TokenStatsItem[];
 }
 
 export interface HealthPayload {
@@ -589,6 +598,8 @@ export interface UserDetailPayload {
     input_tokens: number;
     output_tokens: number;
     total_tokens: number;
+    cached_input_tokens?: number;
+    cache_creation_tokens?: number;
   };
   stats: {
     api_key_count: number;
@@ -651,6 +662,72 @@ export interface QueueTaskDetailPayload {
   queue_info?: QueueInfo;
 }
 
+export interface DocKvStoreStats {
+  ram_hits: number;
+  disk_hits: number;
+  misses: number;
+  disk_writes: number;
+  disk_evictions: number;
+  ram_entries: number;
+  ram_bytes: number;
+  disk_entries: number;
+  disk_bytes: number;
+}
+
+export interface RerankerKvStats {
+  model_id: string;
+  profile: string;
+  kernel: string;
+  doc_first: boolean;
+  prefix_cache_enabled: boolean;
+  static_kv_bytes: number;
+  query_kv_entries: number;
+  query_kv_bytes: number;
+  query_kv_hits: number;
+  query_kv_misses: number;
+  token_cache_entries: number;
+  token_cache_capacity: number;
+  token_cache_hits: number;
+  token_cache_misses: number;
+  doc_kv?: DocKvStoreStats | null;
+}
+
+export interface EmbeddingKvStats {
+  model_id: string;
+  profile: string;
+  kernel: string;
+  static_query_kv_active: boolean;
+  static_query_prefix_len: number;
+  static_query_kv_bytes: number;
+  token_cache_entries: number;
+  token_cache_capacity: number;
+  token_cache_hits: number;
+  token_cache_misses: number;
+}
+
+export interface InferenceKvCacheStatus {
+  enabled: boolean;
+  backend?: string | null;
+  state: string;
+  device: string;
+  cache_dir?: string | null;
+  llama_kv_cache_type?: string | null;
+  llama_cache_ram_mb?: number | null;
+  rerankers: RerankerKvStats[];
+  embedding?: EmbeddingKvStats | null;
+}
+
+export interface ServiceCacheStats {
+  l1_entries: number;
+  l1_capacity: number;
+  l1_ttl_seconds: number;
+  l2_enabled: boolean;
+  l1_hits: number;
+  l2_hits: number;
+  misses: number;
+  hit_rate: number;
+}
+
 export interface CacheStatusPayload {
   l1: {
     enabled: boolean;
@@ -667,6 +744,9 @@ export interface CacheStatusPayload {
     channel: string;
     delivery: string;
   };
+  inference_kv?: InferenceKvCacheStatus;
+  rerank_score_cache?: ServiceCacheStats;
+  embedding_cache?: ServiceCacheStats;
   notes: string[];
   health?: {
     status: string;
