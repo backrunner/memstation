@@ -150,7 +150,8 @@ fn scoring_contract_relevance_v1_vs_hybrid_v2_zero_stale_importance_time() {
         ..Default::default()
     };
 
-    // hybrid_v2: max(direct, entity, relation) clamped to [0, 1]
+    // hybrid_v2: complementary dense+sparse direct signal (`0.7 + (1-0.7)*0.4*0.50 = 0.760`),
+    // then max(direct, entity, relation) clamped to [0, 1]
     let c_hybrid: ScoreComponents = score_document_at(
         &doc,
         0.4,
@@ -165,7 +166,7 @@ fn scoring_contract_relevance_v1_vs_hybrid_v2_zero_stale_importance_time() {
         SearchVariant::Full,
     );
     assert_eq!(c_hybrid.score_policy, "hybrid_v2");
-    assert!((c_hybrid.direct_score - 0.7).abs() < 1e-9);
+    assert!((c_hybrid.direct_score - 0.76).abs() < 1e-9);
     assert!((c_hybrid.semantic_score - 0.8).abs() < 1e-9);
     assert!((c_hybrid.importance_weight - 1.1).abs() < 1e-9);
     assert!((c_hybrid.time_decay - 1.0).abs() < 1e-9);
@@ -1418,4 +1419,45 @@ async fn rerank_service_local_metal_unloaded_returns_clean_error_and_prepare_que
         })
         .await;
     assert!(matches!(res, Err(DomainError::Unavailable(_))));
+}
+
+#[test]
+fn rrf_fusion_consensus_and_structured_fact_rerank_text() {
+    use memstation_service::memory::{
+        combine_direct_signal, fuse_channel_ranks_rrf, rerank_document_text,
+    };
+
+    // Single-channel scores stay untouched; dual-channel consensus strictly rewards agreement.
+    assert!((combine_direct_signal(0.8, 0.0) - 0.8).abs() < 1e-9);
+    assert!((combine_direct_signal(0.0, 0.7) - 0.7).abs() < 1e-9);
+    let agreed = combine_direct_signal(0.75, 0.75);
+    assert!(agreed > 0.75 && agreed <= 1.0);
+
+    let mut dense = HashMap::new();
+    dense.insert("distractor".into(), 0.82);
+    dense.insert("consensus".into(), 0.76);
+    let mut bm25 = HashMap::new();
+    bm25.insert("consensus".into(), 0.88);
+    bm25.insert("other".into(), 0.70);
+    let rrf = fuse_channel_ranks_rrf(&[&dense, &bm25], 60.0);
+    assert!(rrf["consensus"] > rrf["distractor"]);
+    assert!(rrf["consensus"] > rrf["other"]);
+
+    let mut meta = HashMap::new();
+    meta.insert("category".into(), json!("health"));
+    meta.insert("topics".into(), json!(["food", "allergy"]));
+    meta.insert("subject".into(), json!("Alice"));
+    meta.insert("fact_key".into(), json!("peanut_allergy"));
+    let doc = MemoryDocument {
+        memory_type: MemoryType::Fact,
+        content: "Allergic to peanuts.".into(),
+        metadata: meta,
+        ..Default::default()
+    };
+    let rendered = rerank_document_text(&doc);
+    assert!(rendered.contains("category: health"));
+    assert!(rendered.contains("topics: food, allergy"));
+    assert!(rendered.contains("subject: Alice"));
+    assert!(rendered.contains("key: peanut_allergy"));
+    assert!(rendered.ends_with("Allergic to peanuts."));
 }

@@ -5,7 +5,8 @@ use chrono::{DateTime, Utc};
 use memstation_domain::{
     DomainError, DomainResult, EntityAlias, FactLineage, KeyMemory, KeywordMatch, MemoryDocument,
     MemoryEvidence, MemoryRelation, MemoryType, RelationQuery, SearchInput, SearchResult, TimeTier,
-    classify_time_tier, derive_activity_at, fact_valid_at, metadata_bool, metadata_string,
+    classify_time_tier, derive_activity_at, extract_doc_category, extract_doc_topics,
+    fact_valid_at, metadata_bool, metadata_string, normalize_category_filter, normalize_topics,
     relation_types_for_mode, stale_penalty, time_decay, validate_relation_mode,
 };
 use serde_json::{Value, json};
@@ -14,10 +15,11 @@ use uuid::Uuid;
 
 use crate::graph_walk::walk_relations;
 use crate::lexical::{
-    build_fact_lineage, canonical_fact_lineage_group_id, ensure_fact_lineage_metadata,
-    extract_query_terms, lexical_term_weight, revision_seq_from_metadata,
+    BM25_B, BM25_K1, SearchIndexPayload, build_fact_lineage, build_key_memory_search_payload,
+    build_search_index_payload, canonical_fact_lineage_group_id, ensure_fact_lineage_metadata,
+    extract_query_term_weights, extract_query_terms, revision_seq_from_metadata,
 };
-use crate::models::{EntityNameMatch, KeyMemoryQuery, MemoryKeywordRecord};
+use crate::models::{EntityNameMatch, KeyMemoryQuery, LexicalSearchInput, MemoryKeywordRecord};
 use crate::postgres::{
     PostgresStore, decode_json, decode_json_map, get_col, map_sqlx_err, resolve_workspace,
 };
@@ -84,6 +86,108 @@ impl PostgresStore {
         .execute(&mut **tx)
         .await
         .map_err(|e| map_sqlx_err("upsert memory_nodes", e))?;
+        Ok(())
+    }
+
+    async fn upsert_search_index_tx(
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        user_id: &str,
+        workspace_id: &str,
+        partition_id: &str,
+        generation_id: &str,
+        node_id: &str,
+        node_type: &MemoryType,
+        payload: &SearchIndexPayload,
+    ) -> DomainResult<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO memory_search_docs (
+                user_id, node_id, workspace_id, partition_id, generation_id, node_type,
+                category, topics, subject, fact_key, is_superseded, doc_len, search_text, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
+            ON CONFLICT (user_id, node_id) DO UPDATE SET
+                workspace_id = EXCLUDED.workspace_id,
+                partition_id = EXCLUDED.partition_id,
+                generation_id = EXCLUDED.generation_id,
+                node_type = EXCLUDED.node_type,
+                category = EXCLUDED.category,
+                topics = EXCLUDED.topics,
+                subject = EXCLUDED.subject,
+                fact_key = EXCLUDED.fact_key,
+                is_superseded = EXCLUDED.is_superseded,
+                doc_len = EXCLUDED.doc_len,
+                search_text = EXCLUDED.search_text,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(user_id)
+        .bind(node_id)
+        .bind(workspace_id)
+        .bind(partition_id)
+        .bind(generation_id)
+        .bind(node_type.as_str())
+        .bind(&payload.category)
+        .bind(&payload.topics)
+        .bind(&payload.subject)
+        .bind(&payload.fact_key)
+        .bind(payload.is_superseded)
+        .bind(payload.doc_len as i32)
+        .bind(&payload.search_text)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| map_sqlx_err("upsert memory_search_docs", e))?;
+
+        sqlx::query("DELETE FROM memory_search_postings WHERE user_id = $1 AND node_id = $2")
+            .bind(user_id)
+            .bind(node_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| map_sqlx_err("delete stale memory_search_postings", e))?;
+
+        if !payload.postings.is_empty() {
+            let terms: Vec<String> = payload.postings.iter().map(|p| p.term.clone()).collect();
+            let tfs: Vec<i32> = payload.postings.iter().map(|p| p.tf as i32).collect();
+            let boosts: Vec<f64> = payload.postings.iter().map(|p| p.field_boost).collect();
+            sqlx::query(
+                r#"
+                INSERT INTO memory_search_postings (
+                    user_id, workspace_id, generation_id, node_type, term, node_id, tf, field_boost
+                )
+                SELECT $1, $2, $3, $4, u.term, $5, u.tf, u.field_boost
+                FROM UNNEST($6::TEXT[], $7::INTEGER[], $8::DOUBLE PRECISION[]) AS u(term, tf, field_boost)
+                ON CONFLICT (user_id, workspace_id, generation_id, term, node_id) DO UPDATE SET
+                    node_type = EXCLUDED.node_type,
+                    tf = EXCLUDED.tf,
+                    field_boost = EXCLUDED.field_boost
+                "#,
+            )
+            .bind(user_id)
+            .bind(workspace_id)
+            .bind(generation_id)
+            .bind(node_type.as_str())
+            .bind(node_id)
+            .bind(&terms)
+            .bind(&tfs)
+            .bind(&boosts)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| map_sqlx_err("insert memory_search_postings", e))?;
+        }
+        Ok(())
+    }
+
+    async fn delete_search_index_tx(
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        user_id: &str,
+        node_id: &str,
+    ) -> DomainResult<()> {
+        sqlx::query("DELETE FROM memory_search_docs WHERE user_id = $1 AND node_id = $2")
+            .bind(user_id)
+            .bind(node_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| map_sqlx_err("delete memory_search_docs", e))?;
         Ok(())
     }
 
@@ -157,6 +261,9 @@ impl PostgresStore {
                    n.importance, n.decay_factor, n.activity_at, n.time_tier,
                    f.valid_from, f.valid_to,
                    f.metadata || jsonb_build_object(
+                       'category', COALESCE(f.category, ''),
+                       'subject', COALESCE(f.subject, ''),
+                       'topics', to_jsonb(f.topics),
                        'fact_key', COALESCE(f.fact_key, ''),
                        'lineage_group_id', COALESCE(f.lineage_group_id, ''),
                        'revision_seq', f.revision_seq,
@@ -327,7 +434,8 @@ impl MemoryRepository for PostgresStore {
                 .map_err(|e| map_sqlx_err("upsert impressions", e))?;
             }
             MemoryType::Fact => {
-                let category = metadata_string(&doc.metadata, "category");
+                let category = extract_doc_category(&doc.metadata);
+                let topics = extract_doc_topics(&doc.metadata);
                 let subject = metadata_string(&doc.metadata, "subject");
                 let fact_key = metadata_string(&doc.metadata, "fact_key");
                 let lineage_group_id = metadata_string(&doc.metadata, "lineage_group_id");
@@ -347,13 +455,14 @@ impl MemoryRepository for PostgresStore {
                     r#"
                     INSERT INTO facts (
                         id, generation_id, user_id, conversation_id, node_id,
-                        category, subject, fact_key, lineage_group_id, revision_seq,
+                        category, topics, subject, fact_key, lineage_group_id, revision_seq,
                         content, confidence, is_superseded, superseded_by_id,
                         valid_from, valid_to, metadata, created_at, updated_at
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, NOW(), NOW())
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, NOW(), NOW())
                     ON CONFLICT (id) DO UPDATE SET
                         category = EXCLUDED.category,
+                        topics = EXCLUDED.topics,
                         subject = EXCLUDED.subject,
                         fact_key = EXCLUDED.fact_key,
                         lineage_group_id = EXCLUDED.lineage_group_id,
@@ -374,6 +483,7 @@ impl MemoryRepository for PostgresStore {
                 .bind(&doc.conversation_id)
                 .bind(&doc.node_id)
                 .bind(&category)
+                .bind(&topics)
                 .bind(&subject)
                 .bind(&fact_key)
                 .bind(&lineage_group_id)
@@ -543,6 +653,41 @@ impl MemoryRepository for PostgresStore {
             _ => {}
         }
 
+        // Maintain unified search projection + inverted BM25 postings atomically in the same transaction.
+        let extra_kws: Vec<String> = if doc.memory_type == MemoryType::Summary {
+            sqlx::query_scalar::<_, String>(
+                "SELECT keyword FROM memory_keywords WHERE user_id = $1 AND summary_id = $2 ORDER BY weight DESC, keyword ASC",
+            )
+            .bind(&doc.user_id)
+            .bind(&doc.id)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let search_payload = build_search_index_payload(&doc, &extra_kws);
+        let index_gen = if doc.memory_type == MemoryType::KeyMemory {
+            ""
+        } else {
+            doc.generation_id.as_str()
+        };
+        if doc.status.is_empty() || doc.status == "active" || doc.status == "current" {
+            Self::upsert_search_index_tx(
+                &mut tx,
+                &doc.user_id,
+                &workspace_id,
+                &doc.partition_id,
+                index_gen,
+                &doc.node_id,
+                &doc.memory_type,
+                &search_payload,
+            )
+            .await?;
+        } else {
+            Self::delete_search_index_tx(&mut tx, &doc.user_id, &doc.node_id).await?;
+        }
+
         tx.commit()
             .await
             .map_err(|e| map_sqlx_err("store_document commit", e))?;
@@ -675,7 +820,44 @@ impl MemoryRepository for PostgresStore {
                 "memory document {id} not found"
             )));
         }
-        self.get_document(user_id, id, kind).await
+        let updated = self.get_document(user_id, id, kind).await?;
+        let ws = resolve_workspace(&updated.user_id, &updated.workspace_id);
+        let extra_kws = if updated.memory_type == MemoryType::Summary {
+            self.list_keywords(user_id, &updated.id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|k| k.keyword)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let payload = build_search_index_payload(&updated, &extra_kws);
+        let index_gen = if updated.memory_type == MemoryType::KeyMemory {
+            ""
+        } else {
+            updated.generation_id.as_str()
+        };
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("update_document reindex begin", e))?;
+        Self::upsert_search_index_tx(
+            &mut tx,
+            &updated.user_id,
+            &ws,
+            &updated.partition_id,
+            index_gen,
+            &updated.node_id,
+            &updated.memory_type,
+            &payload,
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("update_document reindex commit", e))?;
+        Ok(updated)
     }
 
     async fn delete_document(&self, user_id: &str, id: &str, kind: MemoryType) -> DomainResult<()> {
@@ -877,14 +1059,17 @@ impl MemoryRepository for PostgresStore {
             (docs, HashMap::new())
         } else {
             let hits = self
-                .search_keyword_matches(
-                    &input.user_id,
-                    &input.workspace_id,
-                    &input.generation_id,
-                    &input.query,
-                    top_n * 4,
-                    &allowed_types,
-                )
+                .search_keyword_matches(LexicalSearchInput {
+                    user_id: input.user_id.clone(),
+                    workspace_id: input.workspace_id.clone(),
+                    partition_id: String::new(),
+                    generation_id: input.generation_id.clone(),
+                    query: input.query.clone(),
+                    limit: top_n * 4,
+                    allowed_types: allowed_types.clone(),
+                    categories: input.categories.clone(),
+                    topics: input.topics.clone(),
+                })
                 .await?;
             let node_ids: Vec<String> = hits.iter().map(|h| h.node_id.clone()).collect();
             let scores: HashMap<String, f64> =
@@ -895,10 +1080,30 @@ impl MemoryRepository for PostgresStore {
             (docs, scores)
         };
 
+        let norm_cats: Vec<String> = input
+            .categories
+            .iter()
+            .map(|c| normalize_category_filter(c))
+            .filter(|c| !c.is_empty())
+            .collect();
+        let norm_topics = normalize_topics(input.topics.iter());
+
         let mut ranked = Vec::new();
         for mut doc in docs {
             if !input.workspace_id.trim().is_empty() && doc.workspace_id != input.workspace_id {
                 continue;
+            }
+            if !norm_cats.is_empty() {
+                let doc_cat = extract_doc_category(&doc.metadata);
+                if !norm_cats.contains(&doc_cat) {
+                    continue;
+                }
+            }
+            if !norm_topics.is_empty() {
+                let doc_topics = extract_doc_topics(&doc.metadata);
+                if !doc_topics.iter().any(|t| norm_topics.contains(t)) {
+                    continue;
+                }
             }
             if !input.time_tiers.is_empty() && !input.time_tiers.contains(&doc.time_tier) {
                 continue;
@@ -958,153 +1163,283 @@ impl MemoryRepository for PostgresStore {
 
     async fn search_keyword_matches(
         &self,
-        user_id: &str,
-        workspace_id: &str,
-        generation_id: &str,
-        query: &str,
-        limit: usize,
-        allowed_types: &[MemoryType],
+        input: LexicalSearchInput,
     ) -> DomainResult<Vec<KeywordMatch>> {
-        let terms = extract_query_terms(query);
-        if terms.is_empty() {
+        let qterms = extract_query_term_weights(&input.query);
+        if qterms.is_empty() {
             return Ok(Vec::new());
         }
-        let limit = if limit == 0 { 20 } else { limit as i64 };
-        let ws = resolve_workspace(user_id, workspace_id);
+        let limit = if input.limit == 0 {
+            20
+        } else {
+            input.limit as i64
+        };
+        let ws = resolve_workspace(&input.user_id, &input.workspace_id);
+        let categories: Vec<String> = input
+            .categories
+            .iter()
+            .map(|c| normalize_category_filter(c))
+            .filter(|c| !c.is_empty())
+            .collect();
+        let topics = normalize_topics(input.topics.iter());
+        let allowed_type_strs: Vec<String> = input
+            .allowed_types
+            .iter()
+            .map(|t| t.as_str().to_string())
+            .collect();
+
+        // Inverted BM25 query over `memory_search_postings` + `memory_search_docs`.
+        // Starts from Index-Only B-tree seeks on `idx_memory_search_postings_lookup` and computes
+        // true corpus IDF & document-length normalization without scanning the 6 underlying tables.
+        let has_facet_filter = !categories.is_empty() || !topics.is_empty();
+        let candidate_cap = (limit * 8).max(250);
 
         let mut qb: QueryBuilder<Postgres> =
-            QueryBuilder::new("WITH terms(term, weight) AS (VALUES ");
+            QueryBuilder::new("WITH qterms(term, qweight) AS (VALUES ");
         {
             let mut sep = qb.separated(", ");
-            for term in &terms {
+            for (term, weight) in &qterms {
                 sep.push("(");
                 sep.push_bind_unseparated(term.clone());
                 sep.push_unseparated("::TEXT, ");
-                sep.push_bind_unseparated(lexical_term_weight(term));
+                sep.push_bind_unseparated(*weight);
                 sep.push_unseparated("::DOUBLE PRECISION)");
             }
         }
-        qb.push("), documents AS (");
-        // Summaries
         qb.push(
-            "SELECT s.node_id, s.summary AS content, 'summary'::TEXT AS kind, \
-             COALESCE((SELECT jsonb_agg(k.keyword ORDER BY k.weight DESC, k.keyword) \
-             FROM memory_keywords k WHERE k.user_id = s.user_id AND k.summary_id = s.id), '[]'::jsonb) AS keywords \
-             FROM memory_summaries s JOIN memory_nodes n ON n.user_id = s.user_id AND n.id = s.node_id \
-             WHERE s.user_id = ",
+            "), corpus AS MATERIALIZED ( \
+             SELECT GREATEST(COUNT(*), 1)::DOUBLE PRECISION AS total_docs, \
+                    GREATEST(COALESCE(AVG(d.doc_len), 1.0), 1.0)::DOUBLE PRECISION AS avg_dl \
+             FROM memory_search_docs d WHERE d.user_id = ",
         );
-        qb.push_bind(user_id);
-        qb.push(" AND n.workspace_id = ");
+        qb.push_bind(&input.user_id);
+        qb.push(" AND d.workspace_id = ");
         qb.push_bind(&ws);
-        qb.push(" AND n.access_status = 'active'");
-        if !generation_id.trim().is_empty() {
-            qb.push(" AND s.generation_id = ");
-            qb.push_bind(generation_id);
+        if !input.partition_id.trim().is_empty() {
+            qb.push(" AND (d.partition_id = ");
+            qb.push_bind(&input.partition_id);
+            qb.push(" OR d.partition_id = '')");
+        } else {
+            qb.push(" AND d.partition_id = ''");
         }
-        // Facts
-        qb.push(
-            " UNION ALL SELECT f.node_id, f.content, 'fact'::TEXT AS kind, \
-             CASE WHEN COALESCE(f.fact_key, '') = '' THEN '[]'::jsonb ELSE jsonb_build_array(f.fact_key) END AS keywords \
-             FROM facts f JOIN memory_nodes n ON n.user_id = f.user_id AND n.id = f.node_id \
-             WHERE f.user_id = ",
-        );
-        qb.push_bind(user_id);
-        qb.push(" AND n.workspace_id = ");
-        qb.push_bind(&ws);
-        qb.push(" AND n.access_status = 'active'");
-        if !generation_id.trim().is_empty() {
-            qb.push(" AND f.generation_id = ");
-            qb.push_bind(generation_id);
+        if !input.generation_id.trim().is_empty() {
+            qb.push(" AND (d.generation_id = ");
+            qb.push_bind(&input.generation_id);
+            qb.push(" OR (d.generation_id = '' AND d.node_type = 'key_memory'))");
         }
-        // Impressions
-        qb.push(
-            " UNION ALL SELECT i.node_id, i.description AS content, 'impression'::TEXT AS kind, \
-             CASE WHEN jsonb_typeof(i.metadata->'keywords') = 'array' THEN i.metadata->'keywords' ELSE '[]'::jsonb END AS keywords \
-             FROM impressions i JOIN memory_nodes n ON n.user_id = i.user_id AND n.id = i.node_id \
-             WHERE i.user_id = ",
-        );
-        qb.push_bind(user_id);
-        qb.push(" AND n.workspace_id = ");
-        qb.push_bind(&ws);
-        qb.push(" AND n.access_status = 'active'");
-        if !generation_id.trim().is_empty() {
-            qb.push(" AND i.generation_id = ");
-            qb.push_bind(generation_id);
+        if !allowed_type_strs.is_empty() {
+            qb.push(" AND d.node_type = ANY(");
+            qb.push_bind(&allowed_type_strs);
+            qb.push(")");
         }
-        // Memory items
-        qb.push(
-            " UNION ALL SELECT mi.node_id, mi.content, mi.item_type AS kind, \
-             CASE WHEN jsonb_typeof(mi.metadata->'keywords') = 'array' THEN mi.metadata->'keywords' ELSE '[]'::jsonb END AS keywords \
-             FROM memory_items mi JOIN memory_nodes n ON n.user_id = mi.user_id AND n.id = mi.node_id \
-             WHERE mi.user_id = ",
-        );
-        qb.push_bind(user_id);
-        qb.push(" AND n.workspace_id = ");
-        qb.push_bind(&ws);
-        qb.push(" AND n.access_status = 'active' AND mi.deleted_at IS NULL");
-        if !generation_id.trim().is_empty() {
-            qb.push(" AND mi.generation_id = ");
-            qb.push_bind(generation_id);
+        if !categories.is_empty() {
+            qb.push(" AND LOWER(d.category) = ANY(");
+            qb.push_bind(&categories);
+            qb.push(")");
         }
-        // Segments
-        qb.push(
-            " UNION ALL SELECT n.id AS node_id, cs.content, 'segment'::TEXT AS kind, \
-             CASE WHEN jsonb_typeof(cs.metadata->'keywords') = 'array' THEN cs.metadata->'keywords' ELSE '[]'::jsonb END AS keywords \
-             FROM conversation_segments cs JOIN memory_nodes n ON n.user_id = cs.user_id \
-             AND n.entity_id = cs.id AND n.node_type = 'segment' AND n.generation_id = cs.generation_id \
-             WHERE cs.user_id = ",
-        );
-        qb.push_bind(user_id);
-        qb.push(" AND n.workspace_id = ");
-        qb.push_bind(&ws);
-        qb.push(" AND n.access_status = 'active'");
-        if !generation_id.trim().is_empty() {
-            qb.push(" AND cs.generation_id = ");
-            qb.push_bind(generation_id);
+        if !topics.is_empty() {
+            qb.push(" AND d.topics && ");
+            qb.push_bind(&topics);
         }
-        // Key memories
-        qb.push(
-            " UNION ALL SELECT k.node_id, CONCAT(k.key, ': ', k.value) AS content, 'key_memory'::TEXT AS kind, \
-             jsonb_build_array(k.key) AS keywords \
-             FROM key_memories k JOIN memory_nodes n ON n.user_id = k.user_id AND n.id = k.node_id \
-             WHERE k.user_id = ",
-        );
-        qb.push_bind(user_id);
-        qb.push(" AND k.workspace_id = ");
-        qb.push_bind(&ws);
-        qb.push(" AND n.access_status = 'active' AND k.deleted_at IS NULL");
-        qb.push("), scored AS (SELECT d.node_id, relevance.matched::BIGINT AS matched_terms, \
-                 LEAST(0.95, 0.45 + relevance.total_weight * 0.22 + (relevance.matched - 1) * 0.04) AS score \
-                 FROM documents d CROSS JOIN LATERAL ( \
-                   SELECT SUM(hit.weight) AS total_weight, COUNT(*) AS matched FROM ( \
-                     SELECT COALESCE( \
-                       (SELECT GREATEST(0.1, 1.0 - (kw.position - 1) * 0.1) \
-                        FROM jsonb_array_elements_text(d.keywords) WITH ORDINALITY AS kw(value, position) \
-                        WHERE LOWER(BTRIM(kw.value)) = t.term ORDER BY kw.position LIMIT 1), \
-                       CASE WHEN STRPOS(LOWER(d.content), t.term) > 0 THEN t.weight END \
-                     ) AS weight FROM terms t \
-                   ) hit WHERE hit.weight IS NOT NULL \
-                 ) relevance");
 
-        if !allowed_types.is_empty() {
-            qb.push(" WHERE d.kind IN (");
-            let mut sep = qb.separated(", ");
-            for ty in allowed_types {
-                sep.push_bind(ty.as_str());
+        if !has_facet_filter {
+            // Fast two-stage path: index-only postings seek + top-K approximate candidate cap
+            // before fetching `doc_len` & `access_status` from `memory_search_docs` / `memory_nodes`.
+            qb.push(
+                "), raw_postings AS MATERIALIZED ( \
+                 SELECT p.term, p.node_id, p.tf, p.field_boost, qt.qweight \
+                 FROM qterms qt \
+                 JOIN memory_search_postings p ON p.term = qt.term \
+                 WHERE p.user_id = ",
+            );
+            qb.push_bind(&input.user_id);
+            qb.push(" AND p.workspace_id = ");
+            qb.push_bind(&ws);
+            if !input.generation_id.trim().is_empty() {
+                qb.push(" AND (p.generation_id = ");
+                qb.push_bind(&input.generation_id);
+                qb.push(" OR (p.generation_id = '' AND p.node_type = 'key_memory'))");
             }
-            sep.push_unseparated(")");
+            if !allowed_type_strs.is_empty() {
+                qb.push(" AND p.node_type = ANY(");
+                qb.push_bind(&allowed_type_strs);
+                qb.push(")");
+            }
+            qb.push(
+                "), term_df AS ( \
+                 SELECT qt.term, qt.qweight, COUNT(DISTINCT rp.node_id)::DOUBLE PRECISION AS df \
+                 FROM qterms qt \
+                 LEFT JOIN raw_postings rp ON rp.term = qt.term \
+                 GROUP BY qt.term, qt.qweight \
+                 ), term_idf AS MATERIALIZED ( \
+                 SELECT td.term, \
+                        CASE WHEN td.df <= 0 THEN \
+                          0.5 * GREATEST(0.05, LN(((GREATEST(c.total_docs, 1.0) - 0.5) / 1.5) + 1.0)) * td.qweight \
+                        ELSE \
+                          GREATEST(0.05, LN(((c.total_docs - td.df + 0.5) / (td.df + 0.5)) + 1.0)) * td.qweight \
+                        END AS idf \
+                 FROM term_df td CROSS JOIN corpus c \
+                 ), query_mass AS MATERIALIZED ( \
+                 SELECT GREATEST(COALESCE(SUM(idf), 1.0), 0.05) AS total_idf FROM term_idf \
+                 ), top_candidates AS MATERIALIZED ( \
+                 SELECT rp.node_id, \
+                        COUNT(DISTINCT rp.term)::BIGINT AS matched_terms, \
+                        SUM(ti.idf) AS matched_idf, \
+                        SUM(ti.idf * (rp.tf::DOUBLE PRECISION / (rp.tf::DOUBLE PRECISION + ",
+            );
+            qb.push_bind(BM25_K1);
+            qb.push(
+                ")) * rp.field_boost) AS approx_bm25 \
+                 FROM raw_postings rp \
+                 JOIN term_idf ti ON ti.term = rp.term \
+                 GROUP BY rp.node_id \
+                 ORDER BY approx_bm25 DESC, matched_idf DESC, rp.node_id ASC \
+                 LIMIT ",
+            );
+            qb.push_bind(candidate_cap);
+            qb.push(
+                "), scored AS MATERIALIZED ( \
+                 SELECT tc.node_id, tc.matched_terms, tc.matched_idf, \
+                        SUM( \
+                          ti.idf * ((rp.tf::DOUBLE PRECISION * (",
+            );
+            qb.push_bind(BM25_K1 + 1.0);
+            qb.push(")) / (rp.tf::DOUBLE PRECISION + ");
+            qb.push_bind(BM25_K1);
+            qb.push(" * (");
+            qb.push_bind(1.0 - BM25_B);
+            qb.push(" + ");
+            qb.push_bind(BM25_B);
+            qb.push(
+                " * (d.doc_len::DOUBLE PRECISION / c.avg_dl)))) * rp.field_boost \
+                        ) AS raw_bm25 \
+                 FROM top_candidates tc \
+                 JOIN memory_search_docs d ON d.user_id = ",
+            );
+            qb.push_bind(&input.user_id);
+            qb.push(" AND d.node_id = tc.node_id");
+            if !input.partition_id.trim().is_empty() {
+                qb.push(" AND (d.partition_id = ");
+                qb.push_bind(&input.partition_id);
+                qb.push(" OR d.partition_id = '')");
+            } else {
+                qb.push(" AND d.partition_id = ''");
+            }
+            qb.push(
+                " JOIN memory_nodes n ON n.user_id = d.user_id AND n.id = d.node_id AND n.access_status = 'active' \
+                  JOIN raw_postings rp ON rp.node_id = tc.node_id \
+                  JOIN term_idf ti ON ti.term = rp.term \
+                  CROSS JOIN corpus c \
+                  GROUP BY tc.node_id, tc.matched_terms, tc.matched_idf \
+                 ) SELECT s.node_id, \
+                          LEAST(0.99, GREATEST(0.0, \
+                            0.80 * (s.raw_bm25 / (s.raw_bm25 + GREATEST(2.8 * SQRT(qm.total_idf), 8.0))) \
+                            + 0.20 * LEAST(1.0, s.matched_idf / GREATEST(qm.total_idf, 8.0)) \
+                          )) AS score, \
+                          s.matched_terms \
+                   FROM scored s CROSS JOIN query_mass qm \
+                   WHERE s.matched_terms > 0 \
+                   ORDER BY score DESC, s.matched_terms DESC, s.node_id ASC LIMIT ",
+            );
+            qb.push_bind(limit);
+        } else {
+            // Facet-filtered path: apply category/topic pushdown directly on `memory_search_docs`
+            // so rare facet matches are never pruned before scoring.
+            qb.push(
+                "), matched_postings AS MATERIALIZED ( \
+                 SELECT p.term, p.node_id, p.tf, p.field_boost, d.doc_len, qt.qweight \
+                 FROM memory_search_postings p \
+                 JOIN qterms qt ON qt.term = p.term \
+                 JOIN memory_search_docs d ON d.user_id = p.user_id AND d.node_id = p.node_id \
+                 JOIN memory_nodes n ON n.user_id = d.user_id AND n.id = d.node_id \
+                 WHERE p.user_id = ",
+            );
+            qb.push_bind(&input.user_id);
+            qb.push(" AND p.workspace_id = ");
+            qb.push_bind(&ws);
+            qb.push(" AND n.access_status = 'active'");
+            if !input.generation_id.trim().is_empty() {
+                qb.push(" AND (p.generation_id = ");
+                qb.push_bind(&input.generation_id);
+                qb.push(" OR (p.generation_id = '' AND p.node_type = 'key_memory'))");
+            }
+            if !input.partition_id.trim().is_empty() {
+                qb.push(" AND (d.partition_id = ");
+                qb.push_bind(&input.partition_id);
+                qb.push(" OR d.partition_id = '')");
+            } else {
+                qb.push(" AND d.partition_id = ''");
+            }
+            if !allowed_type_strs.is_empty() {
+                qb.push(" AND p.node_type = ANY(");
+                qb.push_bind(&allowed_type_strs);
+                qb.push(")");
+            }
+            if !categories.is_empty() {
+                qb.push(" AND LOWER(d.category) = ANY(");
+                qb.push_bind(&categories);
+                qb.push(")");
+            }
+            if !topics.is_empty() {
+                qb.push(" AND d.topics && ");
+                qb.push_bind(&topics);
+            }
+
+            qb.push(
+                "), term_df AS ( \
+                 SELECT qt.term, qt.qweight, COUNT(DISTINCT mp.node_id)::DOUBLE PRECISION AS df \
+                 FROM qterms qt \
+                 LEFT JOIN matched_postings mp ON mp.term = qt.term \
+                 GROUP BY qt.term, qt.qweight \
+                 ), term_idf AS MATERIALIZED ( \
+                 SELECT td.term, \
+                        CASE WHEN td.df <= 0 THEN \
+                          0.5 * GREATEST(0.05, LN(((GREATEST(c.total_docs, 1.0) - 0.5) / 1.5) + 1.0)) * td.qweight \
+                        ELSE \
+                          GREATEST(0.05, LN(((c.total_docs - td.df + 0.5) / (td.df + 0.5)) + 1.0)) * td.qweight \
+                        END AS idf \
+                 FROM term_df td CROSS JOIN corpus c \
+                 ), query_mass AS MATERIALIZED ( \
+                 SELECT GREATEST(COALESCE(SUM(idf), 1.0), 0.05) AS total_idf FROM term_idf \
+                 ), scored AS MATERIALIZED ( \
+                 SELECT mp.node_id, \
+                        COUNT(DISTINCT mp.term)::BIGINT AS matched_terms, \
+                        SUM( \
+                          ti.idf * ((mp.tf::DOUBLE PRECISION * (",
+            );
+            qb.push_bind(BM25_K1 + 1.0);
+            qb.push(")) / (mp.tf::DOUBLE PRECISION + ");
+            qb.push_bind(BM25_K1);
+            qb.push(" * (");
+            qb.push_bind(1.0 - BM25_B);
+            qb.push(" + ");
+            qb.push_bind(BM25_B);
+            qb.push(
+                " * (mp.doc_len::DOUBLE PRECISION / c.avg_dl)))) * mp.field_boost \
+                        ) AS raw_bm25, \
+                        SUM(ti.idf) AS matched_idf \
+                 FROM matched_postings mp \
+                 JOIN term_idf ti ON ti.term = mp.term \
+                 CROSS JOIN corpus c \
+                 GROUP BY mp.node_id \
+                 ) SELECT s.node_id, \
+                          LEAST(0.99, GREATEST(0.0, \
+                            0.80 * (s.raw_bm25 / (s.raw_bm25 + GREATEST(2.8 * SQRT(qm.total_idf), 8.0))) \
+                            + 0.20 * LEAST(1.0, s.matched_idf / GREATEST(qm.total_idf, 8.0)) \
+                          )) AS score, \
+                          s.matched_terms \
+                   FROM scored s CROSS JOIN query_mass qm \
+                   WHERE s.matched_terms > 0 \
+                   ORDER BY score DESC, s.matched_terms DESC, s.node_id ASC LIMIT ",
+            );
+            qb.push_bind(limit);
         }
-        qb.push(
-            ") SELECT node_id, score, matched_terms FROM scored \
-             WHERE matched_terms > 0 ORDER BY score DESC, matched_terms DESC, node_id ASC LIMIT ",
-        );
-        qb.push_bind(limit);
 
         let rows = qb
             .build()
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| map_sqlx_err("search_keyword_matches", e))?;
+            .map_err(|e| map_sqlx_err("search_keyword_matches bm25", e))?;
 
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
@@ -1115,6 +1450,92 @@ impl MemoryRepository for PostgresStore {
                 matched_terms: matched.max(0) as usize,
             });
         }
+
+        // Indexed pg_trgm word-similarity fallback ONLY when exact tokenized postings produced
+        // zero hits (e.g., partial code token or typo tolerance). Uses `<%` which leverages the
+        // `gin_trgm_ops` index on `LOWER(memory_search_docs.search_text)` and handles short
+        // queries against longer structured documents without whole-document Jaccard dilution.
+        let needle = input.query.trim().to_lowercase();
+        if out.is_empty() && needle.chars().count() >= 3 {
+            let mut fuzzy_tokens: Vec<String> = needle
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|t| t.chars().count() >= 3)
+                .map(|t| t.to_string())
+                .collect();
+            fuzzy_tokens.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+            fuzzy_tokens.dedup();
+            fuzzy_tokens.truncate(6);
+            if fuzzy_tokens.is_empty() {
+                fuzzy_tokens.push(needle.clone());
+            }
+
+            let mut fqb: QueryBuilder<Postgres> =
+                QueryBuilder::new("WITH fterms(tok) AS (VALUES ");
+            {
+                let mut sep = fqb.separated(", ");
+                for tok in &fuzzy_tokens {
+                    sep.push("(");
+                    sep.push_bind_unseparated(tok.clone());
+                    sep.push_unseparated("::TEXT)");
+                }
+            }
+            fqb.push(
+                ") SELECT d.node_id, \
+                         LEAST(0.75, GREATEST(0.25, \
+                           AVG(word_similarity(ft.tok, LOWER(d.search_text)))::DOUBLE PRECISION \
+                           * LEAST(1.0, 0.70 + 0.15 * COUNT(DISTINCT ft.tok)::DOUBLE PRECISION) \
+                         )) AS score, \
+                         COUNT(DISTINCT ft.tok)::BIGINT AS matched_terms \
+                  FROM fterms ft \
+                  JOIN memory_search_docs d ON ft.tok <% LOWER(d.search_text) \
+                  JOIN memory_nodes n ON n.user_id = d.user_id AND n.id = d.node_id \
+                  WHERE d.user_id = ",
+            );
+            fqb.push_bind(&input.user_id);
+            fqb.push(" AND d.workspace_id = ");
+            fqb.push_bind(&ws);
+            fqb.push(" AND n.access_status = 'active'");
+            if !input.partition_id.trim().is_empty() {
+                fqb.push(" AND (d.partition_id = ");
+                fqb.push_bind(&input.partition_id);
+                fqb.push(" OR d.partition_id = '')");
+            } else {
+                fqb.push(" AND d.partition_id = ''");
+            }
+            if !input.generation_id.trim().is_empty() {
+                fqb.push(" AND (d.generation_id = ");
+                fqb.push_bind(&input.generation_id);
+                fqb.push(" OR (d.generation_id = '' AND d.node_type = 'key_memory'))");
+            }
+            if !allowed_type_strs.is_empty() {
+                fqb.push(" AND d.node_type = ANY(");
+                fqb.push_bind(&allowed_type_strs);
+                fqb.push(")");
+            }
+            if !categories.is_empty() {
+                fqb.push(" AND LOWER(d.category) = ANY(");
+                fqb.push_bind(&categories);
+                fqb.push(")");
+            }
+            if !topics.is_empty() {
+                fqb.push(" AND d.topics && ");
+                fqb.push_bind(&topics);
+            }
+            fqb.push(" GROUP BY d.node_id ORDER BY score DESC, matched_terms DESC, d.node_id ASC LIMIT ");
+            fqb.push_bind(limit);
+
+            if let Ok(fallback_rows) = fqb.build().fetch_all(&self.pool).await {
+                for r in fallback_rows {
+                    let matched: i64 = get_col(&r, "matched_terms")?;
+                    out.push(KeywordMatch {
+                        node_id: get_col(&r, "node_id")?,
+                        score: get_col(&r, "score")?,
+                        matched_terms: matched.max(1) as usize,
+                    });
+                }
+            }
+        }
+
         Ok(out)
     }
 
@@ -1473,12 +1894,14 @@ impl MemoryRepository for PostgresStore {
             .await
             .map_err(|e| map_sqlx_err("replace_keywords delete", e))?;
 
+        let mut kw_texts = Vec::with_capacity(keywords.len());
         for kw in keywords {
             let id = if kw.id.is_empty() {
                 Uuid::new_v4().to_string()
             } else {
                 kw.id
             };
+            kw_texts.push(kw.keyword.clone());
             sqlx::query(
                 r#"
                 INSERT INTO memory_keywords (id, user_id, summary_id, keyword, weight, created_at, updated_at)
@@ -1497,6 +1920,31 @@ impl MemoryRepository for PostgresStore {
         tx.commit()
             .await
             .map_err(|e| map_sqlx_err("replace_keywords commit", e))?;
+
+        // Re-index the owning summary node with its refreshed keywords.
+        if let Ok(summary_doc) = self.get_document(user_id, summary_id, MemoryType::Summary).await {
+            let ws = resolve_workspace(&summary_doc.user_id, &summary_doc.workspace_id);
+            let payload = build_search_index_payload(&summary_doc, &kw_texts);
+            let mut rtx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|e| map_sqlx_err("replace_keywords reindex begin", e))?;
+            Self::upsert_search_index_tx(
+                &mut rtx,
+                &summary_doc.user_id,
+                &ws,
+                &summary_doc.partition_id,
+                &summary_doc.generation_id,
+                &summary_doc.node_id,
+                &MemoryType::Summary,
+                &payload,
+            )
+            .await?;
+            rtx.commit()
+                .await
+                .map_err(|e| map_sqlx_err("replace_keywords reindex commit", e))?;
+        }
         Ok(())
     }
 
@@ -1754,6 +2202,19 @@ impl MemoryRepository for PostgresStore {
         .await
         .map_err(|e| map_sqlx_err("upsert_key_memory row", e))?;
 
+        let km_payload = build_key_memory_search_payload(&km);
+        Self::upsert_search_index_tx(
+            &mut tx,
+            &km.user_id,
+            &km.workspace_id,
+            "",
+            "",
+            &km.node_id,
+            &MemoryType::KeyMemory,
+            &km_payload,
+        )
+        .await?;
+
         tx.commit()
             .await
             .map_err(|e| map_sqlx_err("upsert_key_memory commit", e))?;
@@ -1767,15 +2228,28 @@ impl MemoryRepository for PostgresStore {
         key: &str,
     ) -> DomainResult<()> {
         let ws = resolve_workspace(user_id, workspace_id);
-        sqlx::query(
-            "UPDATE key_memories SET deleted_at = NOW(), updated_at = NOW() WHERE user_id = $1 AND workspace_id = $2 AND key = $3 AND deleted_at IS NULL",
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("delete_key_memory begin", e))?;
+        let node_ids: Vec<String> = sqlx::query_scalar(
+            "UPDATE key_memories SET deleted_at = NOW(), updated_at = NOW() \
+             WHERE user_id = $1 AND workspace_id = $2 AND key = $3 AND deleted_at IS NULL \
+             RETURNING node_id",
         )
         .bind(user_id)
         .bind(&ws)
         .bind(key)
-        .execute(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|e| map_sqlx_err("delete_key_memory", e))?;
+        for node_id in node_ids {
+            Self::delete_search_index_tx(&mut tx, user_id, &node_id).await?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("delete_key_memory commit", e))?;
         Ok(())
     }
 

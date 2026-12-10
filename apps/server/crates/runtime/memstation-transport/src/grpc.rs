@@ -1439,6 +1439,8 @@ impl MemoryService for MemoryGrpc {
                 relation_mode: req.relation_mode,
                 entity_scope: req.entity_scope,
                 subject_actor_ids: req.subject_actor_ids,
+                categories: req.categories,
+                topics: req.topics,
             })
             .await
             .map_err(map_domain_status)?;

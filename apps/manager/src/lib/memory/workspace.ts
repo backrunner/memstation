@@ -55,7 +55,7 @@ export function searchMemories(
   query: string,
   topN = 10,
   userId?: string,
-  options?: { dateFrom?: string; dateTo?: string; timeTiers?: string[]; asOf?: string; knownAt?: string; relationMode?: string; entityScope?: string }
+  options?: { dateFrom?: string; dateTo?: string; timeTiers?: string[]; asOf?: string; knownAt?: string; relationMode?: string; entityScope?: string; categories?: string[]; topics?: string[] }
 ): Promise<SearchMemoriesResult> {
   return searchAdminMemories(target, {
     query,
@@ -67,6 +67,8 @@ export function searchMemories(
     entityScope: options?.entityScope,
     dateFrom: options?.dateFrom,
     dateTo: options?.dateTo,
-    timeTiers: options?.timeTiers
+    timeTiers: options?.timeTiers,
+    categories: options?.categories,
+    topics: options?.topics
   });
 }

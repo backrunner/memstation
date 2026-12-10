@@ -89,7 +89,8 @@ impl ProviderAdapter for ScriptedChatAdapter {
                             arguments: json!({
                                 "key": "recent_conversation",
                                 "value": "Discussed Rust service migration",
-                                "category": "context"
+                                "category": "work",
+                                "topics": ["deployment", "testing"]
                             }),
                         },
                         ToolCall {

@@ -1417,6 +1417,8 @@ impl QueryRoot {
         #[graphql(name = "knownAt")] known_at: Option<String>,
         #[graphql(name = "relationMode")] relation_mode: Option<String>,
         #[graphql(name = "entityScope")] entity_scope: Option<String>,
+        categories: Option<Vec<String>>,
+        topics: Option<Vec<String>>,
     ) -> GqlResult<GqlSearchMemoriesResult> {
         let state = app_state(ctx)?;
         let uid = current_user_id(ctx);
@@ -1436,6 +1438,8 @@ impl QueryRoot {
                 known_at: known_at_dt,
                 relation_mode: rel,
                 entity_scope: entity_scope.unwrap_or_default(),
+                categories: categories.unwrap_or_default(),
+                topics: topics.unwrap_or_default(),
                 ..Default::default()
             })
             .await

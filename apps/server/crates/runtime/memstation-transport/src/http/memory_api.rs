@@ -119,6 +119,10 @@ pub struct MemorySearchRequest {
     pub date_to: String,
     #[serde(default)]
     pub min_score: f64,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub topics: Vec<String>,
 }
 
 /// `POST /api/v1/memory/search`
@@ -168,6 +172,8 @@ pub async fn memory_search_handler(
             relation_mode: body.relation_mode,
             entity_scope: body.entity_scope,
             subject_actor_ids: body.subject_actor_ids,
+            categories: body.categories,
+            topics: body.topics,
         })
         .await
         .map_err(map_lifecycle_error)?;

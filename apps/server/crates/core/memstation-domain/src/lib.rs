@@ -99,4 +99,34 @@ mod tests {
         assert_eq!(decoded.name, "recall_memory");
         assert_eq!(decoded.output, serde_json::json!({"ok": true}));
     }
+
+    #[test]
+    fn controlled_fact_facets_topics_and_indexed_text_work_cleanly() {
+        assert_eq!(parse_fact_category("  Health "), Some("health"));
+        assert_eq!(parse_fact_category("WORK"), Some("work"));
+        assert_eq!(parse_fact_category("unknown_facet"), None);
+
+        let topics = normalize_topics(["Food", "peanut allergy", "food", "Kyoto/Trip"]);
+        assert_eq!(topics, vec!["food", "peanut_allergy", "kyoto_trip"]);
+
+        let mut meta = std::collections::HashMap::new();
+        meta.insert("category".into(), serde_json::json!("health"));
+        meta.insert("topics".into(), serde_json::json!(["food", "allergy"]));
+        meta.insert("subject".into(), serde_json::json!("Alice"));
+        meta.insert("fact_key".into(), serde_json::json!("peanut_allergy"));
+        let doc = MemoryDocument {
+            id: "f1".into(),
+            node_id: "node:fact:f1".into(),
+            memory_type: MemoryType::Fact,
+            content: "Severely allergic to peanuts.".into(),
+            metadata: meta,
+            ..Default::default()
+        };
+        let indexed = indexed_document_text(&doc);
+        assert!(indexed.contains("category: health"));
+        assert!(indexed.contains("topics: food, allergy"));
+        assert!(indexed.contains("subject: Alice"));
+        assert!(indexed.contains("key: peanut_allergy"));
+        assert!(indexed.ends_with("Severely allergic to peanuts."));
+    }
 }

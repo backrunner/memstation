@@ -26,6 +26,7 @@ pub use reranking::{
     rerank_eligible, validate_and_sort_rerank_results,
 };
 pub use scoring::{
-    ScoreComponents, SearchVariant, balance_seed_channels, combine_direct_signal, score_document_at,
+    ScoreComponents, SearchVariant, balance_seed_channels, combine_direct_signal,
+    fuse_channel_ranks_rrf, score_document_at,
 };
 pub use service::MemoryService;

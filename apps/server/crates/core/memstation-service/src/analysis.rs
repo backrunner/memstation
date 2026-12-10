@@ -9,8 +9,8 @@ use memstation_domain::{
     ConversationRecord, DomainError, DomainResult, MEMORY_RELATION_DEPENDS_ON,
     MEMORY_RELATION_MENTIONS_ENTITY, MEMORY_RELATION_PRODUCED_ARTIFACT,
     MEMORY_RELATION_RESULTED_IN, MEMORY_RELATION_SUPPORTS, MEMORY_RELATION_USED_TOOL,
-    MemoryDocument, MemoryRelation, MemoryType, MessageRole, metadata_string,
-    personal_workspace_id,
+    MemoryDocument, MemoryRelation, MemoryType, MessageRole, metadata_string, normalize_topics,
+    parse_fact_category, personal_workspace_id,
 };
 use memstation_store::lexical::{canonical_fact_lineage_group_id, ensure_fact_lineage_metadata};
 use serde::{Deserialize, Serialize};
@@ -24,9 +24,9 @@ const MAX_ANALYSIS_BATCH_BYTES: usize = 32 * 1024;
 
 const SUMMARY_INSTRUCTION: &str = "Summarize the conversation sources into a concise JSON object with fields: summary (string), topic_label (string), keywords (array of strings), importance (number in [0.5, 2.0]), decay_factor (number in [0.5, 3.0]). Use only facts present in the sources. Respond with JSON only.";
 
-const ANALYSIS_INSTRUCTION: &str = "Extract structured long-term memories from the conversation sources. Return a single JSON object with fields: facts (array), impression (object or null), items (array), episodes (array), relations (array). Every fact, impression, item, and episode MUST cite verbatim quotes from primary user or tool sources in evidence_source_ids (never assistant or system messages). Only supersede existing fact IDs that match the exact same key and subject. Respond with JSON only.";
+const ANALYSIS_INSTRUCTION: &str = "Extract structured atomic long-term memories from the conversation sources. Return a single JSON object with fields: facts (array), impression (object or null), items (array), episodes (array), relations (array). Keep each fact strictly atomic (one focused proposition per fact; never bundle unrelated attributes into one fact). Each fact MUST set category to one of [identity, preference, relationship, work, health, schedule, location, travel, skill, finance, opinion, event, general] and MAY include topics (array of up to 6 concise lowercase topic tags covering cross-cutting themes). Every fact, impression, item, and episode MUST cite verbatim quotes from primary user or tool sources in evidence_source_ids (never assistant or system messages). Only supersede existing fact IDs that match the exact same key and subject. Respond with JSON only.";
 
-const EXTRACTION_CORRECTION_HINT: &str = "Use only exact source IDs and verbatim spans from this batch's user or tool messages; assistant and system messages cannot support facts. Supply all required scores in their stated ranges (importance in [0.5, 2.0], decay_factor in [0.5, 3.0], confidence in [0.0, 1.0]). Optional valid_from/valid_to must be RFC3339 timestamps with valid_to > valid_from. Supersede only exact matching existing fact IDs.";
+const EXTRACTION_CORRECTION_HINT: &str = "Use only exact source IDs and verbatim spans from this batch's user or tool messages; assistant and system messages cannot support facts. Supply all required scores in their stated ranges (importance in [0.5, 2.0], decay_factor in [0.5, 3.0], confidence in [0.0, 1.0]). Set each fact's category to one of [identity, preference, relationship, work, health, schedule, location, travel, skill, finance, opinion, event, general] and keep optional topics to concise lowercase strings. Optional valid_from/valid_to must be RFC3339 timestamps with valid_to > valid_from. Supersede only exact matching existing fact IDs.";
 
 const SCORE_INSTRUCTION: &str = "Score the long-term memory durability and significance. Return one JSON object with fields: importance (number in [0.5, 2.0]) and decay_factor (number in [0.5, 3.0]). Respond with JSON only.";
 
@@ -88,7 +88,7 @@ pub struct ExtractedItem {
     pub quotes: Vec<QuoteRef>,
 }
 
-/// Extracted durable fact with optional bi-temporal validity and supersession links.
+/// Extracted durable fact with optional bi-temporal validity, multi-label topics, and supersession links.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtractedFact {
@@ -96,6 +96,8 @@ pub struct ExtractedFact {
     pub item: ExtractedItem,
     pub key: String,
     pub category: String,
+    #[serde(default)]
+    pub topics: Vec<String>,
     #[serde(default)]
     pub supersedes: Vec<String>,
     #[serde(default)]
@@ -544,9 +546,16 @@ fn apply_extraction_batch(
     }
 
     for fact in &extracted.facts {
-        if !valid_key(&fact.key) || !valid_text(&fact.category, 80) {
+        let Some(canonical_category) = parse_fact_category(&fact.category) else {
+            return Err(DomainError::Validation(format!(
+                "invalid LLM fact category {:?}: must be one of the canonical fact facets",
+                fact.category
+            )));
+        };
+        if !valid_key(&fact.key) {
             return Err(DomainError::Validation("invalid LLM fact identity".into()));
         }
+        let topics = normalize_topics(fact.topics.iter());
         let mut doc = document_from_item(
             &fact.item,
             MemoryType::Fact,
@@ -556,8 +565,13 @@ fn apply_extraction_batch(
             conversation_id,
             batch,
         )?;
-        doc.metadata
-            .insert("category".into(), Value::String(fact.category.clone()));
+        doc.metadata.insert(
+            "category".into(),
+            Value::String(canonical_category.to_string()),
+        );
+        if !topics.is_empty() {
+            doc.metadata.insert("topics".into(), json!(topics));
+        }
         doc.metadata
             .insert("fact_key".into(), Value::String(fact.key.clone()));
         doc.metadata

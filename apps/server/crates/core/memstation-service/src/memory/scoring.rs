@@ -84,10 +84,49 @@ pub struct ScoreComponents {
     pub effective_score: f64,
 }
 
-/// Combines direct dense vector and lexical keyword signals into a bounded `[0.0, 1.0]` score.
+/// Combines direct dense vector and lexical BM25 signals into a bounded `[0.0, 1.0]` score.
+///
+/// - When only one channel fires, preserves that channel's exact bounded score.
+/// - When both dense and sparse channels agree on a candidate, applies bounded complementary
+///   consensus (`primary + (1 - primary) * secondary * 0.50`) so multi-channel corroborated
+///   evidence outranks single-channel ties without inflating raw single-channel scores.
 #[inline]
 pub fn combine_direct_signal(base: f64, keyword: f64) -> f64 {
-    base.max(keyword).clamp(0.0, 1.0)
+    let b = base.clamp(0.0, 1.0);
+    let k = keyword.clamp(0.0, 1.0);
+    let primary = b.max(k);
+    let secondary = b.min(k);
+    if secondary <= 0.0 {
+        primary
+    } else {
+        (primary + (1.0 - primary) * secondary * 0.50).clamp(0.0, 1.0)
+    }
+}
+
+/// Computes scale-invariant Reciprocal Rank Fusion (RRF) across independent retrieval channels
+/// (`dense`, `bm25`, `entity`) for pre-graph seed ordering and rerank pool admission.
+pub fn fuse_channel_ranks_rrf(
+    channels: &[&HashMap<String, f64>],
+    rrf_k: f64,
+) -> HashMap<String, f64> {
+    let k = rrf_k.max(1.0);
+    let mut fused: HashMap<String, f64> = HashMap::new();
+    for channel in channels {
+        if channel.is_empty() {
+            continue;
+        }
+        let mut ranked: Vec<(&String, f64)> = channel
+            .iter()
+            .filter(|&(_, &s)| s > 0.0 && s.is_finite())
+            .map(|(id, &s)| (id, s))
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        for (idx, (id, _)) in ranked.into_iter().enumerate() {
+            let rank = (idx + 1) as f64;
+            *fused.entry(id.clone()).or_insert(0.0) += 1.0 / (k + rank);
+        }
+    }
+    fused
 }
 
 /// Computes exact MemStation scoring components at timestamp `now`.

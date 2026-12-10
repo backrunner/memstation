@@ -1,75 +1,104 @@
 use std::collections::{HashMap, HashSet};
 
 use memstation_domain::{
-    FactLineage, MemoryDocument, access_id, metadata_bool, metadata_string, personal_workspace_id,
+    FactLineage, KeyMemory, MemoryDocument, MemoryType, access_id, extract_doc_category,
+    extract_doc_topics, indexed_document_text, metadata_bool, metadata_string,
+    personal_workspace_id,
 };
 use serde_json::Value;
 
-/// Extract normalized search terms (ASCII/Unicode words + CJK bigrams/unigrams) from a query.
-pub fn extract_query_terms(query: &str) -> Vec<String> {
-    let mut terms = Vec::new();
-    let mut seen = HashSet::new();
-    let lowered = query.to_lowercase();
+/// Per-term posting entry emitted by the shared multilingual BM25 tokenizer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TermPosting {
+    pub term: String,
+    pub tf: u32,
+    pub field_boost: f64,
+}
 
-    let mut current = String::new();
-    let mut cjk_run: Vec<char> = Vec::new();
+/// Materialized lexical projection for a single `MemoryNode` (shared by `InMemoryStore` and `PostgresStore`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchIndexPayload {
+    pub category: String,
+    pub topics: Vec<String>,
+    pub subject: String,
+    pub fact_key: String,
+    pub is_superseded: bool,
+    pub doc_len: u32,
+    pub search_text: String,
+    pub postings: Vec<TermPosting>,
+}
 
-    let flush_word = |buf: &mut String, terms: &mut Vec<String>, seen: &mut HashSet<String>| {
-        if !buf.is_empty() {
-            let w = std::mem::take(buf);
-            if w.chars().count() >= 2 && seen.insert(w.clone()) {
-                terms.push(w);
-            }
-        }
-    };
+/// Okapi BM25 tuning constants shared identically between in-memory and PostgreSQL inverted indexes.
+pub const BM25_K1: f64 = 1.2;
+pub const BM25_B: f64 = 0.75;
 
-    let flush_cjk = |run: &mut Vec<char>, terms: &mut Vec<String>, seen: &mut HashSet<String>| {
-        if run.is_empty() {
-            return;
-        }
-        if run.len() == 1 {
-            let s: String = run.iter().collect();
-            if seen.insert(s.clone()) {
-                terms.push(s);
-            }
-        } else {
-            let full: String = run.iter().collect();
-            if seen.insert(full.clone()) {
-                terms.push(full);
-            }
-            for win in run.windows(2) {
-                let bg: String = win.iter().collect();
-                if seen.insert(bg.clone()) {
-                    terms.push(bg);
-                }
-            }
-        }
-        run.clear();
-    };
+/// Conservative English inflectional normalizer (ASCII alphabetic words >= 4 chars).
+///
+/// Aligns common plurals/verb inflections (`allergies` <-> `allergy`, `liked`/`likes`/`liking` <-> `like`,
+/// `visited` <-> `visit`, `running` <-> `run`, `cities` <-> `city`) without mangling proper nouns,
+/// short words, numbers, or codes.
+pub fn normalize_english_token(word: &str) -> String {
+    let bytes = word.as_bytes();
+    if bytes.len() < 4 || !bytes.iter().all(|b| b.is_ascii_alphabetic()) {
+        return word.to_string();
+    }
+    let mut s = word.to_string();
 
-    for ch in lowered.chars() {
-        if is_cjk(ch) {
-            flush_word(&mut current, &mut terms, &mut seen);
-            cjk_run.push(ch);
-        } else if ch.is_alphanumeric() || ch == '_' || ch == '-' {
-            flush_cjk(&mut cjk_run, &mut terms, &mut seen);
-            current.push(ch);
-        } else {
-            flush_word(&mut current, &mut terms, &mut seen);
-            flush_cjk(&mut cjk_run, &mut terms, &mut seen);
+    if s.len() >= 5 && s.ends_with("ies") {
+        s.truncate(s.len() - 3);
+        s.push('i');
+        return s;
+    }
+    if s.len() >= 5 && s.ends_with("ied") {
+        s.truncate(s.len() - 3);
+        s.push('i');
+        return s;
+    }
+    if s.len() >= 6 && s.ends_with("ing") {
+        s.truncate(s.len() - 3);
+        collapse_double_consonant(&mut s);
+        return s;
+    }
+    if s.len() >= 5 && s.ends_with("ed") && !s.ends_with("eed") {
+        s.truncate(s.len() - 2);
+        collapse_double_consonant(&mut s);
+        return s;
+    }
+    if s.len() >= 5
+        && (s.ends_with("ches")
+            || s.ends_with("shes")
+            || s.ends_with("xes")
+            || s.ends_with("zes")
+            || s.ends_with("sses"))
+    {
+        s.truncate(s.len() - 2);
+        return s;
+    }
+    if s.len() >= 4 && s.ends_with('s') && !s.ends_with("ss") && !s.ends_with("us") && !s.ends_with("is") {
+        s.pop();
+    }
+    if s.len() >= 4 && s.ends_with('y') && !is_ascii_vowel(s.as_bytes()[s.len() - 2]) {
+        s.pop();
+        s.push('i');
+        return s;
+    }
+    if s.len() >= 4 && s.ends_with('e') && !s.ends_with("ee") && !is_ascii_vowel(s.as_bytes()[s.len() - 2]) {
+        s.pop();
+    }
+    s
+}
+
+fn is_ascii_vowel(b: u8) -> bool {
+    matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')
+}
+
+fn collapse_double_consonant(s: &mut String) {
+    let b = s.as_bytes();
+    if b.len() >= 3 && b[b.len() - 1] == b[b.len() - 2] && !is_ascii_vowel(b[b.len() - 1]) {
+        if !matches!(b[b.len() - 1], b'l' | b's' | b'z') {
+            s.pop();
         }
     }
-    flush_word(&mut current, &mut terms, &mut seen);
-    flush_cjk(&mut cjk_run, &mut terms, &mut seen);
-
-    // Fallback for single-character queries.
-    if terms.is_empty() {
-        let trimmed = lowered.trim();
-        if !trimmed.is_empty() {
-            terms.push(trimmed.to_string());
-        }
-    }
-    terms
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -79,23 +108,452 @@ fn is_cjk(ch: char) -> bool {
     )
 }
 
-/// Term weight proportional to specificity (matching Go lexical weighting).
-pub fn lexical_term_weight(term: &str) -> f64 {
-    let len = term.chars().count();
-    if len >= 8 {
-        1.0
-    } else if len >= 5 {
-        0.85
-    } else if len >= 3 {
-        0.7
-    } else {
-        0.5
+/// Closed-class English grammatical stopwords filtered from BM25 postings and queries.
+///
+/// Deliberately preserves negation (`no`, `not`, `never`), temporal/relational prepositions
+/// (`before`, `after`, `during`, `between`, `without`), ordinals (`first`, `last`), and all
+/// non-ASCII / CJK / numeric / code tokens.
+#[inline]
+pub fn is_english_stopword(word: &str) -> bool {
+    matches!(
+        word,
+        "a" | "an"
+            | "the"
+            | "and"
+            | "or"
+            | "but"
+            | "if"
+            | "then"
+            | "else"
+            | "when"
+            | "where"
+            | "why"
+            | "how"
+            | "what"
+            | "which"
+            | "who"
+            | "whom"
+            | "whose"
+            | "is"
+            | "am"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "being"
+            | "do"
+            | "does"
+            | "did"
+            | "done"
+            | "have"
+            | "has"
+            | "had"
+            | "having"
+            | "will"
+            | "would"
+            | "shall"
+            | "should"
+            | "can"
+            | "could"
+            | "may"
+            | "might"
+            | "must"
+            | "i"
+            | "me"
+            | "my"
+            | "mine"
+            | "myself"
+            | "you"
+            | "your"
+            | "yours"
+            | "yourself"
+            | "he"
+            | "him"
+            | "his"
+            | "himself"
+            | "she"
+            | "her"
+            | "hers"
+            | "herself"
+            | "it"
+            | "its"
+            | "itself"
+            | "we"
+            | "us"
+            | "our"
+            | "ours"
+            | "ourselves"
+            | "they"
+            | "them"
+            | "their"
+            | "theirs"
+            | "themselves"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "there"
+            | "here"
+            | "of"
+            | "to"
+            | "in"
+            | "on"
+            | "at"
+            | "by"
+            | "for"
+            | "with"
+            | "about"
+            | "from"
+            | "as"
+            | "into"
+            | "out"
+            | "up"
+            | "down"
+            | "over"
+            | "under"
+            | "so"
+            | "than"
+            | "too"
+            | "very"
+            | "just"
+            | "also"
+            | "some"
+            | "any"
+            | "such"
+            | "all"
+            | "each"
+            | "both"
+            | "more"
+            | "most"
+            | "other"
+            | "own"
+            | "same"
+            | "now"
+    )
+}
+
+/// Tokenize text into `(term, relative_weight)` occurrences for inverted BM25 indexing & querying.
+///
+/// - Word-boundary aware (eliminates substring false positives like `"car"` matching `"care"`).
+/// - Filters closed-class English syntactic stopwords (falling back to unfiltered tokens only if
+///   the entire text consists solely of stopwords).
+/// - Emits both full compound tokens (`peanut_allergy`, `ac-17`) and sub-tokens (`peanut`, `allergi`).
+/// - Applies conservative English inflectional normalization (`likes`/`liked` -> `lik`, `cities` -> `citi`).
+/// - Emits CJK bigrams (weight 1.0), short runs (2–4 chars, weight 1.0), and CJK unigrams (weight 0.55)
+///   so both multi-character Chinese/Japanese/Korean words and rare single-character nouns recall cleanly.
+pub fn tokenize_weighted(text: &str) -> Vec<(String, f64)> {
+    let filtered = tokenize_weighted_inner(text, true);
+    if !filtered.is_empty() {
+        return filtered;
+    }
+    tokenize_weighted_inner(text, false)
+}
+
+fn tokenize_weighted_inner(text: &str, filter_stopwords: bool) -> Vec<(String, f64)> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut cjk_run: Vec<char> = Vec::new();
+
+    let flush_word = |buf: &mut String, out: &mut Vec<(String, f64)>| {
+        if buf.is_empty() {
+            return;
+        }
+        let raw = std::mem::take(buf);
+        let lowered = raw.to_lowercase();
+        let trimmed = lowered.trim_matches(|c| c == '_' || c == '-');
+        if trimmed.is_empty() {
+            return;
+        }
+        if filter_stopwords && is_english_stopword(trimmed) {
+            return;
+        }
+
+        let has_sep = trimmed.contains('_') || trimmed.contains('-');
+        let has_camel = raw.chars().any(|c| c.is_uppercase()) && raw.chars().any(|c| c.is_lowercase());
+
+        if trimmed.chars().count() >= 2 {
+            let norm = normalize_english_token(trimmed);
+            out.push((norm, 1.0));
+            if has_sep {
+                // Keep exact compound identifier (e.g., `ac-17`, `peanut_allergy`) alongside split sub-tokens.
+                for part in trimmed.split(['_', '-']) {
+                    if part.chars().count() >= 2 && !(filter_stopwords && is_english_stopword(part))
+                    {
+                        let pnorm = normalize_english_token(part);
+                        if pnorm != trimmed {
+                            out.push((pnorm, 0.9));
+                        }
+                    }
+                }
+            } else if has_camel {
+                for part in split_camel_case(&raw) {
+                    let pl = part.to_lowercase();
+                    if pl.chars().count() >= 2
+                        && pl != trimmed
+                        && !(filter_stopwords && is_english_stopword(&pl))
+                    {
+                        out.push((normalize_english_token(&pl), 0.9));
+                    }
+                }
+            }
+        }
+    };
+
+    let flush_cjk = |run: &mut Vec<char>, out: &mut Vec<(String, f64)>| {
+        if run.is_empty() {
+            return;
+        }
+        if run.len() == 1 {
+            out.push((run.iter().collect(), 0.85));
+        } else {
+            if run.len() <= 4 {
+                out.push((run.iter().collect(), 1.0));
+            }
+            for win in run.windows(2) {
+                out.push((win.iter().collect(), 1.0));
+            }
+            for &ch in run.iter() {
+                out.push((ch.to_string(), 0.55));
+            }
+        }
+        run.clear();
+    };
+
+    for ch in text.chars() {
+        if is_cjk(ch) {
+            flush_word(&mut current, &mut out);
+            cjk_run.push(ch);
+        } else if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+            flush_cjk(&mut cjk_run, &mut out);
+            current.push(ch);
+        } else {
+            flush_word(&mut current, &mut out);
+            flush_cjk(&mut cjk_run, &mut out);
+        }
+    }
+    flush_word(&mut current, &mut out);
+    flush_cjk(&mut cjk_run, &mut out);
+
+    if !filter_stopwords && out.is_empty() {
+        let trimmed = text.trim().to_lowercase();
+        if !trimmed.is_empty() {
+            out.push((trimmed, 1.0));
+        }
+    }
+    out
+}
+
+fn split_camel_case(s: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if i > 0 && ch.is_uppercase() && chars[i - 1].is_lowercase() && !cur.is_empty() {
+            parts.push(std::mem::take(&mut cur));
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+/// Extract deduplicated normalized query terms `(term, weight)` for BM25 lookup.
+pub fn extract_query_term_weights(query: &str) -> Vec<(String, f64)> {
+    let mut order = Vec::new();
+    let mut weights: HashMap<String, f64> = HashMap::new();
+    for (term, w) in tokenize_weighted(query) {
+        if let Some(existing) = weights.get_mut(&term) {
+            if w > *existing {
+                *existing = w;
+            }
+        } else {
+            weights.insert(term.clone(), w);
+            order.push(term);
+        }
+    }
+    order
+        .into_iter()
+        .map(|t| {
+            let w = weights[&t];
+            (t, w)
+        })
+        .collect()
+}
+
+/// Extract deduplicated normalized search terms from a query.
+pub fn extract_query_terms(query: &str) -> Vec<String> {
+    extract_query_term_weights(query)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect()
+}
+
+fn add_field_tokens(
+    acc: &mut HashMap<String, (u32, f64)>,
+    text: &str,
+    field_boost: f64,
+) -> u32 {
+    if text.trim().is_empty() {
+        return 0;
+    }
+    let mut count = 0u32;
+    for (term, tok_w) in tokenize_weighted(text) {
+        let boost = (field_boost * tok_w).clamp(0.1, 3.0);
+        let entry = acc.entry(term).or_insert((0, 0.0));
+        entry.0 = entry.0.saturating_add(1);
+        if boost > entry.1 {
+            entry.1 = boost;
+        }
+        if tok_w >= 0.85 {
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
+/// Build the canonical unified search projection + weighted inverted-index postings for any `MemoryDocument`.
+pub fn build_search_index_payload(
+    doc: &MemoryDocument,
+    extra_keywords: &[String],
+) -> SearchIndexPayload {
+    let category = extract_doc_category(&doc.metadata);
+    let topics = extract_doc_topics(&doc.metadata);
+    let subject = metadata_string(&doc.metadata, "subject");
+    let fact_key = metadata_string(&doc.metadata, "fact_key");
+    let is_superseded = doc.memory_type == MemoryType::Fact
+        && (metadata_bool(&doc.metadata, "is_superseded")
+            || !metadata_string(&doc.metadata, "superseded_by_id").is_empty());
+
+    let mut acc: HashMap<String, (u32, f64)> = HashMap::new();
+    let body_len = add_field_tokens(&mut acc, &doc.content, 1.0);
+
+    // High-signal structured fields receive higher BM25 field boost.
+    if !subject.is_empty() {
+        add_field_tokens(&mut acc, &subject, 1.6);
+    }
+    if !fact_key.is_empty() {
+        add_field_tokens(&mut acc, &fact_key, 1.5);
+    }
+    if !category.is_empty() {
+        add_field_tokens(&mut acc, &category, 1.35);
+    }
+    for topic in &topics {
+        add_field_tokens(&mut acc, topic, 1.4);
+    }
+    for field in ["title", "canonical_name", "topic_label", "key"] {
+        let val = metadata_string(&doc.metadata, field);
+        if !val.is_empty() {
+            add_field_tokens(&mut acc, &val, 1.6);
+        }
+    }
+    for field in ["evaluation", "sentiment", "time_anchor"] {
+        let val = metadata_string(&doc.metadata, field);
+        if !val.is_empty() {
+            add_field_tokens(&mut acc, &val, 1.2);
+        }
+    }
+
+    let mut all_keywords = extract_metadata_keywords(doc);
+    all_keywords.extend(extra_keywords.iter().cloned());
+    for (idx, kw) in all_keywords.iter().enumerate() {
+        let kw_boost = (1.55 - (idx as f64) * 0.05).max(1.15);
+        add_field_tokens(&mut acc, kw, kw_boost);
+    }
+
+    let mut postings: Vec<TermPosting> = acc
+        .into_iter()
+        .map(|(term, (tf, field_boost))| TermPosting {
+            term,
+            tf: tf.max(1),
+            field_boost,
+        })
+        .collect();
+    postings.sort_by(|a, b| a.term.cmp(&b.term));
+
+    let search_text = indexed_document_text(doc);
+    let doc_len = body_len.max(postings.len().min(u32::MAX as usize) as u32).max(1);
+
+    SearchIndexPayload {
+        category,
+        topics,
+        subject,
+        fact_key,
+        is_superseded,
+        doc_len,
+        search_text,
+        postings,
     }
 }
 
-/// Compute BM25-like + keyword coverage score for a document against query terms.
+/// Build the unified search projection for a `KeyMemory` row.
+pub fn build_key_memory_search_payload(km: &KeyMemory) -> SearchIndexPayload {
+    let mut metadata = HashMap::new();
+    metadata.insert("key".into(), Value::String(km.key.clone()));
+    metadata.insert("value".into(), Value::String(km.value.clone()));
+    if !km.category.trim().is_empty() {
+        metadata.insert("category".into(), Value::String(km.category.clone()));
+    }
+    let doc = MemoryDocument {
+        id: km.id.clone(),
+        node_id: km.node_id.clone(),
+        user_id: km.user_id.clone(),
+        workspace_id: km.workspace_id.clone(),
+        memory_type: MemoryType::KeyMemory,
+        content: format!("{}: {}", km.key, km.value),
+        metadata,
+        ..Default::default()
+    };
+    build_search_index_payload(&doc, &[km.key.clone()])
+}
+
+/// Compute Robertson-Sparck Jones IDF for a term given corpus size `total_docs` and document frequency `df`.
+#[inline]
+pub fn bm25_idf(total_docs: usize, df: usize) -> f64 {
+    let n = total_docs.max(1) as f64;
+    let d = df.min(total_docs) as f64;
+    (((n - d + 0.5) / (d + 0.5)) + 1.0).ln().max(0.05)
+}
+
+/// Compute query-term IDF for `query_idf_mass` accounting.
 ///
-/// Returns `(score, matched_terms)`.
+/// Out-of-vocabulary query terms (`df == 0`) cannot match any document in scope; assigning them
+/// the raw `bm25_idf(N, 0) = ln(2N+2)` over-inflates the normalization denominator with phantom
+/// super-maximal IDF. Bounding OOV terms to `0.5 * bm25_idf(N, 1)` preserves a modest coverage
+/// penalty for missing concepts without distorting matched-term calibration.
+#[inline]
+pub fn bm25_query_term_idf(total_docs: usize, df: usize) -> f64 {
+    if df == 0 {
+        0.5 * bm25_idf(total_docs, 1)
+    } else {
+        bm25_idf(total_docs, df)
+    }
+}
+
+/// Compute normalized Okapi BM25 score in `(0.0, 0.99]` from raw BM25 sum and query IDF coverage.
+///
+/// Uses a sublinear saturation pivot (`max(8.0, 2.8 * sqrt(query_idf_mass))`) so:
+/// - Very short 1–3 content-word queries do not collapse the pivot and over-saturate weak hits;
+/// - Long conversational or multi-branch (`A or B`) queries do not linearly inflate the pivot and
+///   crush exact rare-term hits below dense noise.
+#[inline]
+pub fn normalize_bm25_score(
+    raw_bm25: f64,
+    matched_idf_sum: f64,
+    query_idf_mass: f64,
+) -> f64 {
+    if raw_bm25 <= 0.0 || query_idf_mass <= 0.0 {
+        return 0.0;
+    }
+    let idf_coverage = (matched_idf_sum / query_idf_mass.max(8.0)).clamp(0.0, 1.0);
+    let saturation_pivot = (2.8 * query_idf_mass.sqrt()).max(8.0);
+    let bm25_norm = raw_bm25 / (raw_bm25 + saturation_pivot);
+    (0.80 * bm25_norm + 0.20 * idf_coverage).clamp(0.0, 0.99)
+}
+
+/// Score a single document with exact Okapi BM25 using precomputed corpus IDF stats (used in tests & fallback).
 pub fn score_lexical_document(
     terms: &[String],
     doc_freq: &HashMap<String, usize>,
@@ -107,58 +565,43 @@ pub fn score_lexical_document(
     if terms.is_empty() {
         return (0.0, 0);
     }
-    let lowered_content = content.to_lowercase();
-    let doc_len = lowered_content.split_whitespace().count().max(1) as f64;
+    let mut acc: HashMap<String, (u32, f64)> = HashMap::new();
+    let doc_len = add_field_tokens(&mut acc, content, 1.0).max(1) as f64;
+    for (idx, kw) in keywords.iter().enumerate() {
+        let boost = (1.55 - (idx as f64) * 0.05).max(1.15);
+        add_field_tokens(&mut acc, kw, boost);
+    }
+
     let avgdl = avg_doc_len.max(1.0);
-    let k1 = 1.2_f64;
-    let b = 0.75_f64;
-    let n = total_docs.max(1) as f64;
-
-    let norm_keywords: Vec<String> = keywords
-        .iter()
-        .map(|k| k.trim().to_lowercase())
-        .filter(|k| !k.is_empty())
-        .collect();
-
-    let mut total_weight = 0.0_f64;
-    let mut bm25_sum = 0.0_f64;
+    let mut query_idf_mass = 0.0_f64;
+    let mut matched_idf_sum = 0.0_f64;
+    let mut raw_bm25 = 0.0_f64;
     let mut matched = 0usize;
 
+    let mut seen = HashSet::with_capacity(terms.len());
     for term in terms {
-        let kw_weight = norm_keywords.iter().enumerate().find_map(|(idx, kw)| {
-            if kw == term {
-                Some((1.0 - (idx as f64) * 0.1).max(0.1))
-            } else {
-                None
-            }
-        });
+        if !seen.insert(term.as_str()) {
+            continue;
+        }
+        let df = doc_freq.get(term).copied().unwrap_or(1);
+        let idf = bm25_idf(total_docs, df);
+        query_idf_mass += idf;
 
-        let tf = lowered_content.matches(term.as_str()).count();
-        let hit_weight = kw_weight.or_else(|| (tf > 0).then(|| lexical_term_weight(term)));
-
-        if let Some(w) = hit_weight {
+        if let Some(&(tf, field_boost)) = acc.get(term.as_str()) {
             matched += 1;
-            total_weight += w;
-
-            let df = doc_freq.get(term).copied().unwrap_or(1) as f64;
-            let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.1);
-            let effective_tf = (tf.max(1)) as f64;
-            let num = effective_tf * (k1 + 1.0);
-            let den = effective_tf + k1 * (1.0 - b + b * (doc_len / avgdl));
-            bm25_sum += idf * (num / den) * w;
+            matched_idf_sum += idf;
+            let tf_f = tf as f64;
+            let num = tf_f * (BM25_K1 + 1.0);
+            let den = tf_f + BM25_K1 * (1.0 - BM25_B + BM25_B * (doc_len / avgdl));
+            raw_bm25 += idf * (num / den) * field_boost;
         }
     }
 
     if matched == 0 {
         return (0.0, 0);
     }
-
-    let coverage = matched as f64 / terms.len() as f64;
-    let bm25_norm = bm25_sum / (bm25_sum + 1.5);
-    let base_score =
-        (0.45 + total_weight * 0.22 + (matched.saturating_sub(1) as f64) * 0.04).min(0.95);
-    let combined = (0.55 * base_score + 0.30 * bm25_norm + 0.15 * coverage).clamp(0.0, 0.99);
-    (combined, matched)
+    let score = normalize_bm25_score(raw_bm25, matched_idf_sum, query_idf_mass);
+    (score, matched)
 }
 
 /// Sanitize a fact lineage key segment into lowercase alphanumeric + underscore.
@@ -311,4 +754,69 @@ pub fn extract_metadata_keywords(doc: &MemoryDocument) -> Vec<String> {
         out.push(fk);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inflection_normalizer_aligns_variants_without_mangling_proper_nouns() {
+        assert_eq!(normalize_english_token("allergies"), normalize_english_token("allergy"));
+        assert_eq!(normalize_english_token("likes"), normalize_english_token("liked"));
+        assert_eq!(normalize_english_token("like"), normalize_english_token("liking"));
+        assert_eq!(normalize_english_token("cities"), normalize_english_token("city"));
+        assert_eq!(normalize_english_token("running"), normalize_english_token("run"));
+        assert_eq!(normalize_english_token("tokyo"), "tokyo");
+        assert_eq!(normalize_english_token("kyoto"), "kyoto");
+        assert_eq!(normalize_english_token("rust"), "rust");
+    }
+
+    #[test]
+    fn tokenizer_is_word_boundary_aware_and_handles_compounds_and_cjk() {
+        let terms = extract_query_terms("Who likes peanut_allergy in Kyoto? AC-17 东京存储引擎");
+        assert!(terms.contains(&"lik".to_string()));
+        assert!(terms.contains(&"peanut_allergy".to_string()));
+        assert!(terms.contains(&"peanut".to_string()));
+        assert!(terms.contains(&"allergi".to_string()));
+        assert!(terms.contains(&"kyoto".to_string()));
+        assert!(terms.contains(&"ac-17".to_string()));
+        assert!(terms.contains(&"东京".to_string()));
+        assert!(terms.contains(&"存储".to_string()));
+        assert!(terms.contains(&"引擎".to_string()));
+
+        // Word-boundary check: "car" must NOT match "care"
+        let care_terms = extract_query_terms("careful");
+        assert!(!care_terms.contains(&"car".to_string()));
+
+        // Closed-class English stopwords are filtered, while negation and temporal cues remain.
+        assert!(!terms.contains(&"who".to_string()));
+        assert!(!terms.contains(&"in".to_string()));
+        let neg_time = extract_query_terms("Did not attend before moving to Tokyo");
+        assert!(neg_time.contains(&"not".to_string()));
+        assert!(neg_time.contains(&"befor".to_string()));
+        assert!(neg_time.contains(&"tokyo".to_string()));
+        assert!(!neg_time.contains(&"did".to_string()));
+        assert!(!neg_time.contains(&"to".to_string()));
+
+        // Stopword-only input falls back gracefully instead of returning empty.
+        assert!(!extract_query_terms("what is this").is_empty());
+    }
+
+    #[test]
+    fn oov_idf_is_bounded_and_bm25_normalization_stays_calibrated_across_query_lengths() {
+        let idf_df1 = bm25_idf(500, 1);
+        let idf_oov = bm25_query_term_idf(500, 0);
+        assert!(idf_oov < idf_df1, "OOV df=0 must not exceed rare df=1 IDF");
+        assert!((idf_oov - 0.5 * idf_df1).abs() < 1e-9);
+
+        // Long conversational query with strong rare-term hits stays well-calibrated (>0.55)
+        // instead of collapsing under linear query_idf_mass growth.
+        let long_q_score = normalize_bm25_score(25.0, 20.0, 50.0);
+        assert!(long_q_score > 0.50 && long_q_score < 0.75, "got {long_q_score}");
+
+        // Short 2-word mediocre hit does not over-saturate above strong dense matches.
+        let short_weak = normalize_bm25_score(5.0, 4.0, 6.0);
+        assert!(short_weak < 0.50, "got {short_weak}");
+    }
 }

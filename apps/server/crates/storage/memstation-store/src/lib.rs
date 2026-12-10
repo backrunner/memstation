@@ -23,7 +23,7 @@ pub use postgres::PostgresStore;
 pub use traits::*;
 pub use vector::{
     InMemoryVectorStore, MilvusVectorStore, PgVectorStore, QdrantVectorStore, cosine_similarity,
-    format_pgvector,
+    format_pgvector, pgvector_ann_cast,
 };
 
 #[cfg(test)]
@@ -138,7 +138,14 @@ mod tests {
 
         // Lexical keyword search finds Tokyo fact and Rust summary.
         let kw_hits = store
-            .search_keyword_matches("u1", &ws, "gen-1", "Tokyo Rust storage", 10, &[])
+            .search_keyword_matches(LexicalSearchInput {
+                user_id: "u1".into(),
+                workspace_id: ws.clone(),
+                generation_id: "gen-1".into(),
+                query: "Tokyo Rust storage".into(),
+                limit: 10,
+                ..Default::default()
+            })
             .await
             .unwrap();
         assert!(!kw_hits.is_empty());
@@ -1083,11 +1090,107 @@ mod tests {
             .await
             .unwrap();
         let cjk_hits = store
-            .search_keyword_matches("u1", ws_a, "g1", "东京存储引擎", 5, &[])
+            .search_keyword_matches(LexicalSearchInput {
+                user_id: "u1".into(),
+                workspace_id: ws_a.into(),
+                generation_id: "g1".into(),
+                query: "东京存储引擎".into(),
+                limit: 5,
+                ..Default::default()
+            })
             .await
             .unwrap();
         assert_eq!(cjk_hits.len(), 1);
         assert_eq!(cjk_hits[0].node_id, "node:cjk:1");
+
+        // Inverted BM25: exact IDF separation + multi-label topics soft filter + open cross-topic recall.
+        let mut allergy_meta = HashMap::new();
+        allergy_meta.insert("category".into(), json!("health"));
+        allergy_meta.insert("topics".into(), json!(["food", "allergy", "kyoto"]));
+        allergy_meta.insert("subject".into(), json!("Alice"));
+        allergy_meta.insert("fact_key".into(), json!("peanut_allergy"));
+        store
+            .store_document(MemoryDocument {
+                id: "fact-allergy".into(),
+                node_id: "node:fact:allergy".into(),
+                generation_id: "g1".into(),
+                user_id: "u1".into(),
+                workspace_id: ws_a.into(),
+                memory_type: MemoryType::Fact,
+                content: "Had a severe peanut reaction at a Kyoto ramen shop.".into(),
+                metadata: allergy_meta,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let mut work_meta = HashMap::new();
+        work_meta.insert("category".into(), json!("work"));
+        work_meta.insert("topics".into(), json!(["project", "kyoto"]));
+        work_meta.insert("subject".into(), json!("Alice"));
+        work_meta.insert("fact_key".into(), json!("kyoto_trip"));
+        store
+            .store_document(MemoryDocument {
+                id: "fact-trip".into(),
+                node_id: "node:fact:trip".into(),
+                generation_id: "g1".into(),
+                user_id: "u1".into(),
+                workspace_id: ws_a.into(),
+                memory_type: MemoryType::Fact,
+                content: "Project rollout was delayed during the trip.".into(),
+                metadata: work_meta,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Open query without topic filter recalls BOTH cross-topic facts mentioning Kyoto!
+        let open_kyoto = store
+            .search_keyword_matches(LexicalSearchInput {
+                user_id: "u1".into(),
+                workspace_id: ws_a.into(),
+                generation_id: "g1".into(),
+                query: "Alice Kyoto".into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let open_ids: Vec<&str> = open_kyoto.iter().map(|h| h.node_id.as_str()).collect();
+        assert!(open_ids.contains(&"node:fact:allergy"));
+        assert!(open_ids.contains(&"node:fact:trip"));
+
+        // Explicit category soft filter narrows to health only when caller requests it.
+        let health_only = store
+            .search_keyword_matches(LexicalSearchInput {
+                user_id: "u1".into(),
+                workspace_id: ws_a.into(),
+                generation_id: "g1".into(),
+                query: "Alice Kyoto".into(),
+                limit: 10,
+                categories: vec!["health".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(health_only.len(), 1);
+        assert_eq!(health_only[0].node_id, "node:fact:allergy");
+
+        // Explicit multi-label topic filter recalls via cross-cutting topic tag (`food`).
+        let food_only = store
+            .search_keyword_matches(LexicalSearchInput {
+                user_id: "u1".into(),
+                workspace_id: ws_a.into(),
+                generation_id: "g1".into(),
+                query: "peanuts".into(),
+                limit: 10,
+                topics: vec!["food".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(food_only.len(), 1);
+        assert_eq!(food_only[0].node_id, "node:fact:allergy");
 
         // Outbox retry backoff defers event until next_available_at.
         let now = Utc::now();
@@ -1267,5 +1370,424 @@ mod tests {
         let vec_store: std::sync::Arc<dyn VectorStore> =
             std::sync::Arc::new(InMemoryVectorStore::new());
         let _ = (mem, vec_store);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live PostgreSQL via MEMSTATION_TEST_DATABASE_URL"]
+    async fn postgres_unified_fact_bm25_and_halfvec_2560_hnsw_contract() {
+        let db_url = std::env::var("MEMSTATION_TEST_DATABASE_URL")
+            .expect("MEMSTATION_TEST_DATABASE_URL must be set to run live PG contract test");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(5)
+            .connect(&db_url)
+            .await
+            .expect("connect to PostgreSQL");
+
+        let report = run_migrations(&pool, &default_migrations_dir())
+            .await
+            .expect("apply all 38 migrations");
+        assert!(
+            report.applied.len() == 38 || report.skipped.len() == 38,
+            "expected fresh 38 migrations or idempotent rerun, got applied={} skipped={}",
+            report.applied.len(),
+            report.skipped.len()
+        );
+
+        let store = PostgresStore::new(pool.clone());
+        let vectors = PgVectorStore::new(pool.clone());
+
+        let uid = format!("pgtest-{}", uuid::Uuid::new_v4().simple());
+        let ws = personal_workspace_id(&uid);
+        let gen_id = "gen-pg-1";
+
+        store
+            .upsert_user(
+                UserRecord {
+                    id: uid.clone(),
+                    name: "PG Tester".into(),
+                    email: format!("{uid}@example.test"),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        store
+            .ensure_personal_workspace(&uid, "PG Tester")
+            .await
+            .unwrap();
+
+        let mut allergy_meta = HashMap::new();
+        allergy_meta.insert("category".into(), json!("health"));
+        allergy_meta.insert("topics".into(), json!(["food", "allergy", "kyoto"]));
+        allergy_meta.insert("subject".into(), json!("Alice"));
+        allergy_meta.insert("fact_key".into(), json!("peanut_allergy"));
+        store
+            .store_document(MemoryDocument {
+                id: format!("{uid}-fact-allergy"),
+                node_id: format!("node:fact:{uid}-allergy"),
+                generation_id: gen_id.into(),
+                user_id: uid.clone(),
+                workspace_id: ws.clone(),
+                memory_type: MemoryType::Fact,
+                content: "Had a severe peanut reaction at a Kyoto ramen shop.".into(),
+                importance: 1.3,
+                metadata: allergy_meta,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let mut work_meta = HashMap::new();
+        work_meta.insert("category".into(), json!("work"));
+        work_meta.insert("topics".into(), json!(["project", "kyoto"]));
+        work_meta.insert("subject".into(), json!("Alice"));
+        work_meta.insert("fact_key".into(), json!("kyoto_trip"));
+        store
+            .store_document(MemoryDocument {
+                id: format!("{uid}-fact-trip"),
+                node_id: format!("node:fact:{uid}-trip"),
+                generation_id: gen_id.into(),
+                user_id: uid.clone(),
+                workspace_id: ws.clone(),
+                memory_type: MemoryType::Fact,
+                content: "Project rollout was delayed during the trip.".into(),
+                importance: 1.1,
+                metadata: work_meta,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let mut cjk_meta = HashMap::new();
+        cjk_meta.insert("category".into(), json!("work"));
+        cjk_meta.insert("topics".into(), json!(["storage", "rust"]));
+        cjk_meta.insert("subject".into(), json!("User"));
+        store
+            .store_document(MemoryDocument {
+                id: format!("{uid}-fact-cjk"),
+                node_id: format!("node:fact:{uid}-cjk"),
+                generation_id: gen_id.into(),
+                user_id: uid.clone(),
+                workspace_id: ws.clone(),
+                memory_type: MemoryType::Fact,
+                content: "用户决定在东京使用半精度向量索引重构记忆检索引擎".into(),
+                importance: 1.2,
+                metadata: cjk_meta,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let sum_id = format!("{uid}-sum-1");
+        let sum_node = format!("node:summary:{uid}-sum-1");
+        store
+            .store_document(MemoryDocument {
+                id: sum_id.clone(),
+                node_id: sum_node.clone(),
+                generation_id: gen_id.into(),
+                user_id: uid.clone(),
+                workspace_id: ws.clone(),
+                memory_type: MemoryType::Summary,
+                content: "Weekly sync discussing distributed PostgreSQL indexing.".into(),
+                importance: 1.0,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .replace_keywords(
+                &uid,
+                &sum_id,
+                vec![
+                    MemoryKeywordRecord {
+                        keyword: "pgvector".into(),
+                        weight: 0.95,
+                        ..Default::default()
+                    },
+                    MemoryKeywordRecord {
+                        keyword: "hnsw".into(),
+                        weight: 0.9,
+                        ..Default::default()
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        store
+            .upsert_key_memory(KeyMemory {
+                user_id: uid.clone(),
+                workspace_id: ws.clone(),
+                key: "dietary_restriction".into(),
+                value: "Strict peanut avoidance".into(),
+                category: "health".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let allergy_node = format!("node:fact:{uid}-allergy");
+        let trip_node = format!("node:fact:{uid}-trip");
+        let cjk_node = format!("node:fact:{uid}-cjk");
+
+        // 1. Open cross-topic recall finds both Alice/Kyoto facts across health & work.
+        let open_hits = store
+            .search_keyword_matches(LexicalSearchInput {
+                user_id: uid.clone(),
+                workspace_id: ws.clone(),
+                generation_id: gen_id.into(),
+                query: "Alice Kyoto".into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let open_ids: Vec<&str> = open_hits.iter().map(|h| h.node_id.as_str()).collect();
+        assert!(
+            open_ids.contains(&allergy_node.as_str()) && open_ids.contains(&trip_node.as_str()),
+            "expected both cross-topic Kyoto facts, got {open_ids:?}"
+        );
+
+        // 2. Category soft filter narrows to health only.
+        let health_hits = store
+            .search_keyword_matches(LexicalSearchInput {
+                user_id: uid.clone(),
+                workspace_id: ws.clone(),
+                generation_id: gen_id.into(),
+                query: "Alice Kyoto".into(),
+                limit: 10,
+                categories: vec!["health".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(health_hits.len(), 1);
+        assert_eq!(health_hits[0].node_id, allergy_node);
+
+        // 3. Multi-label topic filter + English inflection (`peanuts` -> `peanut`).
+        let food_hits = store
+            .search_keyword_matches(LexicalSearchInput {
+                user_id: uid.clone(),
+                workspace_id: ws.clone(),
+                generation_id: gen_id.into(),
+                query: "peanuts".into(),
+                limit: 10,
+                topics: vec!["food".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(food_hits.len(), 1);
+        assert_eq!(food_hits[0].node_id, allergy_node);
+
+        // 4. Keyword replacement sync surfaces summary via added keywords.
+        let kw_hits = store
+            .search_keyword_matches(LexicalSearchInput {
+                user_id: uid.clone(),
+                workspace_id: ws.clone(),
+                generation_id: gen_id.into(),
+                query: "pgvector hnsw".into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!kw_hits.is_empty() && kw_hits[0].node_id == sum_node);
+
+        // 5. CJK inverted BM25 lookup.
+        let cjk_hits = store
+            .search_keyword_matches(LexicalSearchInput {
+                user_id: uid.clone(),
+                workspace_id: ws.clone(),
+                generation_id: gen_id.into(),
+                query: "半精度向量索引".into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!cjk_hits.is_empty() && cjk_hits[0].node_id == cjk_node);
+
+        // 6. Typo fallback hits pg_trgm GIN index when postings return 0 hits.
+        let typo_hits = store
+            .search_keyword_matches(LexicalSearchInput {
+                user_id: uid.clone(),
+                workspace_id: ws.clone(),
+                generation_id: gen_id.into(),
+                query: "peanutt ramenn".into(),
+                limit: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            typo_hits.iter().any(|h| h.node_id == allergy_node),
+            "expected pg_trgm fallback to recall allergy fact, got {typo_hits:?}"
+        );
+
+        // 7. update_document re-indexes postings atomically.
+        store
+            .update_document(
+                &uid,
+                &sum_id,
+                MemoryType::Summary,
+                "Weekly sync migrated to Qwen3 halfvec indexing.",
+            )
+            .await
+            .unwrap();
+        let updated_hits = store
+            .search_keyword_matches(LexicalSearchInput {
+                user_id: uid.clone(),
+                workspace_id: ws.clone(),
+                generation_id: gen_id.into(),
+                query: "Qwen3 halfvec".into(),
+                limit: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(updated_hits.iter().any(|h| h.node_id == sum_node));
+
+        // 8. delete_key_memory removes key_memory from postings.
+        store
+            .delete_key_memory(&uid, &ws, "dietary_restriction")
+            .await
+            .unwrap();
+        let after_km_del = store
+            .search_keyword_matches(LexicalSearchInput {
+                user_id: uid.clone(),
+                workspace_id: ws.clone(),
+                generation_id: String::new(),
+                query: "dietary_restriction".into(),
+                limit: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(after_km_del.is_empty());
+
+        // 9. PgVectorStore 2560-dim halfvec HNSW + iterative_scan + category/topic filtering.
+        let mut vec_allergy = vec![0.0_f32; 2560];
+        vec_allergy[0] = 1.0;
+        let mut vec_trip = vec![0.0_f32; 2560];
+        vec_trip[0] = 0.8;
+        vec_trip[1] = 0.6;
+
+        vectors
+            .upsert_embedding(VectorUpsert {
+                user_id: uid.clone(),
+                workspace_id: ws.clone(),
+                generation_id: gen_id.into(),
+                node_id: allergy_node.clone(),
+                node_type: MemoryType::Fact,
+                category: "health".into(),
+                topics: vec!["food".into(), "allergy".into(), "kyoto".into()],
+                embedding_version: 1,
+                embedding_model: "qwen3-embedding:4b-q8_0".into(),
+                vector: vec_allergy.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        vectors
+            .upsert_embedding(VectorUpsert {
+                user_id: uid.clone(),
+                workspace_id: ws.clone(),
+                generation_id: gen_id.into(),
+                node_id: trip_node.clone(),
+                node_type: MemoryType::Fact,
+                category: "work".into(),
+                topics: vec!["project".into(), "kyoto".into()],
+                embedding_version: 1,
+                embedding_model: "qwen3-embedding:4b-q8_0".into(),
+                vector: vec_trip,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let vec_open = vectors
+            .search_similar(VectorSearchInput {
+                user_id: uid.clone(),
+                workspace_id: ws.clone(),
+                generation_id: gen_id.into(),
+                embedding_version: 1,
+                query_vector: vec_allergy.clone(),
+                top_k: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(vec_open.len(), 2);
+        assert_eq!(vec_open[0].node_id, allergy_node);
+
+        let vec_work_only = vectors
+            .search_similar(VectorSearchInput {
+                user_id: uid.clone(),
+                workspace_id: ws.clone(),
+                generation_id: gen_id.into(),
+                embedding_version: 1,
+                query_vector: vec_allergy.clone(),
+                top_k: 5,
+                categories: vec!["work".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(vec_work_only.len(), 1);
+        assert_eq!(vec_work_only[0].node_id, trip_node);
+
+        let vec_food_only = vectors
+            .search_similar(VectorSearchInput {
+                user_id: uid.clone(),
+                workspace_id: ws.clone(),
+                generation_id: gen_id.into(),
+                embedding_version: 1,
+                query_vector: vec_allergy.clone(),
+                top_k: 5,
+                topics: vec!["food".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(vec_food_only.len(), 1);
+        assert_eq!(vec_food_only[0].node_id, allergy_node);
+
+        // 10. Verify EXPLAIN uses idx_memory_embeddings_hnsw_cosine_2560 for 2560d halfvec ANN.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('enable_seqscan', 'off', true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let qvec = format_pgvector(&vec_allergy);
+        let plan_rows: Vec<(String,)> = sqlx::query_as(
+            r#"
+            EXPLAIN (FORMAT TEXT)
+            SELECT node_id
+            FROM memory_embeddings
+            WHERE user_id = $1 AND workspace_id = $2 AND generation_id = $3
+              AND embedding_version = 1 AND vector_dims(vector) = 2560
+            ORDER BY (vector::halfvec(2560)) <=> ($4::halfvec(2560)) ASC
+            LIMIT 5
+            "#,
+        )
+        .bind(&uid)
+        .bind(&ws)
+        .bind(gen_id)
+        .bind(&qvec)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.ok();
+        let plan_text = plan_rows
+            .into_iter()
+            .map(|(line,)| line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan_text.contains("idx_memory_embeddings_hnsw_cosine_2560"),
+            "expected EXPLAIN to use idx_memory_embeddings_hnsw_cosine_2560, got:\n{plan_text}"
+        );
     }
 }

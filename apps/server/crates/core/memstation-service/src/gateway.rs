@@ -171,6 +171,8 @@ impl ToolRuntime {
         let top_n = arg_usize(args, "top_n", 5).clamp(1, 10);
         let memory_types = arg_memory_types(args, "types");
         let time_tiers = arg_time_tiers(args, "time_tiers");
+        let categories = arg_string_list(args, "categories");
+        let topics = arg_string_list(args, "topics");
 
         let result = self
             .memory
@@ -190,6 +192,8 @@ impl ToolRuntime {
                 known_at,
                 relation_mode: arg_str(args, "relation_mode"),
                 entity_scope: arg_str(args, "entity_scope"),
+                categories,
+                topics,
                 ..Default::default()
             })
             .await?;
@@ -796,6 +800,19 @@ fn arg_time_tiers(args: Option<&serde_json::Map<String, Value>>, key: &str) -> V
     items
         .iter()
         .filter_map(|v| v.as_str().and_then(TimeTier::parse))
+        .collect()
+}
+
+fn arg_string_list(args: Option<&serde_json::Map<String, Value>>, key: &str) -> Vec<String> {
+    let Some(Value::Array(items)) = args.and_then(|m| m.get(key)) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
         .collect()
 }
 

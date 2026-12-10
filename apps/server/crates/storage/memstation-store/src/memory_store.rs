@@ -13,9 +13,9 @@ use memstation_domain::{
     PublicationInput, RelationQuery, SearchInput, SearchResult, SourceRecord, SourceSummary,
     StreamWatermark, TokenUsageStats, UserRecord, UserSetting, WindowInput, Workspace,
     WorkspaceActor, WorkspaceGrant, WorkspacePage, WorkspaceQuery, access_id, classify_time_tier,
-    derive_activity_at, fact_valid_at, metadata_string, personal_capabilities,
-    personal_workspace_id, relation_types_for_mode, stale_penalty, time_decay,
-    validate_relation_mode,
+    derive_activity_at, extract_doc_category, extract_doc_topics, fact_valid_at, metadata_string,
+    normalize_category_filter, normalize_topics, personal_capabilities, personal_workspace_id,
+    relation_types_for_mode, stale_penalty, time_decay, validate_relation_mode,
 };
 use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
@@ -23,14 +23,15 @@ use uuid::Uuid;
 
 use crate::graph_walk::walk_relations;
 use crate::lexical::{
-    build_fact_lineage, canonical_fact_lineage_group_id, ensure_fact_lineage_metadata,
-    extract_metadata_keywords, extract_query_terms, score_lexical_document,
+    BM25_B, BM25_K1, bm25_query_term_idf, build_fact_lineage, build_key_memory_search_payload,
+    build_search_index_payload, canonical_fact_lineage_group_id, ensure_fact_lineage_metadata,
+    extract_query_term_weights, extract_query_terms, normalize_bm25_score,
 };
 use crate::models::{
     APIKeyRecord, ActorRecord, BlobObject, ConversationFinalizeInput, ConversationStateUpdate,
-    EmbeddingIndexProfile, EntityNameMatch, KeyMemoryQuery, MemoryGenerationCarry,
-    MemoryGenerationSource, MemoryKeywordRecord, MemorySourceSnapshot, MemoryTombstone,
-    ProviderCredentialRecord, SystemSettingRecord, TokenUsageRecord,
+    EmbeddingIndexProfile, EntityNameMatch, KeyMemoryQuery, LexicalSearchInput,
+    MemoryGenerationCarry, MemoryGenerationSource, MemoryKeywordRecord, MemorySourceSnapshot,
+    MemoryTombstone, ProviderCredentialRecord, SystemSettingRecord, TokenUsageRecord,
 };
 use crate::traits::{
     AICallRepository, APIKeyRepository, AuditRepository, ConversationRepository,
@@ -71,6 +72,329 @@ struct StoredUser {
     _is_admin: bool,
 }
 
+#[derive(Debug, Clone)]
+struct IndexedSearchDoc {
+    user_id: String,
+    workspace_id: String,
+    partition_id: String,
+    generation_id: String,
+    node_id: String,
+    node_type: MemoryType,
+    category: String,
+    topics: Vec<String>,
+    doc_len: u32,
+    search_text_lower: String,
+    terms: Vec<String>,
+}
+
+/// True in-memory inverted BM25 index mirrored identically with PostgreSQL `memory_search_docs`
+/// + `memory_search_postings`.
+#[derive(Debug, Default)]
+struct InMemorySearchIndex {
+    docs: HashMap<(String, String), IndexedSearchDoc>, // (user_id, node_id) -> doc
+    postings: HashMap<(String, String, String, String), HashMap<String, (u32, f64)>>, // (user, ws, gen, term) -> node_id -> (tf, field_boost)
+}
+
+impl InMemorySearchIndex {
+    fn remove_node(&mut self, user_id: &str, node_id: &str) {
+        if let Some(prev) = self.docs.remove(&(user_id.to_string(), node_id.to_string())) {
+            for term in prev.terms {
+                let pkey = (
+                    prev.user_id.clone(),
+                    prev.workspace_id.clone(),
+                    prev.generation_id.clone(),
+                    term,
+                );
+                let remove_empty = if let Some(bucket) = self.postings.get_mut(&pkey) {
+                    bucket.remove(&prev.node_id);
+                    bucket.is_empty()
+                } else {
+                    false
+                };
+                if remove_empty {
+                    self.postings.remove(&pkey);
+                }
+            }
+        }
+    }
+
+    fn upsert_payload(
+        &mut self,
+        user_id: &str,
+        workspace_id: &str,
+        partition_id: &str,
+        generation_id: &str,
+        node_id: &str,
+        node_type: MemoryType,
+        payload: crate::lexical::SearchIndexPayload,
+    ) {
+        self.remove_node(user_id, node_id);
+        let mut terms = Vec::with_capacity(payload.postings.len());
+        for p in payload.postings {
+            terms.push(p.term.clone());
+            let pkey = (
+                user_id.to_string(),
+                workspace_id.to_string(),
+                generation_id.to_string(),
+                p.term,
+            );
+            self.postings
+                .entry(pkey)
+                .or_default()
+                .insert(node_id.to_string(), (p.tf, p.field_boost));
+        }
+        self.docs.insert(
+            (user_id.to_string(), node_id.to_string()),
+            IndexedSearchDoc {
+                user_id: user_id.to_string(),
+                workspace_id: workspace_id.to_string(),
+                partition_id: partition_id.to_string(),
+                generation_id: generation_id.to_string(),
+                node_id: node_id.to_string(),
+                node_type,
+                category: payload.category,
+                topics: payload.topics,
+                doc_len: payload.doc_len,
+                search_text_lower: payload.search_text.to_lowercase(),
+                terms,
+            },
+        );
+    }
+
+    fn upsert_document(&mut self, doc: &MemoryDocument, extra_keywords: &[String]) {
+        if !doc.status.is_empty() && doc.status != "active" && doc.status != "current" {
+            self.remove_node(&doc.user_id, &doc.node_id);
+            return;
+        }
+        let ws = resolve_workspace(&doc.user_id, &doc.workspace_id);
+        let payload = build_search_index_payload(doc, extra_keywords);
+        self.upsert_payload(
+            &doc.user_id,
+            &ws,
+            &doc.partition_id,
+            &doc.generation_id,
+            &doc.node_id,
+            doc.memory_type.clone(),
+            payload,
+        );
+    }
+
+    fn upsert_key_memory(&mut self, km: &KeyMemory) {
+        let ws = resolve_workspace(&km.user_id, &km.workspace_id);
+        let node_id = if km.node_id.is_empty() {
+            format!("node:key_memory:{}", km.id)
+        } else {
+            km.node_id.clone()
+        };
+        let payload = build_key_memory_search_payload(km);
+        self.upsert_payload(
+            &km.user_id,
+            &ws,
+            "",
+            "",
+            &node_id,
+            MemoryType::KeyMemory,
+            payload,
+        );
+    }
+
+    fn matches_filters(
+        doc: &IndexedSearchDoc,
+        user_id: &str,
+        ws: &str,
+        partition_id: &str,
+        generation_id: &str,
+        allowed_types: &[MemoryType],
+        categories: &[String],
+        topics: &[String],
+    ) -> bool {
+        if doc.user_id != user_id || doc.workspace_id != ws {
+            return false;
+        }
+        if !partition_id.trim().is_empty() {
+            if !doc.partition_id.is_empty() && doc.partition_id != partition_id {
+                return false;
+            }
+        } else if !doc.partition_id.is_empty() {
+            return false;
+        }
+        if !generation_id.trim().is_empty()
+            && doc.generation_id != generation_id
+            && !(doc.generation_id.is_empty() && doc.node_type == MemoryType::KeyMemory)
+        {
+            return false;
+        }
+        if !allowed_types.is_empty() && !allowed_types.contains(&doc.node_type) {
+            return false;
+        }
+        if !categories.is_empty() && !categories.contains(&doc.category) {
+            return false;
+        }
+        if !topics.is_empty() && !doc.topics.iter().any(|t| topics.contains(t)) {
+            return false;
+        }
+        true
+    }
+
+    fn search(&self, input: &LexicalSearchInput) -> Vec<KeywordMatch> {
+        let qterms = extract_query_term_weights(&input.query);
+        if qterms.is_empty() {
+            return Vec::new();
+        }
+        let limit = if input.limit == 0 { 20 } else { input.limit };
+        let ws = resolve_workspace(&input.user_id, &input.workspace_id);
+        let categories: Vec<String> = input
+            .categories
+            .iter()
+            .map(|c| normalize_category_filter(c))
+            .filter(|c| !c.is_empty())
+            .collect();
+        let topics = normalize_topics(input.topics.iter());
+
+        // Corpus stats over matching scope.
+        let mut total_docs = 0usize;
+        let mut total_len = 0u64;
+        let mut distinct_gens: HashSet<&str> = HashSet::new();
+        for doc in self.docs.values() {
+            if Self::matches_filters(
+                doc,
+                &input.user_id,
+                &ws,
+                &input.partition_id,
+                &input.generation_id,
+                &input.allowed_types,
+                &categories,
+                &topics,
+            ) {
+                total_docs += 1;
+                total_len += u64::from(doc.doc_len.max(1));
+                distinct_gens.insert(doc.generation_id.as_str());
+            }
+        }
+        if total_docs == 0 {
+            return Vec::new();
+        }
+        let avgdl = (total_len as f64 / total_docs as f64).max(1.0);
+
+        let search_gens: Vec<String> = if input.generation_id.trim().is_empty() {
+            distinct_gens.into_iter().map(ToString::to_string).collect()
+        } else if input.allowed_types.is_empty()
+            || input.allowed_types.contains(&MemoryType::KeyMemory)
+        {
+            vec![input.generation_id.clone(), String::new()]
+        } else {
+            vec![input.generation_id.clone()]
+        };
+
+        // Gather inverted postings per query term.
+        let mut per_term_hits: Vec<(&str, f64, Vec<(&str, u32, f64, u32)>)> =
+            Vec::with_capacity(qterms.len());
+        let mut query_idf_mass = 0.0_f64;
+
+        for (term, qweight) in &qterms {
+            let mut hits: Vec<(&str, u32, f64, u32)> = Vec::new();
+            let mut seen_nodes: HashSet<&str> = HashSet::new();
+            for gen_id in &search_gens {
+                let pkey = (input.user_id.clone(), ws.clone(), gen_id.clone(), term.clone());
+                if let Some(bucket) = self.postings.get(&pkey) {
+                    for (node_id, &(tf, field_boost)) in bucket {
+                        if !seen_nodes.insert(node_id.as_str()) {
+                            continue;
+                        }
+                        let Some(doc) = self.docs.get(&(input.user_id.clone(), node_id.clone()))
+                        else {
+                            continue;
+                        };
+                        if !Self::matches_filters(
+                            doc,
+                            &input.user_id,
+                            &ws,
+                            &input.partition_id,
+                            &input.generation_id,
+                            &input.allowed_types,
+                            &categories,
+                            &topics,
+                        ) {
+                            continue;
+                        }
+                        hits.push((doc.node_id.as_str(), tf, field_boost, doc.doc_len.max(1)));
+                    }
+                }
+            }
+            let df = hits.len();
+            let idf = bm25_query_term_idf(total_docs, df) * qweight;
+            query_idf_mass += idf;
+            per_term_hits.push((term.as_str(), idf, hits));
+        }
+
+        // Accumulate exact Okapi BM25 scores across candidate nodes.
+        let mut accum: HashMap<&str, (f64, f64, usize)> = HashMap::new();
+        for (_term, idf, hits) in &per_term_hits {
+            for &(node_id, tf, field_boost, doc_len) in hits {
+                let tf_f = tf as f64;
+                let num = tf_f * (BM25_K1 + 1.0);
+                let den = tf_f + BM25_K1 * (1.0 - BM25_B + BM25_B * (doc_len as f64 / avgdl));
+                let entry = accum.entry(node_id).or_insert((0.0, 0.0, 0));
+                entry.0 += idf * (num / den) * field_boost;
+                entry.1 += idf;
+                entry.2 += 1;
+            }
+        }
+
+        let mut matches: Vec<KeywordMatch> = accum
+            .into_iter()
+            .filter_map(|(node_id, (raw_bm25, matched_idf, matched_terms))| {
+                let score = normalize_bm25_score(raw_bm25, matched_idf, query_idf_mass);
+                if matched_terms > 0 && score > 0.0 {
+                    Some(KeywordMatch {
+                        node_id: node_id.to_string(),
+                        score,
+                        matched_terms,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // Substring fallback ONLY when tokenized inverted postings produced zero hits
+        // (e.g. partial code identifier or unsegmented compound substring).
+        if matches.is_empty() {
+            let needle = input.query.trim().to_lowercase();
+            if needle.chars().count() >= 2 {
+                for doc in self.docs.values() {
+                    if Self::matches_filters(
+                        doc,
+                        &input.user_id,
+                        &ws,
+                        &input.partition_id,
+                        &input.generation_id,
+                        &input.allowed_types,
+                        &categories,
+                        &topics,
+                    ) && doc.search_text_lower.contains(&needle)
+                    {
+                        matches.push(KeywordMatch {
+                            node_id: doc.node_id.clone(),
+                            score: 0.45,
+                            matched_terms: 1,
+                        });
+                    }
+                }
+            }
+        }
+
+        matches.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b.matched_terms.cmp(&a.matched_terms))
+                .then_with(|| a.node_id.cmp(&b.node_id))
+        });
+        matches.truncate(limit);
+        matches
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
     // Users, API keys, settings, config
@@ -95,6 +419,7 @@ struct State {
     relations: HashMap<String, MemoryRelation>,
     evidences: HashMap<(String, String), Vec<MemoryEvidence>>, // (user_id, node_id)
     entity_aliases: HashMap<String, EntityAlias>,
+    search_index: InMemorySearchIndex,
 
     // Identity
     workspaces: HashMap<String, Workspace>,
@@ -246,6 +571,12 @@ impl MemoryRepository for InMemoryStore {
             });
         }
 
+        let extra_kws: Vec<String> = guard
+            .keywords
+            .get(&(doc.user_id.clone(), doc.id.clone()))
+            .map(|list| list.iter().map(|k| k.keyword.clone()).collect())
+            .unwrap_or_default();
+        guard.search_index.upsert_document(&doc, &extra_kws);
         guard.documents.insert(key, doc);
         Ok(())
     }
@@ -333,6 +664,12 @@ impl MemoryRepository for InMemoryStore {
                 doc: updated.clone(),
             });
         }
+        let extra_kws: Vec<String> = guard
+            .keywords
+            .get(&(updated.user_id.clone(), updated.id.clone()))
+            .map(|list| list.iter().map(|k| k.keyword.clone()).collect())
+            .unwrap_or_default();
+        guard.search_index.upsert_document(&updated, &extra_kws);
         Ok(updated)
     }
 
@@ -357,6 +694,7 @@ impl MemoryRepository for InMemoryStore {
             guard
                 .fact_history
                 .remove(&(user_id.to_string(), node_id.clone()));
+            guard.search_index.remove_node(user_id, node_id);
         }
         Ok(())
     }
@@ -384,6 +722,9 @@ impl MemoryRepository for InMemoryStore {
                 true
             }
         });
+        for node_id in &deleted_nodes {
+            guard.search_index.remove_node(user_id, node_id);
+        }
         Ok(deleted_nodes)
     }
 
@@ -478,18 +819,29 @@ impl MemoryRepository for InMemoryStore {
         let now = Utc::now();
 
         let kw_hits = self
-            .search_keyword_matches(
-                &input.user_id,
-                &input.workspace_id,
-                &input.generation_id,
-                &input.query,
-                top_n * 4,
-                &allowed_types,
-            )
+            .search_keyword_matches(LexicalSearchInput {
+                user_id: input.user_id.clone(),
+                workspace_id: input.workspace_id.clone(),
+                partition_id: String::new(),
+                generation_id: input.generation_id.clone(),
+                query: input.query.clone(),
+                limit: top_n * 4,
+                allowed_types: allowed_types.clone(),
+                categories: input.categories.clone(),
+                topics: input.topics.clone(),
+            })
             .await?;
 
         let score_by_node: HashMap<String, f64> =
             kw_hits.into_iter().map(|m| (m.node_id, m.score)).collect();
+
+        let norm_cats: Vec<String> = input
+            .categories
+            .iter()
+            .map(|c| normalize_category_filter(c))
+            .filter(|c| !c.is_empty())
+            .collect();
+        let norm_topics = normalize_topics(input.topics.iter());
 
         let guard = self.state.read();
         let mut results = Vec::new();
@@ -500,6 +852,18 @@ impl MemoryRepository for InMemoryStore {
                 || !allowed_types.contains(&doc.memory_type)
             {
                 continue;
+            }
+            if !norm_cats.is_empty() {
+                let doc_cat = extract_doc_category(&doc.metadata);
+                if !norm_cats.contains(&doc_cat) {
+                    continue;
+                }
+            }
+            if !norm_topics.is_empty() {
+                let doc_topics = extract_doc_topics(&doc.metadata);
+                if !doc_topics.iter().any(|t| norm_topics.contains(t)) {
+                    continue;
+                }
             }
             if !input.time_tiers.is_empty() && !input.time_tiers.contains(&doc.time_tier) {
                 continue;
@@ -573,102 +937,10 @@ impl MemoryRepository for InMemoryStore {
 
     async fn search_keyword_matches(
         &self,
-        user_id: &str,
-        workspace_id: &str,
-        generation_id: &str,
-        query: &str,
-        limit: usize,
-        allowed_types: &[MemoryType],
+        input: LexicalSearchInput,
     ) -> DomainResult<Vec<KeywordMatch>> {
-        let terms = extract_query_terms(query);
-        if terms.is_empty() {
-            return Ok(Vec::new());
-        }
-        let limit = if limit == 0 { 20 } else { limit };
         let guard = self.state.read();
-
-        let mut corpus: Vec<(String, String, Vec<String>)> = Vec::new();
-        for doc in guard.documents.values() {
-            if doc.user_id != user_id
-                || !matches_workspace_filter(workspace_id, user_id, &doc.workspace_id)
-                || !matches_doc_generation(generation_id, doc)
-                || (!allowed_types.is_empty() && !allowed_types.contains(&doc.memory_type))
-            {
-                continue;
-            }
-            let mut kws = extract_metadata_keywords(doc);
-            if let Some(stored) = guard.keywords.get(&(user_id.to_string(), doc.id.clone())) {
-                kws.extend(stored.iter().map(|k| k.keyword.clone()));
-            }
-            corpus.push((doc.node_id.clone(), doc.content.clone(), kws));
-        }
-
-        // Also include key memories if allowed.
-        if allowed_types.is_empty() || allowed_types.contains(&MemoryType::KeyMemory) {
-            for km in guard.key_memories.values() {
-                if km.user_id != user_id
-                    || !matches_workspace_filter(workspace_id, user_id, &km.workspace_id)
-                {
-                    continue;
-                }
-                let node_id = if km.node_id.is_empty() {
-                    format!("node:key_memory:{}", km.id)
-                } else {
-                    km.node_id.clone()
-                };
-                if !corpus.iter().any(|(nid, _, _)| nid == &node_id) {
-                    corpus.push((
-                        node_id,
-                        format!("{}: {}", km.key, km.value),
-                        vec![km.key.clone()],
-                    ));
-                }
-            }
-        }
-
-        if corpus.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let total_docs = corpus.len();
-        let total_len: usize = corpus
-            .iter()
-            .map(|(_, content, _)| content.split_whitespace().count().max(1))
-            .sum();
-        let avg_doc_len = total_len as f64 / total_docs as f64;
-
-        let mut doc_freq: HashMap<String, usize> = HashMap::new();
-        for (_, content, kws) in &corpus {
-            let lowered = content.to_lowercase();
-            let kw_lower: HashSet<String> = kws.iter().map(|k| k.trim().to_lowercase()).collect();
-            for term in &terms {
-                if lowered.contains(term.as_str()) || kw_lower.contains(term) {
-                    *doc_freq.entry(term.clone()).or_insert(0) += 1;
-                }
-            }
-        }
-
-        let mut matches = Vec::new();
-        for (node_id, content, kws) in &corpus {
-            let (score, matched_terms) =
-                score_lexical_document(&terms, &doc_freq, total_docs, avg_doc_len, content, kws);
-            if matched_terms > 0 && score > 0.0 {
-                matches.push(KeywordMatch {
-                    node_id: node_id.clone(),
-                    score,
-                    matched_terms,
-                });
-            }
-        }
-
-        matches.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| b.matched_terms.cmp(&a.matched_terms))
-                .then_with(|| a.node_id.cmp(&b.node_id))
-        });
-        matches.truncate(limit);
-        Ok(matches)
+        Ok(guard.search_index.search(&input))
     }
 
     async fn search_facts_at(&self, input: SearchInput) -> DomainResult<Vec<MemoryDocument>> {
@@ -963,9 +1235,19 @@ impl MemoryRepository for InMemoryStore {
             kw.updated_at = now;
         }
         let mut guard = self.state.write();
+        let extra_kws: Vec<String> = keywords.iter().map(|k| k.keyword.clone()).collect();
         guard
             .keywords
             .insert((user_id.to_string(), summary_id.to_string()), keywords);
+        let matching_docs: Vec<MemoryDocument> = guard
+            .documents
+            .values()
+            .filter(|d| d.user_id == user_id && d.id == summary_id)
+            .cloned()
+            .collect();
+        for doc in matching_docs {
+            guard.search_index.upsert_document(&doc, &extra_kws);
+        }
         Ok(())
     }
 
@@ -1098,6 +1380,7 @@ impl MemoryRepository for InMemoryStore {
         km.time_tier = classify_time_tier(Some(activity), now);
 
         let mut guard = self.state.write();
+        guard.search_index.upsert_key_memory(&km);
         guard.key_memories.insert(
             (km.user_id.clone(), km.workspace_id.clone(), km.key.clone()),
             km,
@@ -1113,9 +1396,17 @@ impl MemoryRepository for InMemoryStore {
     ) -> DomainResult<()> {
         let ws = resolve_workspace(user_id, workspace_id);
         let mut guard = self.state.write();
-        guard
+        if let Some(removed) = guard
             .key_memories
-            .remove(&(user_id.to_string(), ws, key.to_string()));
+            .remove(&(user_id.to_string(), ws, key.to_string()))
+        {
+            let node_id = if removed.node_id.is_empty() {
+                format!("node:key_memory:{}", removed.id)
+            } else {
+                removed.node_id
+            };
+            guard.search_index.remove_node(user_id, &node_id);
+        }
         Ok(())
     }
 

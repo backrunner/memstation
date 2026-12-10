@@ -49,8 +49,9 @@ MEMSTATION_RERANK_LOCAL_ALIAS=qwen3-reranker-4b-mxfp8
 
 # Optional: co-host local Apple Silicon Metal embeddings in the same process
 EMBEDDING_MODEL=mlx:mlx-community/Qwen3-Embedding-0.6B-mxfp8
-# Align Matryoshka dimensions with pgvector HNSW partial indexes (768, 1024, 1536, 3072):
-# Qwen3-Embedding-0.6B is natively 1024d; for 4B (2560d) or 8B (4096d), set 1024 or 1536.
+# Align Matryoshka dimensions with pgvector HNSW partial indexes (768, 1024, 1536, 2048, 2560, 3072):
+# Qwen3-Embedding-0.6B (1024d) and 4B (2560d halfvec) hit partial HNSW indexes natively without truncation;
+# for 8B (4096d), set 2560 or 3072 to stay high-dimensional while hitting halfvec HNSW.
 MEMSTATION_EMBEDDING_DIMENSIONS=0
 ```
 
@@ -64,7 +65,7 @@ For lower online latency on Apple Silicon, `MEMSTATION_RERANK_LOCAL_MODEL` can a
 | `MEMSTATION_RERANK_LOCAL_RUNTIME` | `off` | `off`, `auto` (Apple Silicon prefers in-process `memstation-metal` for non-GGUF models, else `llama`), `mlx`, or `llama`. |
 | `MEMSTATION_RERANK_LOCAL_MODEL` | *(optional if embed enabled)* | Hugging Face safetensors/MXFP8 repo ID / local directory for Metal, or ranking-capable `.gguf` path for `llama`. |
 | `MEMSTATION_EMBEDDING_LOCAL_MODEL` | *(optional)* | Default local Metal embedding model when `EMBEDDING_MODEL` is unset (otherwise `EMBEDDING_MODEL=mlx:<repo>` activates it automatically). |
-| `MEMSTATION_EMBEDDING_DIMENSIONS` | `0` (native) | Optional Matryoshka dimension cap (`768`, `1024`, `1536`, or `3072` to hit pgvector HNSW indexes). |
+| `MEMSTATION_EMBEDDING_DIMENSIONS` | `0` (native) | Optional Matryoshka dimension cap (`768`, `1024`, `1536`, `2048`, `2560`, or `3072` to hit pgvector HNSW indexes; prefer high dimensions with `halfvec` over aggressive truncation). |
 | `MEMSTATION_MLX_LOCAL_URL` | *(auto-discovered)* | Optional external shared `memstation reranker` loopback URL (e.g. `http://127.0.0.1:18082`) for standalone launcher mode. |
 | `MEMSTATION_MLX_LOCAL_API_KEY` | *(empty)* | Bearer token for `MEMSTATION_MLX_LOCAL_URL` when externally managed. |
 | `MEMSTATION_RERANK_LOCAL_ALIAS` | `local-ranker` | Model alias exposed as `rerank_compatible:<alias>` when `MEMSTATION_RERANK_MODEL` is unset. |
@@ -128,7 +129,7 @@ The `llama.cpp` launcher binds loopback and uses a 32768-token context (the mode
 
 ## Bounds and failures
 
-The default candidate multiplier is 6, minimum 20, maximum 50. A wider pool raises recall at no generation-token cost, but each rerank takes proportionally longer on a local model. Change these in System settings or `MEMSTATION_RERANK_CANDIDATE_MULTIPLIER`, `MEMSTATION_RERANK_MIN_CANDIDATES`, `MEMSTATION_RERANK_MAX_CANDIDATES`.
+The default candidate multiplier is 6, minimum 30, maximum 100. A wider Stage-1 pool raises recall at no generation-token cost (and Stage-2 cascade still refines only top `K=20`), while each rerank scales linearly with Stage-1 candidate count. Change these in System settings or `MEMSTATION_RERANK_CANDIDATE_MULTIPLIER`, `MEMSTATION_RERANK_MIN_CANDIDATES`, `MEMSTATION_RERANK_MAX_CANDIDATES`.
 
 Calls use the existing provider timeout, retry and telemetry path. Unknown/duplicate indexes, missing fields, nonfinite/out-of-range scores and incomplete batches cannot partially modify ranking. Provider failures fall back to the original candidate scores. Cancellation of the caller remains cancellation. Engine diagnostics and trace attributes distinguish `disabled`, `skipped`, `applied`, and `degraded`; they contain fixed error codes, not upstream response bodies or credentials.
 
@@ -142,8 +143,9 @@ visible for explaining candidate admission, but are not late relevance bonuses.
 Historical validity, explicit time filters and authorization still run before ranking.
 
 Without a configured model, or when inference fails validation, bounded hybrid
-relevance is `clamp(max(dense, lexical, graph), 0, 1)` with the same bounded
-secondary factors. Invalid batches apply atomically: they never partly overwrite
+relevance combines dense and BM25 lexical agreement (`primary + (1 - primary) * secondary * 0.50`
+when both channels fire, preserving single-channel scores when only one fires) then takes
+`clamp(max(direct, entity, graph), 0, 1)` with the same bounded secondary factors. Invalid batches apply atomically: they never partly overwrite
 scores. Components identify `relevance_v1` or `hybrid_v2` according to the signal
 actually used. These are diagnostic labels, not configurable alternate policies.
 Clear the model reference to disable reranking. Removed settings are rejected.

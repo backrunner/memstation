@@ -995,7 +995,7 @@ async fn handle_embedding_generate(services: &WorkerServices, job: &QueuedJob) -
         )
         .await?;
 
-    let (node_type, partition_id, content) = if let Some(doc) = docs.into_iter().find(|d| {
+    let (node_type, partition_id, category, topics, content) = if let Some(doc) = docs.into_iter().find(|d| {
         d.node_id == payload.node_id
             && (payload.node_type.is_empty() || d.memory_type.as_str() == payload.node_type)
     }) {
@@ -1003,7 +1003,9 @@ async fn handle_embedding_generate(services: &WorkerServices, job: &QueuedJob) -
             ws = doc.workspace_id.clone();
         }
         let text = embedding_content_for_document(&doc);
-        (doc.memory_type, doc.partition_id, text)
+        let category = memstation_domain::extract_doc_category(&doc.metadata);
+        let topics = memstation_domain::extract_doc_topics(&doc.metadata);
+        (doc.memory_type, doc.partition_id, category, topics, text)
     } else if payload.node_type == MemoryType::KeyMemory.as_str() {
         let kms = services
             .memories
@@ -1016,10 +1018,18 @@ async fn handle_embedding_generate(services: &WorkerServices, job: &QueuedJob) -
             );
             return Ok(());
         };
+        let cat = memstation_domain::normalize_category_filter(&km.category);
+        let text = if cat.is_empty() {
+            format!("{}: {}", km.key, km.value)
+        } else {
+            format!("[key_memory | category: {cat}]\n{}: {}", km.key, km.value)
+        };
         (
             MemoryType::KeyMemory,
             String::new(),
-            format!("{}: {}", km.key, km.value),
+            cat,
+            Vec::new(),
+            text,
         )
     } else {
         tracing::info!(
@@ -1060,6 +1070,8 @@ async fn handle_embedding_generate(services: &WorkerServices, job: &QueuedJob) -
             generation_id: gen_info.generation_id,
             node_id: payload.node_id,
             node_type,
+            category,
+            topics,
             embedding_version: gen_info.embedding_version,
             embedding_model: if embed_res.model.trim().is_empty() {
                 gen_info.embedding_model
@@ -1928,6 +1940,8 @@ async fn replay_snapshot_into_generation(
                 generation_id: gen_info.generation_id.clone(),
                 node_id: doc.node_id.clone(),
                 node_type: doc.memory_type.clone(),
+                category: memstation_domain::extract_doc_category(&doc.metadata),
+                topics: memstation_domain::extract_doc_topics(&doc.metadata),
                 embedding_version: gen_info.embedding_version,
                 embedding_model: if emb.model.trim().is_empty() {
                     gen_info.embedding_model.clone()
@@ -2875,32 +2889,7 @@ async fn invalidate_key_memory_cache(services: &WorkerServices, user_id: &str, w
 }
 
 pub(crate) fn embedding_content_for_document(doc: &MemoryDocument) -> String {
-    let content = doc.content.trim();
-    if doc.memory_type != MemoryType::Summary {
-        return if content.is_empty() {
-            doc.node_id.clone()
-        } else {
-            content.to_string()
-        };
-    }
-
-    let mut parts = Vec::with_capacity(3);
-    if !content.is_empty() {
-        parts.push(content.to_string());
-    }
-    let topic = metadata_string(&doc.metadata, "topic_label");
-    if !topic.is_empty() {
-        parts.push(format!("Topic: {topic}"));
-    }
-    let keywords = json_string_vec(doc.metadata.get("keywords"));
-    if !keywords.is_empty() {
-        parts.push(format!("Keywords: {}", keywords.join(", ")));
-    }
-    if parts.is_empty() {
-        doc.node_id.clone()
-    } else {
-        parts.join("\n")
-    }
+    memstation_domain::indexed_document_text(doc)
 }
 
 fn build_conversation_evidences(

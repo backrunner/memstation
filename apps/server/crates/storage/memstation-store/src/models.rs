@@ -202,6 +202,10 @@ pub struct VectorUpsert {
     pub generation_id: String,
     pub node_id: String,
     pub node_type: MemoryType,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub topics: Vec<String>,
     #[serde(default = "default_embedding_version")]
     pub embedding_version: i32,
     #[serde(default)]
@@ -231,9 +235,38 @@ pub struct VectorSearchInput {
     pub embedding_model: String,
     #[serde(default)]
     pub allowed_types: Vec<MemoryType>,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub topics: Vec<String>,
     pub query_vector: Vec<f32>,
     #[serde(default = "default_top_k")]
     pub top_k: usize,
+}
+
+/// Scoped inverted-BM25 lexical search request for `MemoryRepository`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct LexicalSearchInput {
+    pub user_id: String,
+    #[serde(default)]
+    pub workspace_id: String,
+    #[serde(default)]
+    pub partition_id: String,
+    #[serde(default)]
+    pub generation_id: String,
+    pub query: String,
+    #[serde(default = "default_lexical_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub allowed_types: Vec<MemoryType>,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub topics: Vec<String>,
+}
+
+fn default_lexical_limit() -> usize {
+    20
 }
 
 fn default_top_k() -> usize {

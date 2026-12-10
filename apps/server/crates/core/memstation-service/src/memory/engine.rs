@@ -12,9 +12,12 @@ use memstation_domain::{
     MEMORY_CONTEXT_BLOCK_METADATA_KEY, MEMORY_RELATION_MENTIONS_ENTITY,
     MEMORY_SYNTHETIC_TURN_METADATA_KEY, MemoryDocument, MemoryType, MessageRole, Mode,
     RelationQuery, SearchInput, SearchResult, ToolDefinition, UnifiedMessage, UnifiedRequest,
-    metadata_string, personal_workspace_id, validate_relation_mode,
+    extract_doc_category, extract_doc_topics, metadata_string, normalize_category_filter,
+    normalize_topics, personal_workspace_id, validate_relation_mode,
 };
-use memstation_store::{MemoryRepository, VectorSearchInput, VectorSearchResult, VectorStore};
+use memstation_store::{
+    LexicalSearchInput, MemoryRepository, VectorSearchInput, VectorSearchResult, VectorStore,
+};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -32,7 +35,8 @@ use super::reranking::{
     RerankConfig, RerankDiagnostics, SearchCandidate, rerank_candidates, rerank_eligible,
 };
 use super::scoring::{
-    ScoreComponents, SearchVariant, balance_seed_channels, combine_direct_signal, score_document_at,
+    ScoreComponents, SearchVariant, balance_seed_channels, combine_direct_signal,
+    fuse_channel_ranks_rrf, score_document_at,
 };
 
 /// Pre-graph seed admission diagnostics.
@@ -298,14 +302,17 @@ impl MemoryEngine {
             let t0 = Instant::now();
             let res = self
                 .repo
-                .search_keyword_matches(
-                    &input.user_id,
-                    &input.workspace_id,
-                    &input.generation_id,
-                    &query,
-                    recall_limit,
-                    &repo_types,
-                )
+                .search_keyword_matches(LexicalSearchInput {
+                    user_id: input.user_id.clone(),
+                    workspace_id: input.workspace_id.clone(),
+                    partition_id: String::new(),
+                    generation_id: input.generation_id.clone(),
+                    query: query.clone(),
+                    limit: recall_limit,
+                    allowed_types: repo_types.clone(),
+                    categories: input.categories.clone(),
+                    topics: input.topics.clone(),
+                })
                 .await;
             (res, t0.elapsed().as_secs_f64() * 1000.0)
         };
@@ -402,11 +409,19 @@ impl MemoryEngine {
             return Ok(res);
         }
 
+        let rrf_scores = fuse_channel_ranks_rrf(
+            &[&semantic_scores, &keyword_scores, &entities.scores],
+            60.0,
+        );
         let mut base_node_ids: Vec<String> = seed_scores.keys().cloned().collect();
         base_node_ids.sort_by(|a, b| {
+            let ra = rrf_scores.get(a).copied().unwrap_or(0.0);
+            let rb = rrf_scores.get(b).copied().unwrap_or(0.0);
             let sa = seed_scores.get(a).copied().unwrap_or(0.0);
             let sb = seed_scores.get(b).copied().unwrap_or(0.0);
-            sb.total_cmp(&sa).then_with(|| a.cmp(b))
+            rb.total_cmp(&ra)
+                .then_with(|| sb.total_cmp(&sa))
+                .then_with(|| a.cmp(b))
         });
 
         let seed_budget = RelationQuery {
@@ -780,6 +795,8 @@ impl MemoryEngine {
                 embedding_version,
                 embedding_model: emb.model,
                 allowed_types,
+                categories: input.categories.clone(),
+                topics: input.topics.clone(),
                 query_vector: emb.vector,
                 top_k,
             })
@@ -1714,6 +1731,8 @@ fn append_memory_tools(tools: &mut Vec<ToolDefinition>, tool_write_enabled: bool
                     "relation_mode": {"type": "string", "enum": ["neighborhood", "evidence", "dependencies", "dependents", "conflicts"]},
                     "entity_scope": {"type": "string"},
                     "types": {"type": "array", "items": {"type": "string", "enum": ["summary", "segment", "impression", "fact", "key_memory"]}},
+                    "categories": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit fact/memory facet filters (e.g. preference, health, work). Leave empty for open recall."},
+                    "topics": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit multi-label topic filters. Leave empty for open recall."},
                     "date_from": {"type": "string"},
                     "date_to": {"type": "string"},
                     "time_tiers": {"type": "array", "items": {"type": "string", "enum": ["active", "short_term", "long_term", "archived"]}}
@@ -1827,6 +1846,23 @@ fn matches_search_document(doc: &MemoryDocument, input: &SearchInput) -> bool {
             .any(|a| input.subject_actor_ids.contains(a))
     {
         return false;
+    }
+    if !input.categories.is_empty() {
+        let doc_cat = extract_doc_category(&doc.metadata);
+        if !input
+            .categories
+            .iter()
+            .any(|c| normalize_category_filter(c) == doc_cat)
+        {
+            return false;
+        }
+    }
+    if !input.topics.is_empty() {
+        let wanted_topics = normalize_topics(input.topics.iter());
+        let doc_topics = extract_doc_topics(&doc.metadata);
+        if !wanted_topics.is_empty() && !doc_topics.iter().any(|t| wanted_topics.contains(t)) {
+            return false;
+        }
     }
     true
 }

@@ -442,6 +442,8 @@ export async function searchAdminMemories(
     dateFrom?: string;
     dateTo?: string;
     timeTiers?: string[];
+    categories?: string[];
+    topics?: string[];
   }
 ): Promise<SearchMemoriesResult> {
   const suffix = payload.userId?.trim() ? `?user_id=${encodeURIComponent(payload.userId.trim())}` : '';
@@ -458,6 +460,8 @@ export async function searchAdminMemories(
       date_from: payload.dateFrom ?? '',
       date_to: payload.dateTo ?? '',
       time_tiers: payload.timeTiers ?? [],
+      categories: payload.categories ?? [],
+      topics: payload.topics ?? [],
       min_score: payload.minScore ?? 0
     })
   });

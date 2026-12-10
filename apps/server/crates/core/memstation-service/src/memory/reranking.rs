@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use memstation_domain::{
     MemoryDocument, MemoryType, RerankCascadeInput, RerankDocument, RerankInput, RerankResult,
-    SearchInput,
+    SearchInput, extract_doc_category, extract_doc_topics, metadata_string,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,8 +33,8 @@ impl Default for RerankConfig {
             cascade_top_k: 20,
             candidate_selection: "balanced".into(),
             candidate_multiplier: 6,
-            min_candidates: 20,
-            max_candidates: 50,
+            min_candidates: 30,
+            max_candidates: 100,
         }
     }
 }
@@ -146,12 +146,73 @@ pub struct SearchCandidate {
 }
 
 /// Formats a [`MemoryDocument`] for cross-encoder reranking.
+///
+/// Supplies concise structured disambiguation headers (`category`, `topics`, `subject`,
+/// `fact_key`, validity window, `title`) for facts and typed memories while keeping raw
+/// segments lean.
 pub fn rerank_document_text(doc: &MemoryDocument) -> String {
     let content = doc.content.trim();
     if content.is_empty() {
         return String::new();
     }
-    format!("[{}] {}", doc.memory_type.as_str(), content)
+    match doc.memory_type {
+        MemoryType::Fact => {
+            let mut tags = vec!["fact".to_string()];
+            let cat = extract_doc_category(&doc.metadata);
+            if !cat.is_empty() {
+                tags.push(format!("category: {cat}"));
+            }
+            let topics = extract_doc_topics(&doc.metadata);
+            if !topics.is_empty() {
+                tags.push(format!("topics: {}", topics.join(", ")));
+            }
+            let subject = metadata_string(&doc.metadata, "subject");
+            if !subject.is_empty() {
+                tags.push(format!("subject: {subject}"));
+            }
+            let key = metadata_string(&doc.metadata, "fact_key");
+            if !key.is_empty() {
+                tags.push(format!("key: {key}"));
+            }
+            if let Some(from) = doc.valid_from {
+                if let Some(to) = doc.valid_to {
+                    tags.push(format!(
+                        "valid: {}..{}",
+                        from.format("%Y-%m-%d"),
+                        to.format("%Y-%m-%d")
+                    ));
+                } else {
+                    tags.push(format!("valid: {}..", from.format("%Y-%m-%d")));
+                }
+            }
+            format!("[{}] {}", tags.join(" | "), content)
+        }
+        MemoryType::Impression => {
+            let mut tags = vec!["impression".to_string()];
+            let subject = metadata_string(&doc.metadata, "subject");
+            if !subject.is_empty() {
+                tags.push(format!("subject: {subject}"));
+            }
+            let sentiment = metadata_string(&doc.metadata, "sentiment");
+            if !sentiment.is_empty() {
+                tags.push(format!("sentiment: {sentiment}"));
+            }
+            format!("[{}] {}", tags.join(" | "), content)
+        }
+        MemoryType::Segment => format!("[segment] {content}"),
+        ref other => {
+            let mut tags = vec![other.as_str().to_string()];
+            let title = metadata_string(&doc.metadata, "title");
+            if !title.is_empty() {
+                tags.push(format!("title: {title}"));
+            }
+            let anchor = metadata_string(&doc.metadata, "time_anchor");
+            if !anchor.is_empty() {
+                tags.push(format!("time: {anchor}"));
+            }
+            format!("[{}] {}", tags.join(" | "), content)
+        }
+    }
 }
 
 /// Returns true if a candidate passed rerank admission (or if reranking was not applied).

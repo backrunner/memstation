@@ -2966,10 +2966,11 @@ impl BenchmarkHarness {
 
         for item in &dataset.documents {
             let doc = item.to_domain(reference_time);
+            let indexed_text = memstation_domain::indexed_document_text(&doc);
             let emb_res = embedder
                 .embed(EmbeddingInput {
                     user_id: doc.user_id.clone(),
-                    text: doc.content.clone(),
+                    text: indexed_text.clone(),
                     model: embedding_info.model.clone(),
                     input_type: "document".into(),
                     dimensions: 0,
@@ -2989,9 +2990,11 @@ impl BenchmarkHarness {
                     generation_id: doc.generation_id.clone(),
                     node_id: doc.node_id.clone(),
                     node_type: doc.memory_type.clone(),
+                    category: memstation_domain::extract_doc_category(&doc.metadata),
+                    topics: memstation_domain::extract_doc_topics(&doc.metadata),
                     embedding_version: 1,
                     embedding_model: embedding_info.model.clone(),
-                    content_hash: sha256_str(&doc.content),
+                    content_hash: sha256_str(&indexed_text),
                     vector: emb_res.vector,
                 })
                 .await
@@ -3938,7 +3941,8 @@ impl MemoryLlmGenerator for RecoveryFixtureLlm {
                 return Ok(json!({
                     "facts": [{
                         "key": "projects",
-                        "category": "rollout",
+                        "category": "work",
+                        "topics": ["rollout"],
                         "subject": "user",
                         "content": text,
                         "importance": 1.5,
@@ -4689,6 +4693,8 @@ pub async fn run_store_load(args: &EvalStoreLoadArgs) -> Result<StoreLoadReport>
                             generation_id: gen_id,
                             node_id,
                             node_type: MemoryType::Entity,
+                            category: String::new(),
+                            topics: Vec::new(),
                             embedding_version: 1,
                             embedding_model: model,
                             content_hash: sha256_str(&content),
@@ -4705,16 +4711,23 @@ pub async fn run_store_load(args: &EvalStoreLoadArgs) -> Result<StoreLoadReport>
 
             if let Some(first_vec) = templates.first() {
                 let vec_json = serde_json::to_string(first_vec)?;
-                if let Ok(plan_val) = sqlx::query_scalar::<_, Value>(
-                    "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT e.node_id FROM memory_embeddings e JOIN memory_nodes n ON n.id = e.node_id AND n.user_id = e.user_id AND n.workspace_id = e.workspace_id AND n.embedding_status = 'ready' AND n.node_type = e.node_type AND n.generation_id = e.generation_id WHERE e.user_id = $1 AND e.embedding_version = 1 AND e.workspace_id = $2 AND e.embedding_model = $3 AND e.generation_id = $4 ORDER BY e.vector <=> $5::vector LIMIT 80",
-                )
-                .bind(&owner)
-                .bind(&ws)
-                .bind(&emb_model)
-                .bind(&gen_id)
-                .bind(&vec_json)
-                .fetch_one(&pool)
-                .await
+                let (vec_col, cast_expr, has_ann) = memstation_store::pgvector_ann_cast(first_vec.len());
+                let dim_clause = if has_ann {
+                    format!(" AND vector_dims(e.vector) = {}", first_vec.len())
+                } else {
+                    String::new()
+                };
+                let explain_sql = format!(
+                    "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT e.node_id FROM memory_embeddings e JOIN memory_nodes n ON n.id = e.node_id AND n.user_id = e.user_id AND n.workspace_id = e.workspace_id AND n.embedding_status = 'ready' AND n.access_status = 'active' WHERE e.user_id = $1 AND e.embedding_version = 1 AND e.workspace_id = $2 AND e.embedding_model = $3 AND e.generation_id = $4{dim_clause} ORDER BY {vec_col} <=> $5{cast_expr} LIMIT 80"
+                );
+                if let Ok(plan_val) = sqlx::query_scalar::<_, Value>(sqlx::AssertSqlSafe(explain_sql))
+                    .bind(&owner)
+                    .bind(&ws)
+                    .bind(&emb_model)
+                    .bind(&gen_id)
+                    .bind(&vec_json)
+                    .fetch_one(&pool)
+                    .await
                 {
                     explain = Some(plan_val);
                 }

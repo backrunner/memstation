@@ -169,6 +169,8 @@ message SearchRequest {
  string relation_mode = 13;
  string entity_scope = 14;
  repeated string subject_actor_ids = 15;
+ repeated string categories = 16;
+ repeated string topics = 17;
 }
 
 message SearchResponse {

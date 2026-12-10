@@ -325,6 +325,10 @@ pub struct SearchInput {
     pub entity_scope: String,
     #[serde(default)]
     pub subject_actor_ids: Vec<String>,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub topics: Vec<String>,
 }
 
 fn default_top_n() -> usize {
@@ -581,4 +585,271 @@ pub struct SourceSummary {
     pub revision: i64,
     pub speaker_actor_id: String,
     pub status: String,
+}
+
+/// Canonical controlled facet taxonomy for structured facts.
+///
+/// Facts remain in one unified relational & vector store (never sharded by topic);
+/// `category` provides one stable primary facet while multi-label `topics` capture
+/// cross-cutting themes without hard-routing recall loss.
+pub const FACT_CATEGORIES: &[&str] = &[
+    "identity",
+    "preference",
+    "relationship",
+    "work",
+    "health",
+    "schedule",
+    "location",
+    "travel",
+    "skill",
+    "finance",
+    "opinion",
+    "event",
+    "general",
+];
+
+/// Parses a fact category strictly against [`FACT_CATEGORIES`] (case/whitespace normalized).
+pub fn parse_fact_category(raw: &str) -> Option<&'static str> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    FACT_CATEGORIES.iter().copied().find(|&c| c == normalized)
+}
+
+/// Normalizes a free-form or controlled category label for filtering and indexing.
+pub fn normalize_category_filter(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
+/// Normalizes a single topic tag to lowercase trimmed snake/token form (max 64 chars).
+pub fn normalize_topic_tag(raw: &str) -> String {
+    let trimmed = raw.trim().to_lowercase();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len().min(64));
+    let mut last_sep = false;
+    for ch in trimmed.chars() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+            last_sep = false;
+        } else if ch.is_whitespace() || ch == '/' || ch == '.' || ch == ':' {
+            if !last_sep && !out.is_empty() {
+                out.push('_');
+                last_sep = true;
+            }
+        }
+        if out.chars().count() >= 64 {
+            break;
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+/// Normalizes, deduplicates, and caps a slice of topic tags (max 8 unique tags).
+pub fn normalize_topics<I, S>(items: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        let tag = normalize_topic_tag(item.as_ref());
+        if !tag.is_empty() && seen.insert(tag.clone()) {
+            out.push(tag);
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Extracts a normalized lowercase category string from document metadata.
+pub fn extract_doc_category(metadata: &HashMap<String, Value>) -> String {
+    metadata
+        .get("category")
+        .and_then(Value::as_str)
+        .map(normalize_category_filter)
+        .unwrap_or_default()
+}
+
+/// Extracts normalized multi-label topic tags from document metadata (`metadata.topics`).
+pub fn extract_doc_topics(metadata: &HashMap<String, Value>) -> Vec<String> {
+    let Some(Value::Array(arr)) = metadata.get("topics") else {
+        return Vec::new();
+    };
+    normalize_topics(arr.iter().filter_map(Value::as_str))
+}
+
+fn meta_str(metadata: &HashMap<String, Value>, key: &str) -> String {
+    metadata
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn meta_str_vec(metadata: &HashMap<String, Value>, key: &str) -> Vec<String> {
+    let Some(Value::Array(arr)) = metadata.get(key) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn format_validity_window(
+    valid_from: Option<DateTime<Utc>>,
+    valid_to: Option<DateTime<Utc>>,
+) -> String {
+    match (valid_from, valid_to) {
+        (Some(from), Some(to)) => {
+            format!("{}..{}", from.format("%Y-%m-%d"), to.format("%Y-%m-%d"))
+        }
+        (Some(from), None) => format!("{}..", from.format("%Y-%m-%d")),
+        (None, Some(to)) => format!("..{}", to.format("%Y-%m-%d")),
+        (None, None) => String::new(),
+    }
+}
+
+/// Canonical structured text view used for dense vector embedding and unified search indexing.
+///
+/// Preserves raw `doc.content` untouched on stored records while supplying structured
+/// disambiguation context (`category`, `topics`, `subject`, `fact_key`, temporal window,
+/// `title`, `canonical_name`) so single-vector embeddings and sparse indexes do not lose
+/// subject/facet attribution on atomic facts and typed memories.
+pub fn indexed_document_text(doc: &MemoryDocument) -> String {
+    let content = doc.content.trim();
+    match doc.memory_type {
+        MemoryType::Summary => {
+            let mut parts = Vec::with_capacity(3);
+            if !content.is_empty() {
+                parts.push(content.to_string());
+            }
+            let topic = meta_str(&doc.metadata, "topic_label");
+            if !topic.is_empty() {
+                parts.push(format!("Topic: {topic}"));
+            }
+            let keywords = meta_str_vec(&doc.metadata, "keywords");
+            if !keywords.is_empty() {
+                parts.push(format!("Keywords: {}", keywords.join(", ")));
+            }
+            if parts.is_empty() {
+                doc.node_id.clone()
+            } else {
+                parts.join("\n")
+            }
+        }
+        MemoryType::Fact => {
+            let mut header = Vec::new();
+            let cat = extract_doc_category(&doc.metadata);
+            if !cat.is_empty() {
+                header.push(format!("category: {cat}"));
+            }
+            let topics = extract_doc_topics(&doc.metadata);
+            if !topics.is_empty() {
+                header.push(format!("topics: {}", topics.join(", ")));
+            }
+            let subject = meta_str(&doc.metadata, "subject");
+            if !subject.is_empty() {
+                header.push(format!("subject: {subject}"));
+            }
+            let fact_key = meta_str(&doc.metadata, "fact_key");
+            if !fact_key.is_empty() {
+                header.push(format!("key: {fact_key}"));
+            }
+            let window = format_validity_window(doc.valid_from, doc.valid_to);
+            if !window.is_empty() {
+                header.push(format!("valid: {window}"));
+            }
+            if header.is_empty() {
+                if content.is_empty() {
+                    doc.node_id.clone()
+                } else {
+                    content.to_string()
+                }
+            } else if content.is_empty() {
+                format!("[fact | {}]", header.join(" | "))
+            } else {
+                format!("[fact | {}]\n{}", header.join(" | "), content)
+            }
+        }
+        MemoryType::Impression => {
+            let mut header = Vec::new();
+            let subject = meta_str(&doc.metadata, "subject");
+            if !subject.is_empty() {
+                header.push(format!("subject: {subject}"));
+            }
+            let sentiment = meta_str(&doc.metadata, "sentiment");
+            if !sentiment.is_empty() {
+                header.push(format!("sentiment: {sentiment}"));
+            }
+            let evaluation = meta_str(&doc.metadata, "evaluation");
+            if !evaluation.is_empty() {
+                header.push(format!("evaluation: {evaluation}"));
+            }
+            if header.is_empty() {
+                if content.is_empty() {
+                    doc.node_id.clone()
+                } else {
+                    content.to_string()
+                }
+            } else if content.is_empty() {
+                format!("[impression | {}]", header.join(" | "))
+            } else {
+                format!("[impression | {}]\n{}", header.join(" | "), content)
+            }
+        }
+        MemoryType::KeyMemory => {
+            let cat = extract_doc_category(&doc.metadata);
+            if cat.is_empty() {
+                if content.is_empty() {
+                    doc.node_id.clone()
+                } else {
+                    content.to_string()
+                }
+            } else if content.is_empty() {
+                format!("[key_memory | category: {cat}]")
+            } else {
+                format!("[key_memory | category: {cat}]\n{content}")
+            }
+        }
+        MemoryType::Segment => {
+            if content.is_empty() {
+                doc.node_id.clone()
+            } else {
+                content.to_string()
+            }
+        }
+        ref other => {
+            let mut header = Vec::new();
+            let title = meta_str(&doc.metadata, "title");
+            if !title.is_empty() {
+                header.push(format!("title: {title}"));
+            }
+            let canonical = meta_str(&doc.metadata, "canonical_name");
+            if !canonical.is_empty() && canonical != title {
+                header.push(format!("name: {canonical}"));
+            }
+            let anchor = meta_str(&doc.metadata, "time_anchor");
+            if !anchor.is_empty() {
+                header.push(format!("time: {anchor}"));
+            }
+            if header.is_empty() {
+                if content.is_empty() {
+                    doc.node_id.clone()
+                } else {
+                    content.to_string()
+                }
+            } else if content.is_empty() {
+                format!("[{} | {}]", other.as_str(), header.join(" | "))
+            } else {
+                format!("[{} | {}]\n{}", other.as_str(), header.join(" | "), content)
+            }
+        }
+    }
 }

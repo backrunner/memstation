@@ -939,6 +939,10 @@ pub struct AdminMemorySearchBody {
     pub date_to: String,
     #[serde(default)]
     pub min_score: f64,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub topics: Vec<String>,
 }
 
 /// `POST /api/admin/memory/search`
@@ -978,6 +982,8 @@ pub async fn admin_memory_search_handler(
             known_at,
             relation_mode: body.relation_mode,
             entity_scope: body.entity_scope,
+            categories: body.categories,
+            topics: body.topics,
             ..Default::default()
         })
         .await

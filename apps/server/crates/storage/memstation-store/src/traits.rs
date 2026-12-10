@@ -15,9 +15,9 @@ use memstation_domain::{
 use crate::models::{
     APIKeyRecord, ActorRecord, BlobObject, ConversationFinalizeInput, ConversationStateUpdate,
     DeletionEntry, DeletionIntent, EmbeddingIndexProfile, EntityNameMatch, KeyMemoryQuery,
-    MemoryGenerationCarry, MemoryGenerationSource, MemoryKeywordRecord, MemorySourceSnapshot,
-    MemoryTombstone, ProviderCredentialRecord, SystemSettingRecord, TokenUsageRecord,
-    VectorSearchInput, VectorSearchResult, VectorUpsert,
+    LexicalSearchInput, MemoryGenerationCarry, MemoryGenerationSource, MemoryKeywordRecord,
+    MemorySourceSnapshot, MemoryTombstone, ProviderCredentialRecord, SystemSettingRecord,
+    TokenUsageRecord, VectorSearchInput, VectorSearchResult, VectorUpsert,
 };
 
 #[async_trait]
@@ -84,12 +84,7 @@ pub trait MemoryRepository: Send + Sync {
 
     async fn search_keyword_matches(
         &self,
-        user_id: &str,
-        workspace_id: &str,
-        generation_id: &str,
-        query: &str,
-        limit: usize,
-        allowed_types: &[MemoryType],
+        input: LexicalSearchInput,
     ) -> DomainResult<Vec<KeywordMatch>>;
 
     async fn search_facts_at(&self, input: SearchInput) -> DomainResult<Vec<MemoryDocument>>;

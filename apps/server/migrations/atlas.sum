@@ -1,4 +1,4 @@
-h1:ORd6MIVxj5t0nZqdOYA7Q764B2wsdheDRMdzQhJ1TFA=
+h1:WhDGOzJeAjCag0pdKodbKUUYoG9Rdpj9F1UCv0x2oM0=
 202603160001_init.sql h1:kSlvetIqfS9bYFjRXLkuf1msnUQNkfu1LMXgMnvQ+P4=
 202603220001_conversation_segments.sql h1:rTllHAUIkJ9m+f1Gb4axHSM9cYfbsGiuDBUfWZKSwWA=
 202604080001_memory_rebuild.sql h1:0pIhGHKtgTZnIMvpdbZGeCpJpbTJeRK2wBi7rncQyLg=
@@ -36,3 +36,4 @@ h1:ORd6MIVxj5t0nZqdOYA7Q764B2wsdheDRMdzQhJ1TFA=
 202610270001_memory_processing_usage.sql h1:v5Tv5gVSraxXwOKTA+ZiKkTKbEAPUqR5ABjpDGp24PY=
 202610270002_entity_name_index.sql h1:mN230zMj6A0mG4Y6ihRUnIoq7FNnYsEvx1WB+dRiJgs=
 202612080001_token_usage_cache_columns.sql h1:tNxrlO2xR15Ti8CKf6wvrSlc/BkGp+7CwYREZPAz98w=
+202612100001_unified_fact_search_bm25_hnsw.sql h1:b5bFAbF24HYgphMaOZFzKiJRdo6u8oduYP0G4/hWMGA=

@@ -182,13 +182,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn discovers_all_37_server_migrations_in_chronological_order() {
+    fn discovers_all_38_server_migrations_in_chronological_order() {
         let dir = default_migrations_dir();
         let migrations = discover_migrations(&dir).expect("discover server migrations");
         assert_eq!(
             migrations.len(),
-            37,
-            "expected exactly 37 SQL migration files"
+            38,
+            "expected exactly 38 SQL migration files"
         );
 
         assert_eq!(
@@ -197,7 +197,7 @@ mod tests {
         );
         assert_eq!(
             migrations.last().unwrap().filename,
-            "202612080001_token_usage_cache_columns.sql"
+            "202612100001_unified_fact_search_bm25_hnsw.sql"
         );
 
         // Strictly ascending lexicographical order and non-empty SQL + 64-char SHA-256 hex checksums.

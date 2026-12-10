@@ -1,8 +1,12 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
-use memstation_domain::{DomainError, DomainResult, MemoryType, personal_workspace_id};
+use memstation_domain::{
+    DomainError, DomainResult, MemoryType, normalize_category_filter, normalize_topics,
+    personal_workspace_id,
+};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -89,9 +93,32 @@ fn ann_vector_sql(dim: usize) -> (&'static str, &'static str, bool) {
         768 => ("e.vector::vector(768)", "::vector(768)", true),
         1024 => ("e.vector::vector(1024)", "::vector(1024)", true),
         1536 => ("e.vector::vector(1536)", "::vector(1536)", true),
+        2048 => ("e.vector::halfvec(2048)", "::halfvec(2048)", true),
+        2560 => ("e.vector::halfvec(2560)", "::halfvec(2560)", true),
         3072 => ("e.vector::halfvec(3072)", "::halfvec(3072)", true),
         _ => ("e.vector", "::vector", false),
     }
+}
+
+/// Public SQL expression helper so diagnostics (`EXPLAIN ANALYZE` in load tests) use the exact
+/// same cast expression as [`PgVectorStore::search_similar`].
+pub fn pgvector_ann_cast(dim: usize) -> (&'static str, &'static str, bool) {
+    ann_vector_sql(dim)
+}
+
+fn normalized_categories(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for c in raw {
+        let n = normalize_category_filter(c);
+        if !n.is_empty() && !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+fn normalized_topics_filter(raw: &[String]) -> Vec<String> {
+    normalize_topics(raw.iter())
 }
 
 fn vector_item_key(user_id: &str, workspace_id: &str, node_id: &str, version: i32) -> String {
@@ -110,15 +137,37 @@ fn deterministic_point_uuid(key: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct PgVectorStore {
     pool: PgPool,
+    /// Cached probe of pgvector `hnsw.iterative_scan` support: 0 = unknown, 1 = unsupported, 2 = supported.
+    iterative_scan_probe: Arc<AtomicU8>,
 }
 
 impl PgVectorStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            iterative_scan_probe: Arc::new(AtomicU8::new(0)),
+        }
     }
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    async fn supports_iterative_scan(&self) -> bool {
+        match self.iterative_scan_probe.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+        let supported = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_settings WHERE name = 'hnsw.iterative_scan')",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap_or(false);
+        self.iterative_scan_probe
+            .store(if supported { 2 } else { 1 }, Ordering::Relaxed);
+        supported
     }
 }
 
@@ -142,21 +191,25 @@ impl VectorStore for PgVectorStore {
             input.embedding_id.clone()
         };
         let literal = format_pgvector(&input.vector);
+        let category = normalize_category_filter(&input.category);
+        let topics = normalize_topics(input.topics.iter());
 
         sqlx::query(
             r#"
             INSERT INTO memory_embeddings (
                 embedding_id, user_id, workspace_id, node_id, node_type,
                 generation_id, embedding_version, embedding_model, content_hash,
-                vector, created_at, updated_at
+                category, topics, vector, created_at, updated_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::vector, NOW(), NOW())
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::vector, NOW(), NOW())
             ON CONFLICT (user_id, node_id, embedding_version) DO UPDATE SET
                 workspace_id = EXCLUDED.workspace_id,
                 node_type = EXCLUDED.node_type,
                 generation_id = EXCLUDED.generation_id,
                 embedding_model = EXCLUDED.embedding_model,
                 content_hash = EXCLUDED.content_hash,
+                category = EXCLUDED.category,
+                topics = EXCLUDED.topics,
                 vector = EXCLUDED.vector,
                 updated_at = NOW()
             "#,
@@ -170,6 +223,8 @@ impl VectorStore for PgVectorStore {
         .bind(version)
         .bind(&input.embedding_model)
         .bind(&input.content_hash)
+        .bind(&category)
+        .bind(&topics)
         .bind(&literal)
         .execute(&self.pool)
         .await
@@ -242,6 +297,8 @@ impl VectorStore for PgVectorStore {
         let dim = input.query_vector.len();
 
         let (vec_col, cast_expr, has_ann_index) = ann_vector_sql(dim);
+        let categories = normalized_categories(&input.categories);
+        let topics = normalized_topics_filter(&input.topics);
 
         let mut qb: QueryBuilder<Postgres> =
             QueryBuilder::new("SELECT e.node_id, e.node_type, 1.0 - (");
@@ -295,6 +352,17 @@ impl VectorStore for PgVectorStore {
             separated.push_unseparated(")");
         }
 
+        if !categories.is_empty() {
+            qb.push(" AND LOWER(e.category) = ANY(");
+            qb.push_bind(categories);
+            qb.push(")");
+        }
+
+        if !topics.is_empty() {
+            qb.push(" AND e.topics && ");
+            qb.push_bind(topics);
+        }
+
         qb.push(" ORDER BY ");
         qb.push(vec_col);
         qb.push(" <=> ");
@@ -303,11 +371,38 @@ impl VectorStore for PgVectorStore {
         qb.push(" ASC LIMIT ");
         qb.push_bind(top_k as i64);
 
-        let rows = qb
-            .build()
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| DomainError::Internal(format!("pgvector search_similar: {e}")))?;
+        // Execute inside a read transaction with tuned HNSW ef_search and iterative_scan
+        // (pgvector >= 0.8) so selective filters never suffer silent HNSW under-recall.
+        let iterative = has_ann_index && self.supports_iterative_scan().await;
+        let rows = if has_ann_index {
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|e| DomainError::Internal(format!("pgvector search begin tx: {e}")))?;
+            let ef_search = (top_k.saturating_mul(2)).clamp(100, 1000).to_string();
+            let _ = sqlx::query("SELECT set_config('hnsw.ef_search', $1, true)")
+                .bind(&ef_search)
+                .execute(&mut *tx)
+                .await;
+            if iterative {
+                let _ = sqlx::query("SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)")
+                    .execute(&mut *tx)
+                    .await;
+            }
+            let rows = qb
+                .build()
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| DomainError::Internal(format!("pgvector search_similar: {e}")))?;
+            let _ = tx.commit().await;
+            rows
+        } else {
+            qb.build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| DomainError::Internal(format!("pgvector search_similar: {e}")))?
+        };
 
         let mut results = Vec::with_capacity(rows.len());
         for row in rows {
@@ -394,6 +489,8 @@ impl QdrantVectorStore {
         let version = input.embedding_version.max(1);
         let key = vector_item_key(&input.user_id, &workspace_id, &input.node_id, version);
         let id = deterministic_point_uuid(&key);
+        let category = normalize_category_filter(&input.category);
+        let topics = normalize_topics(input.topics.iter());
         json!({
             "id": id,
             "vector": input.vector,
@@ -404,6 +501,8 @@ impl QdrantVectorStore {
                 "generation_id": input.generation_id,
                 "node_id": input.node_id,
                 "node_type": input.node_type.as_str(),
+                "category": category,
+                "topics": topics,
                 "embedding_version": version,
                 "embedding_model": input.embedding_model,
                 "content_hash": input.content_hash,
@@ -568,6 +667,14 @@ impl VectorStore for QdrantVectorStore {
         if !input.allowed_types.is_empty() {
             let vals: Vec<&str> = input.allowed_types.iter().map(MemoryType::as_str).collect();
             must.push(json!({ "key": "node_type", "match": { "any": vals } }));
+        }
+        let categories = normalized_categories(&input.categories);
+        if !categories.is_empty() {
+            must.push(json!({ "key": "category", "match": { "any": categories } }));
+        }
+        let topics = normalized_topics_filter(&input.topics);
+        if !topics.is_empty() {
+            must.push(json!({ "key": "topics", "match": { "any": topics } }));
         }
 
         let url = format!(
@@ -736,6 +843,8 @@ impl VectorStore for MilvusVectorStore {
             } else {
                 item.embedding_id
             };
+            let category = normalize_category_filter(&item.category);
+            let topics = normalize_topics(item.topics.iter());
             entities.push(json!({
                 "embedding_id": id,
                 "user_id": item.user_id,
@@ -744,6 +853,8 @@ impl VectorStore for MilvusVectorStore {
                 "generation_id": item.generation_id,
                 "node_id": item.node_id,
                 "node_type": item.node_type.as_str(),
+                "category": category,
+                "topics": topics,
                 "embedding_version": version,
                 "embedding_model": item.embedding_model,
                 "content_hash": item.content_hash,
@@ -871,6 +982,22 @@ impl VectorStore for MilvusVectorStore {
                 .collect();
             filters.push(format!("node_type in [{}]", list.join(", ")));
         }
+        let categories = normalized_categories(&input.categories);
+        if !categories.is_empty() {
+            let list: Vec<String> = categories
+                .iter()
+                .map(|c| format!("\"{}\"", Self::escape_expr_str(c)))
+                .collect();
+            filters.push(format!("category in [{}]", list.join(", ")));
+        }
+        let topics = normalized_topics_filter(&input.topics);
+        if !topics.is_empty() {
+            let list: Vec<String> = topics
+                .iter()
+                .map(|t| format!("\"{}\"", Self::escape_expr_str(t)))
+                .collect();
+            filters.push(format!("array_contains_any(topics, [{}])", list.join(", ")));
+        }
 
         let url = format!("{}/v2/vectordb/entities/search", self.base_url);
         let resp = self
@@ -974,6 +1101,8 @@ impl VectorStore for InMemoryVectorStore {
         validate_vector(&input.vector)?;
         input.workspace_id = effective_workspace(&input.user_id, &input.workspace_id);
         input.embedding_version = input.embedding_version.max(1);
+        input.category = normalize_category_filter(&input.category);
+        input.topics = normalize_topics(input.topics.iter());
         let key = vector_item_key(
             &input.user_id,
             &input.workspace_id,
@@ -1026,6 +1155,9 @@ impl VectorStore for InMemoryVectorStore {
         let version = input.embedding_version.max(1);
         let top_k = input.top_k.max(1);
 
+        let categories = normalized_categories(&input.categories);
+        let topics = normalized_topics_filter(&input.topics);
+
         let mut results: Vec<VectorSearchResult> = Vec::new();
         for entry in self.items.iter() {
             let item = entry.value();
@@ -1051,6 +1183,12 @@ impl VectorStore for InMemoryVectorStore {
                 continue;
             }
             if !input.allowed_types.is_empty() && !input.allowed_types.contains(&item.node_type) {
+                continue;
+            }
+            if !categories.is_empty() && !categories.contains(&item.category) {
+                continue;
+            }
+            if !topics.is_empty() && !item.topics.iter().any(|t| topics.contains(t)) {
                 continue;
             }
             let score = cosine_similarity(&input.query_vector, &item.vector);
