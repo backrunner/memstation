@@ -540,6 +540,7 @@ mod tests {
                     conversation_id: "c1".into(),
                     finalize_status: "ended".into(),
                     reason: "explicit".into(),
+                    ..Default::default()
                 },
                 OutboxEvent {
                     user_id: "u1".into(),
@@ -563,6 +564,7 @@ mod tests {
                     conversation_id: "c1".into(),
                     finalize_status: "ended".into(),
                     reason: "timeout".into(),
+                    ..Default::default()
                 },
                 OutboxEvent::default(),
             )

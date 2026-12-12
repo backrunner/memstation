@@ -322,6 +322,7 @@ async fn end_to_end_finalization_outbox_summary_analysis_supersession_keymemory_
             conversation_id: "conv-1".into(),
             finalize_status: "ended".into(),
             reason: "explicit".into(),
+            ..Default::default()
         })
         .await
         .unwrap();

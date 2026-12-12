@@ -15,8 +15,44 @@ use crate::postgres::{
 use crate::traits::ConversationRepository;
 
 impl PostgresStore {
+    async fn insert_usage(
+        conn: &mut sqlx::PgConnection,
+        mut usage: TokenUsageRecord,
+    ) -> DomainResult<()> {
+        if usage.id.is_empty() {
+            usage.id = Uuid::new_v4().to_string();
+        }
+        usage.workspace_id = resolve_workspace(&usage.user_id, &usage.workspace_id);
+        sqlx::query(
+            r#"
+            INSERT INTO token_usages (
+                id, user_id, workspace_id, conversation_id, provider, model,
+                input_tokens, output_tokens, total_tokens,
+                cached_input_tokens, cache_creation_tokens, cost, created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW(), NOW())
+            "#,
+        )
+        .bind(&usage.id)
+        .bind(&usage.user_id)
+        .bind(&usage.workspace_id)
+        .bind(&usage.conversation_id)
+        .bind(&usage.provider)
+        .bind(&usage.model)
+        .bind(usage.input_tokens)
+        .bind(usage.output_tokens)
+        .bind(usage.total_tokens)
+        .bind(usage.cached_input_tokens)
+        .bind(usage.cache_creation_tokens)
+        .bind(usage.cost)
+        .execute(conn)
+        .await
+        .map_err(|e| map_sqlx_err("record_token_usage", e))?;
+        Ok(())
+    }
+
     async fn load_conversation_messages(
-        &self,
+        conn: &mut sqlx::PgConnection,
         user_id: &str,
         workspace_id: &str,
         conversation_id: &str,
@@ -33,7 +69,7 @@ impl PostgresStore {
         .bind(user_id)
         .bind(workspace_id)
         .bind(conversation_id)
-        .fetch_all(&self.pool)
+        .fetch_all(conn)
         .await
         .map_err(|e| map_sqlx_err("load_conversation_messages", e))?;
 
@@ -64,7 +100,7 @@ impl PostgresStore {
     }
 
     async fn load_conversation_segments(
-        &self,
+        conn: &mut sqlx::PgConnection,
         user_id: &str,
         conversation_id: &str,
         generation_id: &str,
@@ -83,7 +119,7 @@ impl PostgresStore {
         .bind(user_id)
         .bind(conversation_id)
         .bind(generation_id)
-        .fetch_all(&self.pool)
+        .fetch_all(conn)
         .await
         .map_err(|e| map_sqlx_err("load_conversation_segments", e))?;
 
@@ -139,25 +175,28 @@ impl ConversationRepository for PostgresStore {
             .await
             .map_err(|e| map_sqlx_err("persist_exchange begin", e))?;
 
-        let existing_rev: Option<i64> = sqlx::query_scalar(
-            "SELECT write_revision FROM conversations WHERE id = $1 AND user_id = $2",
-        )
-        .bind(&conversation.conversation_id)
-        .bind(&conversation.user_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| map_sqlx_err("persist_exchange check rev", e))?;
-
-        if let Some(expected) = conversation.expected_revision {
-            let current = existing_rev.unwrap_or(0);
-            if current != expected {
+        // Positive revisions require an existing row. Hold it through the upsert so a
+        // concurrent deletion cannot turn a conditional update into an insert.
+        if let Some(expected) = conversation.expected_revision
+            && expected != 0
+        {
+            let current: Option<i64> = sqlx::query_scalar(
+                "SELECT write_revision FROM conversations WHERE id = $1 AND user_id = $2 AND workspace_id = $3 AND agent_id = $4 FOR UPDATE",
+            )
+            .bind(&conversation.conversation_id)
+            .bind(&conversation.user_id)
+            .bind(&workspace_id)
+            .bind(&conversation.agent_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("persist_exchange check rev", e))?;
+            if current != Some(expected) {
                 return Err(DomainError::AccessConflict);
             }
         }
 
-        let next_rev = existing_rev.unwrap_or(0) + 1;
-
-        sqlx::query(
+        // A concurrent first write can race even when no row was found above.
+        let written = sqlx::query(
             r#"
             INSERT INTO conversations (
                 id, user_id, workspace_id, agent_id, partition_id, context_mode,
@@ -165,9 +204,9 @@ impl ConversationRepository for PostgresStore {
                 finalize_status, summary_status, analysis_status, metadata,
                 created_at, updated_at
             )
-            VALUES ($1, $2, $3, $4, '', 'client_history', $5, $6, $7, $8, $9, $10, $11, $12, NOW(), NOW())
+            VALUES ($1, $2, $3, $4, '', 'client_history', 1, $6, $7, $8, $9, $10, $11, $12, NOW(), NOW())
             ON CONFLICT (id) DO UPDATE SET
-                write_revision = EXCLUDED.write_revision,
+                write_revision = conversations.write_revision + 1,
                 request_format = EXCLUDED.request_format,
                 upstream_provider = EXCLUDED.upstream_provider,
                 mode = EXCLUDED.mode,
@@ -176,13 +215,18 @@ impl ConversationRepository for PostgresStore {
                 analysis_status = EXCLUDED.analysis_status,
                 metadata = EXCLUDED.metadata,
                 updated_at = NOW()
+            WHERE conversations.user_id = EXCLUDED.user_id
+              AND conversations.workspace_id = EXCLUDED.workspace_id
+              AND conversations.agent_id = EXCLUDED.agent_id
+              AND conversations.finalize_status = 'active'
+              AND ($5::bigint IS NULL OR conversations.write_revision = $5)
             "#,
         )
         .bind(&conversation.conversation_id)
         .bind(&conversation.user_id)
         .bind(&workspace_id)
         .bind(&conversation.agent_id)
-        .bind(next_rev)
+        .bind(conversation.expected_revision)
         .bind(conversation.request_format.as_str())
         .bind(conversation.provider.as_str())
         .bind(conversation.mode.as_str())
@@ -193,6 +237,10 @@ impl ConversationRepository for PostgresStore {
         .execute(&mut *tx)
         .await
         .map_err(|e| map_sqlx_err("persist_exchange upsert conversation", e))?;
+
+        if written.rows_affected() == 0 {
+            return Err(DomainError::AccessConflict);
+        }
 
         for (idx, msg) in conversation.messages.iter().enumerate() {
             let seq = (idx as i32) + 1;
@@ -236,6 +284,10 @@ impl ConversationRepository for PostgresStore {
             .map_err(|e| map_sqlx_err("persist_exchange upsert message", e))?;
         }
 
+        if let Some(usage) = TokenUsageRecord::for_exchange(&conversation) {
+            Self::insert_usage(&mut tx, usage).await?;
+        }
+
         tx.commit()
             .await
             .map_err(|e| map_sqlx_err("persist_exchange commit", e))?;
@@ -257,6 +309,16 @@ impl ConversationRepository for PostgresStore {
         conversation_id: &str,
         generation_id: &str,
     ) -> DomainResult<ConversationRecord> {
+        // The header, message projection, segments and usage must describe one revision.
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("get_conversation begin", e))?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("get_conversation snapshot", e))?;
         let row = sqlx::query(
             r#"
             SELECT id, user_id, workspace_id, agent_id, write_revision,
@@ -269,7 +331,7 @@ impl ConversationRepository for PostgresStore {
         )
         .bind(user_id)
         .bind(conversation_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| map_sqlx_err("get_conversation", e))?
         .ok_or(DomainError::ConversationNotFound)?;
@@ -280,12 +342,12 @@ impl ConversationRepository for PostgresStore {
         let mode_str: String = get_col(&row, "mode")?;
         let meta: Value = get_col(&row, "metadata")?;
 
-        let messages = self
-            .load_conversation_messages(user_id, &workspace_id, conversation_id)
-            .await?;
-        let segments = self
-            .load_conversation_segments(user_id, conversation_id, generation_id)
-            .await?;
+        let messages =
+            Self::load_conversation_messages(&mut tx, user_id, &workspace_id, conversation_id)
+                .await?;
+        let segments =
+            Self::load_conversation_segments(&mut tx, user_id, conversation_id, generation_id)
+                .await?;
 
         let usage_row = sqlx::query(
             r#"
@@ -301,9 +363,12 @@ impl ConversationRepository for PostgresStore {
         .bind(user_id)
         .bind(&workspace_id)
         .bind(conversation_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|e| map_sqlx_err("get_conversation usage", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("get_conversation commit", e))?;
 
         Ok(ConversationRecord {
             conversation_id: get_col(&row, "id")?,
@@ -491,11 +556,12 @@ impl ConversationRepository for PostgresStore {
             &input.finalize_status
         };
         let res = sqlx::query(
-            "UPDATE conversations SET finalize_status = $3, updated_at = NOW() WHERE user_id = $1 AND id = $2",
+            "UPDATE conversations SET finalize_status = $3, updated_at = NOW() WHERE user_id = $1 AND id = $2 AND workspace_id = $4",
         )
         .bind(&input.user_id)
         .bind(&input.conversation_id)
         .bind(status)
+        .bind(&input.workspace_id)
         .execute(&self.pool)
         .await
         .map_err(|e| map_sqlx_err("finalize_conversation", e))?;
@@ -525,18 +591,30 @@ impl ConversationRepository for PostgresStore {
             r#"
             UPDATE conversations
             SET finalize_status = $3, updated_at = NOW()
-            WHERE user_id = $1 AND id = $2 AND finalize_status = 'active'
+            WHERE user_id = $1 AND id = $2 AND workspace_id = $4 AND finalize_status = 'active'
+              AND ($5::timestamptz IS NULL OR updated_at <= $5)
+              AND ($6::bigint IS NULL OR write_revision = $6)
             "#,
         )
         .bind(&input.user_id)
         .bind(&input.conversation_id)
         .bind(status)
+        .bind(&input.workspace_id)
+        .bind(input.idle_before)
+        .bind(input.expected_revision)
         .execute(&mut *tx)
         .await
         .map_err(|e| map_sqlx_err("request_finalization update", e))?;
 
         if updated.rows_affected() == 0 {
-            tx.rollback().await.ok();
+            let revision: Option<i64> = sqlx::query_scalar(
+                "SELECT write_revision FROM conversations WHERE user_id = $1 AND id = $2 AND workspace_id = $3",
+            ).bind(&input.user_id).bind(&input.conversation_id).bind(&input.workspace_id)
+             .fetch_optional(&mut *tx).await.map_err(|e| map_sqlx_err("request_finalization check revision", e))?;
+            let revision = revision.ok_or(DomainError::ConversationNotFound)?;
+            if input.expected_revision.is_some_and(|r| r != revision) {
+                return Err(DomainError::AccessConflict);
+            }
             return Ok(false);
         }
 
@@ -590,7 +668,7 @@ impl ConversationRepository for PostgresStore {
                 summary_status = COALESCE($4, summary_status),
                 analysis_status = COALESCE($5, analysis_status),
                 updated_at = NOW()
-            WHERE user_id = $1 AND id = $2
+            WHERE user_id = $1 AND id = $2 AND workspace_id = $6
             "#,
         )
         .bind(&input.user_id)
@@ -598,6 +676,7 @@ impl ConversationRepository for PostgresStore {
         .bind(&input.finalize_status)
         .bind(&input.summary_status)
         .bind(&input.analysis_status)
+        .bind(&input.workspace_id)
         .execute(&self.pool)
         .await
         .map_err(|e| map_sqlx_err("update_conversation_state", e))?;
@@ -607,37 +686,13 @@ impl ConversationRepository for PostgresStore {
         Ok(())
     }
 
-    async fn record_token_usage(&self, mut usage: TokenUsageRecord) -> DomainResult<()> {
-        if usage.id.is_empty() {
-            usage.id = Uuid::new_v4().to_string();
-        }
-        usage.workspace_id = resolve_workspace(&usage.user_id, &usage.workspace_id);
-        sqlx::query(
-            r#"
-            INSERT INTO token_usages (
-                id, user_id, workspace_id, conversation_id, provider, model,
-                input_tokens, output_tokens, total_tokens,
-                cached_input_tokens, cache_creation_tokens, cost, created_at, updated_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW(), NOW())
-            "#,
-        )
-        .bind(&usage.id)
-        .bind(&usage.user_id)
-        .bind(&usage.workspace_id)
-        .bind(&usage.conversation_id)
-        .bind(&usage.provider)
-        .bind(&usage.model)
-        .bind(usage.input_tokens)
-        .bind(usage.output_tokens)
-        .bind(usage.total_tokens)
-        .bind(usage.cached_input_tokens)
-        .bind(usage.cache_creation_tokens)
-        .bind(usage.cost)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| map_sqlx_err("record_token_usage", e))?;
-        Ok(())
+    async fn record_token_usage(&self, usage: TokenUsageRecord) -> DomainResult<()> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| map_sqlx_err("record_token_usage acquire", e))?;
+        Self::insert_usage(&mut conn, usage).await
     }
 
     async fn get_token_usage_stats(

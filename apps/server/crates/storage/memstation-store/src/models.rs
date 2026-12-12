@@ -157,6 +157,33 @@ pub struct TokenUsageRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+impl TokenUsageRecord {
+    pub(crate) fn for_exchange(conv: &memstation_domain::ConversationRecord) -> Option<Self> {
+        let response = conv.response.as_ref()?;
+        let usage = &response.usage;
+        if *usage == UsageRecord::default() {
+            return None;
+        }
+        let now = Utc::now();
+        Some(Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            user_id: conv.user_id.clone(),
+            workspace_id: conv.workspace_id.clone(),
+            conversation_id: conv.conversation_id.clone(),
+            provider: response.provider.as_str().to_string(),
+            model: response.model.clone(),
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            total_tokens: usage.total_tokens,
+            cached_input_tokens: usage.cached_input_tokens,
+            cache_creation_tokens: usage.cache_creation_tokens,
+            cost: 0.0,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+}
+
 /// Stored blob metadata row matching `blob_objects`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct BlobObject {
@@ -325,6 +352,12 @@ pub struct MemoryKeywordRecord {
 /// Input to mark a conversation finalized (and optionally enqueue outbox work).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ConversationFinalizeInput {
+    /// Recheck the observed revision while locking the row for explicit finalization.
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
+    /// A timeout scan must not close a conversation that has since received traffic.
+    #[serde(default)]
+    pub idle_before: Option<DateTime<Utc>>,
     pub user_id: String,
     #[serde(default)]
     pub workspace_id: String,

@@ -10,7 +10,7 @@ use memstation_domain::{
     OutboxEvent, UnifiedRequest, UnifiedResponse, personal_workspace_id,
     strip_injected_memory_context,
 };
-use memstation_store::{ConversationFinalizeInput, ConversationRepository, TokenUsageRecord};
+use memstation_store::{ConversationFinalizeInput, ConversationRepository};
 use parking_lot::RwLock;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -152,7 +152,7 @@ impl ConversationService {
         let record = ConversationRecord {
             conversation_id: conversation_id.clone(),
             user_id: req.user_id.clone(),
-            workspace_id: workspace_id.clone(),
+            workspace_id,
             agent_id: req.agent_id.clone(),
             expected_revision: req.expected_conversation_revision,
             revision: 0,
@@ -172,33 +172,6 @@ impl ConversationService {
         };
 
         self.repo.persist_exchange(record).await?;
-
-        if let Some(r) = resp
-            && (r.usage.total_tokens > 0
-                || r.usage.input_tokens > 0
-                || r.usage.output_tokens > 0
-                || r.usage.cached_input_tokens > 0)
-        {
-            let _ = self
-                .repo
-                .record_token_usage(TokenUsageRecord {
-                    id: Uuid::new_v4().to_string(),
-                    user_id: req.user_id.clone(),
-                    workspace_id,
-                    conversation_id: conversation_id.clone(),
-                    provider: r.provider.as_str().to_string(),
-                    model: r.model.clone(),
-                    input_tokens: r.usage.input_tokens,
-                    output_tokens: r.usage.output_tokens,
-                    total_tokens: r.usage.total_tokens,
-                    cached_input_tokens: r.usage.cached_input_tokens,
-                    cache_creation_tokens: r.usage.cache_creation_tokens,
-                    cost: 0.0,
-                    created_at: now,
-                    updated_at: now,
-                })
-                .await;
-        }
 
         Ok(conversation_id)
     }
@@ -249,6 +222,7 @@ impl ConversationService {
             conversation_id: req.conversation_id.clone(),
             finalize_status: status.to_string(),
             reason: reason.to_string(),
+            ..Default::default()
         })
         .await
     }
@@ -323,6 +297,8 @@ impl ConversationService {
                     conversation_id: conv.conversation_id,
                     finalize_status: "timeout".into(),
                     reason: "timeout".into(),
+                    idle_before: Some(before),
+                    ..Default::default()
                 })
                 .await?;
             if finalized {

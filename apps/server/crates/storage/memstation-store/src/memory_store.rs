@@ -1679,8 +1679,12 @@ impl ConversationRepository for InMemoryStore {
             conversation.conversation_id.clone(),
         );
         if let Some(existing) = guard.conversations.get(&key) {
-            if let Some(expected) = conversation.expected_revision
-                && existing.revision != expected
+            if existing.workspace_id != conversation.workspace_id
+                || existing.agent_id != conversation.agent_id
+                || existing.finalize_status != "active"
+                || conversation
+                    .expected_revision
+                    .is_some_and(|r| existing.revision != r)
             {
                 return Err(DomainError::AccessConflict);
             }
@@ -1705,6 +1709,9 @@ impl ConversationRepository for InMemoryStore {
                 ),
                 conversation.segments.clone(),
             );
+        }
+        if let Some(usage) = TokenUsageRecord::for_exchange(&conversation) {
+            guard.token_usages.push(usage);
         }
         guard.conversations.insert(key, conversation);
         Ok(())
@@ -1842,6 +1849,9 @@ impl ConversationRepository for InMemoryStore {
             .conversations
             .get_mut(&(input.user_id.clone(), input.conversation_id.clone()))
             .ok_or(DomainError::ConversationNotFound)?;
+        if conv.workspace_id != input.workspace_id {
+            return Err(DomainError::ConversationNotFound);
+        }
         let status = if input.finalize_status.trim().is_empty() {
             "ended".to_string()
         } else {
@@ -1863,7 +1873,17 @@ impl ConversationRepository for InMemoryStore {
             .conversations
             .get_mut(&(input.user_id.clone(), input.conversation_id.clone()))
             .ok_or(DomainError::ConversationNotFound)?;
-        if conv.finalize_status != "active" {
+        if conv.workspace_id != input.workspace_id {
+            return Err(DomainError::ConversationNotFound);
+        }
+        if input.expected_revision.is_some_and(|r| r != conv.revision) {
+            return Err(DomainError::AccessConflict);
+        }
+        if conv.finalize_status != "active"
+            || input
+                .idle_before
+                .is_some_and(|cutoff| conv.updated_at > cutoff)
+        {
             return Ok(false);
         }
         conv.finalize_status = if input.finalize_status.trim().is_empty() {
@@ -1895,6 +1915,9 @@ impl ConversationRepository for InMemoryStore {
             .conversations
             .get_mut(&(input.user_id, input.conversation_id))
             .ok_or(DomainError::ConversationNotFound)?;
+        if conv.workspace_id != input.workspace_id {
+            return Err(DomainError::ConversationNotFound);
+        }
         if let Some(fs) = input.finalize_status {
             conv.finalize_status = fs;
         }

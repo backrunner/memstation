@@ -213,6 +213,7 @@ pub trait MemoryRepository: Send + Sync {
 
 #[async_trait]
 pub trait ConversationRepository: Send + Sync {
+    /// Commit the conversation, messages and any response usage together.
     async fn persist_exchange(&self, conversation: ConversationRecord) -> DomainResult<()>;
 
     async fn get_conversation(

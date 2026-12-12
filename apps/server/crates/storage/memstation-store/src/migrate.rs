@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 use memstation_domain::{DomainError, DomainResult};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row};
+use sqlx::postgres::PgAdvisoryLock;
+use sqlx::{Connection, PgPool, Row};
 use tracing::{debug, info};
 
 use crate::models::MigrationReport;
@@ -93,6 +94,16 @@ pub fn discover_migrations(dir: &Path) -> DomainResult<Vec<MigrationFile>> {
 /// DDL scripts (`DO $$ ... $$`, functions, triggers, etc.) run cleanly.
 pub async fn run_migrations(pool: &PgPool, migrations_dir: &Path) -> DomainResult<MigrationReport> {
     let migrations = discover_migrations(migrations_dir)?;
+    // Serialize discovery of applied versions and the entire per-file transaction series.
+    // Use the guarded session for every statement, even with a one-connection pool.
+    let session = pool
+        .acquire()
+        .await
+        .map_err(|e| DomainError::Unavailable(format!("migration connection: {e}")))?;
+    let mut conn = PgAdvisoryLock::new("memstation.schema_migrations")
+        .acquire(session)
+        .await
+        .map_err(|e| DomainError::Unavailable(format!("migration lock: {e}")))?;
 
     sqlx::query(
         r#"
@@ -103,12 +114,12 @@ pub async fn run_migrations(pool: &PgPool, migrations_dir: &Path) -> DomainResul
         )
         "#,
     )
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .map_err(|e| DomainError::Internal(format!("create schema_migrations table: {e}")))?;
 
     let rows = sqlx::query("SELECT version, checksum FROM schema_migrations")
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(|e| DomainError::Internal(format!("query schema_migrations: {e}")))?;
 
@@ -139,7 +150,7 @@ pub async fn run_migrations(pool: &PgPool, migrations_dir: &Path) -> DomainResul
         }
 
         info!(version = %migration.version, file = %migration.filename, "applying SQL migration");
-        let mut tx = pool.begin().await.map_err(|e| {
+        let mut tx = conn.begin().await.map_err(|e| {
             DomainError::Internal(format!("begin migration tx {}: {e}", migration.version))
         })?;
 
@@ -153,19 +164,17 @@ pub async fn run_migrations(pool: &PgPool, migrations_dir: &Path) -> DomainResul
                 ))
             })?;
 
-        sqlx::query(
-            "INSERT INTO schema_migrations (version, checksum) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING",
-        )
-        .bind(&migration.version)
-        .bind(&migration.checksum)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            DomainError::Internal(format!(
-                "record migration {} in schema_migrations: {e}",
-                migration.version
-            ))
-        })?;
+        sqlx::query("INSERT INTO schema_migrations (version, checksum) VALUES ($1, $2)")
+            .bind(&migration.version)
+            .bind(&migration.checksum)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                DomainError::Internal(format!(
+                    "record migration {} in schema_migrations: {e}",
+                    migration.version
+                ))
+            })?;
 
         tx.commit().await.map_err(|e| {
             DomainError::Internal(format!("commit migration {}: {e}", migration.version))

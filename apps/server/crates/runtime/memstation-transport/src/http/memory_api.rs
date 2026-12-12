@@ -792,6 +792,8 @@ pub async fn finalize_window_by_id(
             conversation_id: window_id.to_string(),
             finalize_status: "ended".into(),
             reason: "explicit".into(),
+            expected_revision: (expected_revision > 0).then_some(expected_revision),
+            ..Default::default()
         })
         .await
     {
