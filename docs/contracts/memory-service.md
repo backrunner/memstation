@@ -79,6 +79,8 @@ SourceRef 是 `workspace_id/message_id/revision/part_index/span`。span 为单�
 
 `message.edited` 提供新的完整投影和 event_id。`message.deleted` 不带正文，事务直接失效源与派生记录；不依赖语义模型可用性。bot speaker 必须携带 `delivery_status:"confirmed"` 和 `delivery_receipt`；草稿、unknown 发送和内部计划不能作为 utterance。工具/人工观察通过 candidate 提议，不伪造群消息。
 
+同一事件换批次键重投时，重复项沿用首次分配的消息 ID 和序号，不推进水位。同一消息的同一版本不能使用不同事件 ID 重写。已删除消息不再接受正文覆盖。文档写入会复核显式来源的空间、分区、版本和内容块，来源失效后拒绝旧任务重新写入。索引水位不得超过已接收水位。
+
 窗口默认 5 分钟空闲或 100 条消息封存，还受 `MEMSTATION_INGESTION_WINDOW_BUDGET` 约束；目前预算采用包含结构字段的 UTF-8 序列化字节上界，保守限制模型输入，而非宣称精确 tokenizer 计数。封存后的新消息进入新窗口。编辑/撤回会隔离旧窗口，剩余有效来源进入修复窗口重新验证。
 
 ```json
@@ -99,6 +101,8 @@ SourceRef 是 `workspace_id/message_id/revision/part_index/span`。span 为单�
 检索支持 query_id、明确 query、subject_actor_ids 和时间过滤。trace 包含 query_id/provider_request_id/provider_calls/latency_ms/returned_count/eligible_count/watermarks/watermarks_partial/degraded/failure_code/score_definition。provider 分数保留其原始语义；相似度和精排分数不是事实可信度。injected_count、usedRefs 和回答效果由 Mimic 记录。失败允许宿主使用自己的短窗；不能扩大 scope 搜索。
 
 candidate 的 kind 为 fact/preference/event/relationship/group_habit/summary/inference。待确认 inference 需要管理员给 confirmed_kind 才能批准进入正式记录。批准/拒绝使用 expected_revision；修正候选同时携带 target_node_id/target_revision。相互冲突的 CAS 不覆盖用户草稿。
+
+候选必须处于 `pending` 且版本与审核请求一致。批准会在同一事务内写入文档、索引和审核结果。对已决定的候选再次审核会返回冲突。单次导出限定当前空间和分区，超过 1,000 条文档或 500 条 Key Memory 时明确失败。涉及来源、Actor 或工作区的异步清理在 Worker 完成前保留 `pending`，投递失败记作 `failed`。
 
 发布由管理员明确批准目标副本。目标不继承源原文/Actor 档案/图访问权；没有显式 actor_mapping 时主体为目标 Workspace。来源变化暂停副本，使用 replaces_publication_id 和 expected_publication_revision 重新批准。发布副本不能再次发布；撤回副本也有独立删除 operation 和恢复清单。
 

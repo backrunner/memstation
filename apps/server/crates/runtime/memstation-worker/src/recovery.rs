@@ -106,75 +106,81 @@ pub async fn enforce_workspace_tombstones(
         return Ok(());
     }
 
-    let mut node_ids: Vec<String> = Vec::new();
-    let mut source_ids: HashSet<String> = HashSet::new();
-    let mut actor_cutoffs: Vec<(String, DateTime<Utc>, String)> = Vec::new();
-    let mut workspace_cutoffs: Vec<(DateTime<Utc>, String)> = Vec::new();
-    let mut conv_ids: HashSet<String> = HashSet::new();
+    // The empty partition is workspace-visible, never a wildcard.
+    let mut partitions = std::collections::BTreeMap::<&str, Vec<_>>::new();
+    for tombstone in &tombstones {
+        partitions
+            .entry(&tombstone.partition_id)
+            .or_default()
+            .push(tombstone);
+    }
+    for (partition, scoped) in partitions {
+        let mut node_ids: Vec<String> = Vec::new();
+        let mut source_ids: HashSet<String> = HashSet::new();
+        let mut actor_cutoffs: Vec<(String, DateTime<Utc>, String)> = Vec::new();
+        let mut workspace_cutoffs: Vec<(DateTime<Utc>, String)> = Vec::new();
+        let mut conv_ids: HashSet<String> = HashSet::new();
 
-    for ts in &tombstones {
-        match ts.target_type.as_str() {
-            "node" => {
-                if !ts.target_id.is_empty() {
-                    node_ids.push(ts.target_id.clone());
+        for ts in scoped {
+            match ts.target_type.as_str() {
+                "node" => {
+                    if !ts.target_id.is_empty() {
+                        node_ids.push(ts.target_id.clone());
+                    }
                 }
-            }
-            "source" => {
-                if !ts.target_id.is_empty() {
-                    source_ids.insert(ts.target_id.clone());
+                "source" => {
+                    if !ts.target_id.is_empty() {
+                        source_ids.insert(ts.target_id.clone());
+                    }
                 }
-            }
-            "actor" => {
-                if !ts.target_id.is_empty() {
-                    actor_cutoffs.push((ts.target_id.clone(), ts.cutoff, ts.partition_id.clone()));
+                "actor" => {
+                    if !ts.target_id.is_empty() {
+                        actor_cutoffs.push((
+                            ts.target_id.clone(),
+                            ts.cutoff,
+                            ts.partition_id.clone(),
+                        ));
+                    }
                 }
-            }
-            "conversation" => {
-                if !ts.target_id.is_empty() {
-                    conv_ids.insert(ts.target_id.clone());
+                "conversation" => {
+                    if !ts.target_id.is_empty() {
+                        conv_ids.insert(ts.target_id.clone());
+                    }
                 }
+                "workspace" => {
+                    workspace_cutoffs.push((ts.cutoff, ts.partition_id.clone()));
+                }
+                _ => {}
             }
-            "workspace" => {
-                workspace_cutoffs.push((ts.cutoff, ts.partition_id.clone()));
-            }
-            _ => {}
         }
-    }
 
-    if !node_ids.is_empty() {
-        delete_explicit_nodes(deps, user_id, &ws, &node_ids, report).await?;
-    }
+        if !node_ids.is_empty() {
+            delete_explicit_nodes(deps, user_id, &ws, partition, &node_ids, report).await?;
+        }
 
-    if !source_ids.is_empty()
-        || !actor_cutoffs.is_empty()
-        || !workspace_cutoffs.is_empty()
-        || !conv_ids.is_empty()
-    {
-        let docs = deps
-            .memories
-            .list_documents(user_id, "", &[], 10_000)
+        if !source_ids.is_empty()
+            || !actor_cutoffs.is_empty()
+            || !workspace_cutoffs.is_empty()
+            || !conv_ids.is_empty()
+        {
+            delete_matching_documents(deps, user_id, &ws, report, |doc| {
+                if doc.partition_id != partition {
+                    return false;
+                }
+                (!conv_ids.is_empty() && conv_ids.contains(&doc.conversation_id))
+                    || doc_matches_sources(doc, &source_ids)
+                    || actor_cutoffs.iter().any(|(actor_id, cutoff, part)| {
+                        doc.partition_id == *part
+                            && doc.created_at <= *cutoff
+                            && doc.subject_actor_ids.iter().any(|a| a == actor_id)
+                    })
+                    || workspace_cutoffs.iter().any(|(cutoff, part)| {
+                        doc.partition_id == *part && doc.created_at <= *cutoff
+                    })
+            })
             .await?;
-        for doc in docs {
-            if effective_workspace(&doc.user_id, &doc.workspace_id) != ws {
-                continue;
-            }
-            let matched = (!conv_ids.is_empty() && conv_ids.contains(&doc.conversation_id))
-                || doc_matches_sources(&doc, &source_ids)
-                || actor_cutoffs.iter().any(|(actor_id, cutoff, part)| {
-                    (part.is_empty() || doc.partition_id == *part)
-                        && doc.created_at <= *cutoff
-                        && doc.subject_actor_ids.iter().any(|a| a == actor_id)
-                })
-                || workspace_cutoffs.iter().any(|(cutoff, part)| {
-                    (part.is_empty() || doc.partition_id == *part) && doc.created_at <= *cutoff
-                });
-
-            if matched {
-                delete_document_and_vector(deps, user_id, &ws, &doc, report).await?;
-            }
         }
     }
-
     Ok(())
 }
 
@@ -269,7 +275,15 @@ async fn replay_deletion_intent(
 
     // 2. Delete explicit node IDs and their vectors fail-closed.
     if !node_ids.is_empty() {
-        delete_explicit_nodes(deps, &intent.user_id, ws, &node_ids, report).await?;
+        delete_explicit_nodes(
+            deps,
+            &intent.user_id,
+            ws,
+            &intent.partition_id,
+            &node_ids,
+            report,
+        )
+        .await?;
     }
 
     // 3. Delete documents matched by conversation, source refs, actor, or workspace selector.
@@ -278,18 +292,11 @@ async fn replay_deletion_intent(
         || !source_ids.is_empty()
         || !conv_ids.is_empty()
     {
-        let docs = deps
-            .memories
-            .list_documents(&intent.user_id, "", &[], 10_000)
-            .await?;
-        for doc in docs {
-            if effective_workspace(&doc.user_id, &doc.workspace_id) != ws {
-                continue;
+        delete_matching_documents(deps, &intent.user_id, ws, report, |doc| {
+            if doc.partition_id != intent.partition_id {
+                return false;
             }
-            if !intent.partition_id.is_empty() && doc.partition_id != intent.partition_id {
-                continue;
-            }
-            let matched = (intent.selector.workspace && doc.created_at <= intent.cutoff)
+            (intent.selector.workspace && doc.created_at <= intent.cutoff)
                 || (!intent.selector.actor_id.trim().is_empty()
                     && doc.created_at <= intent.cutoff
                     && doc
@@ -297,39 +304,12 @@ async fn replay_deletion_intent(
                         .iter()
                         .any(|a| a == &intent.selector.actor_id))
                 || (!conv_ids.is_empty() && conv_ids.contains(&doc.conversation_id))
-                || doc_matches_sources(&doc, &source_ids);
-
-            if matched {
-                delete_document_and_vector(deps, &intent.user_id, ws, &doc, report).await?;
-            }
-        }
+                || doc_matches_sources(doc, &source_ids)
+        })
+        .await?;
     }
 
-    // 4. For workspace-wide erasure, also purge key memories created before cutoff.
-    if intent.selector.workspace && intent.partition_id.is_empty() {
-        let kms = deps
-            .memories
-            .list_key_memories(&intent.user_id, ws, 1000)
-            .await?;
-        for km in kms {
-            if km.created_at <= intent.cutoff {
-                deps.memories
-                    .delete_key_memory(&intent.user_id, ws, &km.key)
-                    .await?;
-                report.key_memories_deleted += 1;
-                if let Some(vectors) = &deps.vectors
-                    && !km.node_id.is_empty()
-                {
-                    vectors
-                        .delete_embedding(&intent.user_id, ws, &km.node_id)
-                        .await?;
-                    report.vectors_deleted += 1;
-                }
-            }
-        }
-    }
-
-    // 5. Re-delete any recorded blob IDs.
+    // 4. Re-delete any recorded blob IDs.
     if !intent.blob_ids.is_empty()
         && let Some(media) = &deps.media
     {
@@ -356,6 +336,7 @@ async fn delete_explicit_nodes(
     deps: &DeletionRecoveryDeps,
     user_id: &str,
     ws: &str,
+    partition: &str,
     node_ids: &[String],
     report: &mut DeletionRecoveryReport,
 ) -> DomainResult<()> {
@@ -363,10 +344,12 @@ async fn delete_explicit_nodes(
         .memories
         .list_documents_by_node_ids(user_id, "", node_ids)
         .await?;
+    if docs.iter().any(|doc| {
+        effective_workspace(&doc.user_id, &doc.workspace_id) != ws || doc.partition_id != partition
+    }) {
+        return Err(DomainError::AccessConflict);
+    }
     for doc in docs {
-        if effective_workspace(&doc.user_id, &doc.workspace_id) != ws {
-            continue;
-        }
         deps.memories
             .delete_document(user_id, &doc.id, doc.memory_type)
             .await?;
@@ -381,24 +364,53 @@ async fn delete_explicit_nodes(
     Ok(())
 }
 
-async fn delete_document_and_vector(
+async fn delete_matching_documents(
     deps: &DeletionRecoveryDeps,
-    user_id: &str,
+    user: &str,
     ws: &str,
-    doc: &MemoryDocument,
     report: &mut DeletionRecoveryReport,
+    matches: impl Fn(&MemoryDocument) -> bool,
 ) -> DomainResult<()> {
-    deps.memories
-        .delete_document(user_id, &doc.id, doc.memory_type.clone())
-        .await?;
-    report.nodes_deleted += 1;
-    if let Some(vectors) = &deps.vectors
-        && !doc.node_id.is_empty()
-    {
-        vectors.delete_embedding(user_id, ws, &doc.node_id).await?;
-        report.vectors_deleted += 1;
+    // Keyset pagination keeps the next page stable as earlier rows disappear.
+    let mut cursor = String::new();
+    loop {
+        let docs = deps
+            .memories
+            .lifecycle_document_page(user, ws, &cursor, 256)
+            .await?;
+        let full = docs.len() == 256;
+        if let Some(last) = docs.last() {
+            cursor.clone_from(&last.node_id);
+        }
+        for doc in docs {
+            if doc.workspace_id != ws || !matches(&doc) {
+                continue;
+            }
+            // Preserve the lookup record until external deletion succeeds. It
+            // contains the source/actor link needed to retry this operation.
+            if let Some(vectors) = &deps.vectors {
+                vectors.delete_embedding(user, ws, &doc.node_id).await?;
+                report.vectors_deleted += 1;
+            }
+            if doc.memory_type == memstation_domain::MemoryType::KeyMemory {
+                let key = doc
+                    .metadata
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| DomainError::Internal("missing key memory identifier".into()))?;
+                deps.memories.delete_key_memory(user, ws, key).await?;
+                report.key_memories_deleted += 1;
+            } else {
+                deps.memories
+                    .delete_document(user, &doc.id, doc.memory_type)
+                    .await?;
+                report.nodes_deleted += 1;
+            }
+        }
+        if !full {
+            return Ok(());
+        }
     }
-    Ok(())
 }
 
 fn doc_matches_sources(doc: &MemoryDocument, source_ids: &HashSet<String>) -> bool {
@@ -522,6 +534,48 @@ mod tests {
             .unwrap();
         assert!(hits.is_empty());
         assert_eq!(store.list_tombstones("u1", &ws).await.unwrap().len(), 1);
+
+        // Deleting earlier pages must neither skip later nodes nor treat
+        // workspace visibility as a wildcard for private partitions.
+        for i in 0..258 {
+            store
+                .store_document(MemoryDocument {
+                    id: format!("page-{i:03}"),
+                    user_id: "u1".into(),
+                    workspace_id: ws.clone(),
+                    partition_id: if i == 0 { "private" } else { "" }.into(),
+                    created_at: now - chrono::Duration::minutes(1),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        store
+            .put_tombstone(MemoryTombstone {
+                id: Uuid::new_v4().to_string(),
+                user_id: "u1".into(),
+                workspace_id: ws.clone(),
+                partition_id: String::new(),
+                target_id: ws.clone(),
+                target_type: "workspace".into(),
+                operation_id: "clear".into(),
+                cutoff: now,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        let mut replay = DeletionRecoveryReport::default();
+        enforce_workspace_tombstones(&deps, "u1", &ws, &mut replay)
+            .await
+            .unwrap();
+        assert_eq!(replay.nodes_deleted, 257);
+        assert!(
+            store
+                .get_document("u1", "page-000", MemoryType::Fact)
+                .await
+                .is_ok()
+        );
 
         // Tamper with the journal file -> fail-closed validation error!
         let raw = std::fs::read_to_string(&journal_path).unwrap();

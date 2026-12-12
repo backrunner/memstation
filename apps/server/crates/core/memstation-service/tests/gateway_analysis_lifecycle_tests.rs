@@ -848,6 +848,54 @@ async fn ingestion_lifecycle_deletion_journal_memorygen_and_multimodal() {
         .await
         .unwrap();
     assert!(retract_op.journal_persisted);
+    assert_eq!(retract_op.status, "pending");
+    assert!(!retract_op.online_cleaned);
+
+    for (n, workspace, partition) in [
+        ("a", &ws.id[..], ""),
+        ("b", "other", ""),
+        ("c", &ws.id[..], "private"),
+    ] {
+        store
+            .store_document(MemoryDocument {
+                id: format!("export-{n}"),
+                user_id: "u1".into(),
+                workspace_id: workspace.into(),
+                partition_id: partition.into(),
+                content: n.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    let result = lifecycle
+        .export(&access, "export-1")
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    let exported = result["documents"].as_array().unwrap();
+    assert_eq!(exported.len(), 1);
+    assert_eq!(exported[0]["id"], "export-a");
+    assert!(matches!(
+        lifecycle
+            .forget(
+                &access,
+                ForgetSelector {
+                    node_ids: vec!["node:fact:export-b".into()],
+                    ..Default::default()
+                },
+                "other-scope"
+            )
+            .await,
+        Err(DomainError::AccessNotFound)
+    ));
+    assert!(
+        store
+            .get_document("u1", "export-b", MemoryType::Fact)
+            .await
+            .is_ok()
+    );
 
     // Probe reports ready capabilities & switches to memory-disabled when barrier fails!
     let caps_ok = lifecycle.probe(&access, "1.0.0");
@@ -1861,4 +1909,43 @@ async fn memory_engine_inject_and_strip_preserves_multimodal_and_trailing_tool_t
     let stripped_img = strip_injected_memory_context(&[image_only]);
     assert_eq!(stripped_img.len(), 1);
     assert_eq!(stripped_img[0].blocks.len(), 1);
+}
+
+#[tokio::test]
+async fn failed_forget_publish_is_not_reported_as_cleaned() {
+    struct UnavailableQueue;
+    #[async_trait]
+    impl TaskPublisher for UnavailableQueue {
+        async fn publish(&self, _: TaskMessage) -> DomainResult<()> {
+            Err(DomainError::Unavailable("queue unavailable".into()))
+        }
+    }
+    let store = Arc::new(InMemoryStore::new());
+    let lifecycle = LifecycleService::new(
+        store.clone(),
+        store.clone(),
+        None,
+        None,
+        Some(Arc::new(UnavailableQueue)),
+    );
+    let access = AccessContext {
+        user_id: "test".into(),
+        is_admin: true,
+        ..Default::default()
+    };
+    let result = lifecycle
+        .forget(
+            &access,
+            ForgetSelector {
+                workspace: true,
+                ..Default::default()
+            },
+            "failed-publish",
+        )
+        .await;
+    assert!(matches!(result, Err(DomainError::Unavailable(_))));
+    let operations = lifecycle.list_operations(&access, 1).await.unwrap();
+    assert_eq!(operations[0].status, "failed");
+    assert_eq!(operations[0].failure_code, "publish_failed");
+    assert!(!operations[0].online_cleaned);
 }

@@ -95,7 +95,7 @@ impl LifecycleService {
             .get_document(&access.user_id, id, kind)
             .await?;
         let ws = access.effective_workspace();
-        if !access.is_admin && !doc.workspace_id.is_empty() && doc.workspace_id != ws {
+        if doc.workspace_id != ws || (!access.is_admin && doc.partition_id != access.partition_id) {
             return Err(DomainError::AccessNotFound);
         }
         Ok(doc)
@@ -236,6 +236,28 @@ impl LifecycleService {
         }
 
         let ws = access.effective_workspace();
+        if (!access.is_admin && access.partition_id != selector.partition_id)
+            || selector.source_refs.iter().any(|r| r.workspace_id != ws)
+        {
+            return Err(DomainError::AccessDenied);
+        }
+        let docs = self
+            .memories
+            .list_documents_by_node_ids(&access.user_id, "", &selector.node_ids)
+            .await?;
+        if docs
+            .iter()
+            .any(|doc| doc.workspace_id != ws || doc.partition_id != selector.partition_id)
+        {
+            return Err(DomainError::AccessNotFound);
+        }
+        let requires_worker =
+            selector.workspace || !selector.source_refs.is_empty() || !selector.actor_id.is_empty();
+        if requires_worker && self.publisher.is_none() {
+            return Err(DomainError::Unavailable(
+                "lifecycle worker queue unavailable".into(),
+            ));
+        }
         let cutoff = Utc::now();
         let mut op = self
             .repo
@@ -249,129 +271,150 @@ impl LifecycleService {
             )
             .await?;
 
-        // 1. Append authenticated intent to the independent deletion journal first.
-        let mut journal_persisted = false;
-        if let Some(journal) = &self.journal {
-            let req_hash = hex::encode(Sha256::digest(
-                format!("{}:{ws}:{idempotency_key}", access.user_id).as_bytes(),
-            ));
-            let intent = DeletionIntent {
-                request_hash: req_hash,
-                operation_id: op.id.clone(),
-                user_id: access.user_id.clone(),
-                workspace_id: ws.clone(),
-                partition_id: selector.partition_id.clone(),
-                selector: selector.clone(),
-                source_ids: selector
-                    .source_refs
-                    .iter()
-                    .map(|r| r.message_id.clone())
-                    .collect(),
-                blob_ids: Vec::new(),
-                node_ids: selector.node_ids.clone(),
-                conversation_ids: Vec::new(),
-                cutoff,
-            };
-            journal.append(intent).await?;
-            journal_persisted = true;
-        }
+        let cleanup = async {
+            // 1. Append authenticated intent to the independent deletion journal first.
 
-        // 2. Write immediate read-blocking tombstones and delete online vectors/documents.
-        for node_id in &selector.node_ids {
-            self.repo
-                .put_tombstone(MemoryTombstone {
-                    id: Uuid::new_v4().to_string(),
+            if let Some(journal) = &self.journal {
+                let req_hash = hex::encode(Sha256::digest(
+                    format!("{}:{ws}:{idempotency_key}", access.user_id).as_bytes(),
+                ));
+                let intent = DeletionIntent {
+                    request_hash: req_hash,
+                    operation_id: op.id.clone(),
                     user_id: access.user_id.clone(),
                     workspace_id: ws.clone(),
                     partition_id: selector.partition_id.clone(),
-                    operation_id: op.id.clone(),
-                    target_type: "node".into(),
-                    target_id: node_id.clone(),
+                    selector: selector.clone(),
+                    source_ids: selector
+                        .source_refs
+                        .iter()
+                        .map(|r| r.message_id.clone())
+                        .collect(),
+                    blob_ids: Vec::new(),
+                    node_ids: selector.node_ids.clone(),
+                    conversation_ids: Vec::new(),
                     cutoff,
-                    created_at: cutoff,
-                    updated_at: cutoff,
-                })
-                .await?;
-            if let Some(vectors) = &self.vectors {
-                let _ = vectors
-                    .delete_embedding(&access.user_id, &ws, node_id)
-                    .await;
+                };
+                journal.append(intent).await?;
+                op.journal_persisted = true;
+                op.backup_status = "journal_recorded".into();
             }
-        }
-        for sref in &selector.source_refs {
-            self.repo
-                .put_tombstone(MemoryTombstone {
-                    id: Uuid::new_v4().to_string(),
-                    user_id: access.user_id.clone(),
-                    workspace_id: ws.clone(),
-                    partition_id: selector.partition_id.clone(),
-                    operation_id: op.id.clone(),
-                    target_type: "source".into(),
-                    target_id: sref.message_id.clone(),
-                    cutoff,
-                    created_at: cutoff,
-                    updated_at: cutoff,
-                })
-                .await?;
-        }
-        if !selector.actor_id.is_empty() {
-            self.repo
-                .put_tombstone(MemoryTombstone {
-                    id: Uuid::new_v4().to_string(),
-                    user_id: access.user_id.clone(),
-                    workspace_id: ws.clone(),
-                    partition_id: selector.partition_id.clone(),
-                    operation_id: op.id.clone(),
-                    target_type: "actor".into(),
-                    target_id: selector.actor_id.clone(),
-                    cutoff,
-                    created_at: cutoff,
-                    updated_at: cutoff,
-                })
-                .await?;
-        }
 
-        // Remove matching documents by node_ids if present.
-        if !selector.node_ids.is_empty() {
-            let docs = self
-                .memories
-                .list_documents_by_node_ids(&access.user_id, "", &selector.node_ids)
-                .await
-                .unwrap_or_default();
+            // 2. Write immediate read-blocking tombstones and delete online vectors/documents.
+            for node_id in &selector.node_ids {
+                self.repo
+                    .put_tombstone(MemoryTombstone {
+                        id: Uuid::new_v4().to_string(),
+                        user_id: access.user_id.clone(),
+                        workspace_id: ws.clone(),
+                        partition_id: selector.partition_id.clone(),
+                        operation_id: op.id.clone(),
+                        target_type: "node".into(),
+                        target_id: node_id.clone(),
+                        cutoff,
+                        created_at: cutoff,
+                        updated_at: cutoff,
+                    })
+                    .await?;
+                if let Some(vectors) = &self.vectors {
+                    vectors
+                        .delete_embedding(&access.user_id, &ws, node_id)
+                        .await?;
+                }
+            }
+            for sref in &selector.source_refs {
+                self.repo
+                    .put_tombstone(MemoryTombstone {
+                        id: Uuid::new_v4().to_string(),
+                        user_id: access.user_id.clone(),
+                        workspace_id: ws.clone(),
+                        partition_id: selector.partition_id.clone(),
+                        operation_id: op.id.clone(),
+                        target_type: "source".into(),
+                        target_id: sref.message_id.clone(),
+                        cutoff,
+                        created_at: cutoff,
+                        updated_at: cutoff,
+                    })
+                    .await?;
+            }
+            if !selector.actor_id.is_empty() {
+                self.repo
+                    .put_tombstone(MemoryTombstone {
+                        id: Uuid::new_v4().to_string(),
+                        user_id: access.user_id.clone(),
+                        workspace_id: ws.clone(),
+                        partition_id: selector.partition_id.clone(),
+                        operation_id: op.id.clone(),
+                        target_type: "actor".into(),
+                        target_id: selector.actor_id.clone(),
+                        cutoff,
+                        created_at: cutoff,
+                        updated_at: cutoff,
+                    })
+                    .await?;
+            }
+
+            if selector.workspace {
+                self.repo
+                    .put_tombstone(MemoryTombstone {
+                        id: Uuid::new_v4().to_string(),
+                        user_id: access.user_id.clone(),
+                        workspace_id: ws.clone(),
+                        partition_id: selector.partition_id.clone(),
+                        operation_id: op.id.clone(),
+                        target_type: "workspace".into(),
+                        target_id: ws.clone(),
+                        cutoff,
+                        created_at: cutoff,
+                        updated_at: cutoff,
+                    })
+                    .await?;
+            }
             for doc in docs {
-                let _ = self
-                    .memories
+                self.memories
                     .delete_document(&access.user_id, &doc.id, doc.memory_type)
-                    .await;
+                    .await?;
             }
+            Ok::<(), DomainError>(())
         }
+        .await;
 
-        op.read_blocked = true;
-        op.online_cleaned = true;
-        op.journal_persisted = journal_persisted;
-        op.status = "completed".into();
-        op.backup_status = if journal_persisted {
-            "journal_recorded".into()
-        } else {
-            "pending".into()
-        };
+        if let Err(err) = cleanup {
+            op.status = "failed".into();
+            op.failure_code = "cleanup_failed".into();
+            self.repo.update_operation(&access.user_id, op).await?;
+            return Err(err);
+        }
+        if !requires_worker {
+            op.read_blocked = true;
+            op.online_cleaned = true;
+            op.status = "completed".into();
+        }
         op.updated_at = Utc::now();
-        let updated = self.repo.update_operation(&access.user_id, op).await?;
-
-        if let Some(publisher) = &self.publisher {
+        let mut updated = self.repo.update_operation(&access.user_id, op).await?;
+        // Persist pending state before publishing. A fast worker may finish
+        // immediately, so the producer must not write pending again afterwards.
+        if requires_worker && let Some(publisher) = &self.publisher {
             let mut payload = HashMap::new();
             payload.insert("user_id".into(), Value::String(access.user_id.clone()));
             payload.insert("workspace_id".into(), Value::String(ws));
             payload.insert("operation_id".into(), Value::String(updated.id.clone()));
             payload.insert("kind".into(), Value::String("forget".into()));
-            let _ = publisher
+            if let Err(err) = publisher
                 .publish(TaskMessage {
                     task_type: TASK_TYPE_LIFECYCLE_EXECUTE.into(),
                     queue: "critical".into(),
                     unique_key: format!("lifecycle:forget:{}", updated.id),
                     payload,
                 })
-                .await;
+                .await
+            {
+                updated.status = "failed".into();
+                updated.failure_code = "publish_failed".into();
+                self.repo.update_operation(&access.user_id, updated).await?;
+                return Err(err);
+            }
         }
 
         Ok(updated)
@@ -394,10 +437,10 @@ impl LifecycleService {
         } else {
             access.allows(CAPABILITY_MEMORY_EXPORT)
         };
-        if !allowed {
+        if !allowed || (!access.is_admin && op.partition_id != access.partition_id) {
             return Err(DomainError::AccessDenied);
         }
-        Ok(op)
+        Ok(operation_view(access, op))
     }
 
     pub async fn list_operations(
@@ -407,7 +450,24 @@ impl LifecycleService {
     ) -> DomainResult<Vec<MemoryOperation>> {
         let ws = access.effective_workspace();
         let limit = if limit == 0 { 50 } else { limit.min(200) };
-        self.repo.list_operations(&access.user_id, &ws, limit).await
+        let mut operations = self
+            .repo
+            .list_operations(&access.user_id, &ws, limit)
+            .await?;
+        operations.retain(|op| {
+            access.is_admin
+                || (op.partition_id == access.partition_id
+                    && if op.kind == "forget" {
+                        access.allows(CAPABILITY_MEMORY_FORGET)
+                            || access.allows(CAPABILITY_SOURCES_RETRACT)
+                    } else {
+                        access.allows(CAPABILITY_MEMORY_EXPORT)
+                    })
+        });
+        Ok(operations
+            .into_iter()
+            .map(|op| operation_view(access, op))
+            .collect())
     }
 
     pub async fn export(
@@ -434,21 +494,27 @@ impl LifecycleService {
             )
             .await?;
 
-        let docs = self
-            .memories
-            .list_documents(&access.user_id, "", &[], 1000)
-            .await?;
-        let key_memories = self
-            .memories
-            .list_key_memories(&access.user_id, &ws, 500)
-            .await?;
-
-        op.status = "completed".into();
-        op.result = Some(json!({
-            "workspace_id": ws,
-            "documents": docs,
-            "key_memories": key_memories,
-        }));
+        match export_workspace(
+            self.memories.as_ref(),
+            &access.user_id,
+            &ws,
+            &access.partition_id,
+            access.allows(CAPABILITY_SOURCES_READ),
+        )
+        .await
+        {
+            Ok(result) => {
+                op.status = "completed".into();
+                op.result = Some(result);
+                op.expires_at = Some(Utc::now() + chrono::Duration::hours(24));
+            }
+            Err(err) => {
+                op.status = "failed".into();
+                op.failure_code = "export_failed".into();
+                self.repo.update_operation(&access.user_id, op).await?;
+                return Err(err);
+            }
+        }
         op.updated_at = Utc::now();
         self.repo.update_operation(&access.user_id, op).await
     }
@@ -581,4 +647,82 @@ impl LifecycleService {
 
 fn valid_key(key: &str) -> bool {
     !key.trim().is_empty() && key.len() <= 256 && !key.contains('\0')
+}
+
+/// Both the request path and worker must export exactly the operation scope.
+/// An oversized export fails explicitly instead of returning a truncated result.
+pub async fn export_workspace(
+    memories: &dyn MemoryRepository,
+    user: &str,
+    ws: &str,
+    partition: &str,
+    allow_sources: bool,
+) -> DomainResult<Value> {
+    let mut docs = Vec::new();
+    let mut cursor = String::new();
+    loop {
+        let page = memories
+            .lifecycle_document_page(user, ws, &cursor, 256)
+            .await?;
+        let more = page.len() == 256;
+        if let Some(last) = page.last() {
+            cursor.clone_from(&last.node_id);
+        }
+        docs.extend(page.into_iter().filter(|doc| {
+            doc.workspace_id == ws
+                && doc.partition_id == partition
+                && doc.status != "source_invalidated"
+                && doc.memory_type != MemoryType::KeyMemory
+        }));
+        if docs.len() > 1000 {
+            return Err(DomainError::Validation(
+                "export exceeds 1000 documents".into(),
+            ));
+        }
+        if !more {
+            break;
+        }
+    }
+    let key_memories = if partition.is_empty() {
+        memories.list_key_memories(user, ws, 501).await?
+    } else {
+        Vec::new()
+    };
+    if key_memories.len() > 500 {
+        return Err(DomainError::Validation(
+            "export exceeds 500 key memories".into(),
+        ));
+    }
+    let mut result = json!({"workspace_id": ws, "documents": docs, "key_memories": key_memories});
+    if !allow_sources {
+        strip_sources(&mut result);
+    }
+    Ok(result)
+}
+
+fn operation_view(access: &AccessContext, mut op: MemoryOperation) -> MemoryOperation {
+    if op.kind == "export" {
+        if op.expires_at.is_some_and(|expires| expires <= Utc::now()) {
+            op.result = None;
+        } else if !access.allows(CAPABILITY_SOURCES_READ)
+            && let Some(value) = &mut op.result
+        {
+            strip_sources(value);
+        }
+    }
+    op
+}
+
+fn strip_sources(result: &mut Value) {
+    if let Some(docs) = result.get_mut("documents").and_then(Value::as_array_mut) {
+        docs.retain(|doc| doc["type"] != "segment");
+        for doc in docs {
+            if let Some(obj) = doc.as_object_mut() {
+                obj.remove("evidences");
+                obj.remove("metadata");
+                obj.remove("related");
+                obj.remove("lineage");
+            }
+        }
+    }
 }

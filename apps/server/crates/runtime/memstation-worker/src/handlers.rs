@@ -2084,20 +2084,19 @@ async fn handle_lifecycle_execute(services: &WorkerServices, job: &QueuedJob) ->
         if let (Some(lc), Some(mut operation)) = (&services.lifecycle, op)
             && (operation.status != "completed" || operation.result.is_none())
         {
-            let docs = services
-                .memories
-                .list_documents(&payload.user_id, "", &[], 1000)
-                .await?;
-            let key_memories = services
-                .memories
-                .list_key_memories(&payload.user_id, &ws, 500)
-                .await?;
+            operation.result = Some(
+                memstation_service::lifecycle::export_workspace(
+                    services.memories.as_ref(),
+                    &payload.user_id,
+                    &ws,
+                    &operation.partition_id,
+                    false,
+                )
+                .await?,
+            );
             operation.status = "completed".into();
-            operation.result = Some(json!({
-                "workspace_id": ws,
-                "documents": docs,
-                "key_memories": key_memories,
-            }));
+            operation.expires_at = Some(Utc::now() + chrono::Duration::hours(24));
+            operation.failure_code.clear();
             operation.updated_at = Utc::now();
             lc.update_operation(&payload.user_id, operation).await?;
         }
@@ -2142,6 +2141,7 @@ async fn handle_lifecycle_execute(services: &WorkerServices, job: &QueuedJob) ->
     if let (Some(lc), Some(operation)) = (&services.lifecycle, &mut op) {
         operation.read_blocked = true;
         operation.online_cleaned = true;
+        operation.failure_code.clear();
         operation.status = "completed".into();
         operation.updated_at = Utc::now();
         lc.update_operation(&payload.user_id, operation.clone())
