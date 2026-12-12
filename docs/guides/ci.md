@@ -3,10 +3,10 @@
 [← README](../../README.md)
 
 The [CI workflow](../../.github/workflows/ci.yml) runs on pushes, pull requests and manual
-`workflow_dispatch`. Correctness gates remain blocking; diagnostic uploads are
-best-effort with three-day retention. No provider credentials are required.
-The Manager production build is a blocking step alongside lint, unit tests and browser
-E2E. Real-model benchmarks remain separate manual diagnostics.
+`workflow_dispatch`. It checks migrations, Rust formatting and Clippy, backend
+tests, live storage contracts, pnpm lint and tests, and the Manager production
+build. No provider credentials are required. Browser E2E, recovery drills and
+real-model benchmarks are separate manual diagnostics.
 
 ## Reproduce the checks
 
@@ -28,18 +28,29 @@ bash scripts/ops/run-backup-restore-drill.sh --dry-run
 
 Rust formatting and linting use `scripts/ci/rust/format.sh` (`cargo fmt`) and `scripts/ci/rust/lint.sh` (`cargo clippy --workspace --all-targets -- -D warnings`). Protobuf gRPC bindings are generated during `cargo build` via `tonic-prost-build` and `protoc-bin-vendored`.
 
-Migration checks require **a disposable, empty PostgreSQL database with pgvector available**.
-Never point these commands at an existing MemStation instance. CI uses its isolated PostgreSQL service:
+## Storage contracts
+
+Use **two disposable PostgreSQL databases with pgvector available** and a
+dedicated Redis test instance. The commands write data and require permission to
+create a database. Never point them at an existing MemStation deployment.
 
 ```bash
 export DATABASE_URL='postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable'
-# Use this URL only for a disposable database created for these checks.
 bash scripts/ops/check-atlas-migrations.sh
-export MEMSTATION_TEST_DATABASE_URL="$DATABASE_URL"
-(cd apps/server && cargo test --workspace)
+atlas migrate apply --dir file://apps/server/migrations --url "$DATABASE_URL"
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE memstation_contract'
+export MEMSTATION_TEST_DATABASE_URL='postgres://postgres:postgres@127.0.0.1:5432/memstation_contract?sslmode=disable'
+export MEMSTATION_TEST_REDIS_URL='redis://127.0.0.1:6379/13'
+(cd apps/server && cargo test --workspace --locked)
+bash scripts/ci/integration/check-storage.sh
 ```
 
-`scripts/ops/check-atlas-migrations.sh` validates the ordered SQL migrations in `apps/server/migrations/` and applies them via `memstation migrate`. The workflow applies all migrations before running Rust tests with `MEMSTATION_TEST_DATABASE_URL`, so PostgreSQL graph, vector and generation regressions execute instead of silently skipping.
+Atlas runs lint, dry-run and apply on the first database. The Rust migrator
+uses the second database to check simultaneous startup and idempotent reruns.
+The storage script explicitly runs the ignored PostgreSQL and Redis tests.
+These cover conversation and usage transactions, source revisions, candidate
+approval, lexical and vector retrieval, and recovery after a lost delivery.
+The Redis test simulates lease expiry by backdating a test job.
 
 Current coverage gates are **55% server** for the selected business packages and
 **20% Manager**. Use the coverage script for the exact package selection. Retrieval

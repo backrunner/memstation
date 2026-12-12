@@ -72,6 +72,11 @@ jobs:
         run: bash ./scripts/ci/rust/lint.sh
       - name: Rust workspace tests
         run: cd apps/server && cargo test --workspace
+      - name: PostgreSQL and Redis reliability contracts
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE memstation_contract'
+          export MEMSTATION_TEST_DATABASE_URL='postgres://postgres:postgres@127.0.0.1:5432/memstation_contract?sslmode=disable'
+          bash ./scripts/ci/integration/check-storage.sh
       - name: Contract tests
         run: bash ./scripts/ci/test/run-contract-tests.sh
       - name: pnpm lint

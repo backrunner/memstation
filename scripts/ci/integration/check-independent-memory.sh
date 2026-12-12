@@ -7,5 +7,6 @@ OUT_DIR=${MEMSTATION_INTEGRATION_ARTIFACT_DIR:-"$ROOT_DIR/.artifacts/independent
 mkdir -p "$OUT_DIR"
 OUT_DIR=$(cd "$OUT_DIR" && pwd)
 cd "$ROOT_DIR/apps/server"
-cargo test --workspace >"$OUT_DIR/contracts.log"
+cargo test --workspace --locked >"$OUT_DIR/contracts.log"
+bash "$ROOT_DIR/scripts/ci/integration/check-storage.sh" >>"$OUT_DIR/contracts.log"
 printf '{"status":"passed","runtime":"rust","evidence":"contracts.log"}\n' >"$OUT_DIR/report.json"
