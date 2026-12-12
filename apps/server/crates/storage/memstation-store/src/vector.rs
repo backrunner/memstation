@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use dashmap::DashMap;
 use memstation_domain::{
@@ -386,9 +388,10 @@ impl VectorStore for PgVectorStore {
                 .execute(&mut *tx)
                 .await;
             if iterative {
-                let _ = sqlx::query("SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)")
-                    .execute(&mut *tx)
-                    .await;
+                let _ =
+                    sqlx::query("SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)")
+                        .execute(&mut *tx)
+                        .await;
             }
             let rows = qb
                 .build()
@@ -441,6 +444,14 @@ impl VectorStore for PgVectorStore {
 // QdrantVectorStore
 // ============================================================================
 
+fn vector_http_client() -> DomainResult<Client> {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|err| DomainError::Unavailable(format!("initialize vector client: {err}")))
+}
+
 /// Qdrant HTTP JSON vector store client.
 #[derive(Debug, Clone)]
 pub struct QdrantVectorStore {
@@ -469,7 +480,7 @@ impl QdrantVectorStore {
             collection.trim().to_string()
         };
         Ok(Self {
-            client: Client::new(),
+            client: vector_http_client()?,
             base_url,
             collection,
             api_key: api_key.filter(|k| !k.trim().is_empty()),
@@ -584,9 +595,8 @@ impl VectorStore for QdrantVectorStore {
             .map_err(|e| DomainError::Unavailable(format!("qdrant delete request failed: {e}")))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
-            return Err(DomainError::Internal(format!(
-                "qdrant delete failed ({status}): {txt}"
+            return Err(DomainError::Unavailable(format!(
+                "qdrant delete failed ({status})"
             )));
         }
         Ok(())
@@ -621,9 +631,8 @@ impl VectorStore for QdrantVectorStore {
             })?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
-            return Err(DomainError::Internal(format!(
-                "qdrant delete_by_generation failed ({status}): {txt}"
+            return Err(DomainError::Unavailable(format!(
+                "qdrant delete_by_generation failed ({status})"
             )));
         }
         Ok(0)
@@ -695,9 +704,8 @@ impl VectorStore for QdrantVectorStore {
             .map_err(|e| DomainError::Unavailable(format!("qdrant search request failed: {e}")))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
-            return Err(DomainError::Internal(format!(
-                "qdrant search failed ({status}): {txt}"
+            return Err(DomainError::Unavailable(format!(
+                "qdrant search failed ({status})"
             )));
         }
 
@@ -783,7 +791,7 @@ impl MilvusVectorStore {
             collection.trim().to_string()
         };
         Ok(Self {
-            client: Client::new(),
+            client: vector_http_client()?,
             base_url,
             collection,
             token: token.filter(|t| !t.trim().is_empty()),
@@ -804,13 +812,31 @@ impl MilvusVectorStore {
 }
 
 #[derive(Debug, Deserialize)]
-struct MilvusSearchResponse {
-    #[serde(default)]
+struct MilvusResponse {
     code: i32,
     #[serde(default)]
-    message: String,
-    #[serde(default)]
-    data: Vec<MilvusHit>,
+    data: Value,
+}
+
+// Milvus can report a rejected operation in a successful HTTP response.
+async fn milvus_data(response: reqwest::Response, operation: &str) -> DomainResult<Value> {
+    if !response.status().is_success() {
+        return Err(DomainError::Unavailable(format!(
+            "milvus {operation} returned {}",
+            response.status()
+        )));
+    }
+    let reply: MilvusResponse = response
+        .json()
+        .await
+        .map_err(|e| DomainError::Unavailable(format!("decode milvus {operation}: {e}")))?;
+    if reply.code != 0 {
+        return Err(DomainError::Unavailable(format!(
+            "milvus {operation} failed with code {}",
+            reply.code
+        )));
+    }
+    Ok(reply.data)
 }
 
 #[derive(Debug, Deserialize)]
@@ -872,13 +898,7 @@ impl VectorStore for MilvusVectorStore {
             .await
             .map_err(|e| DomainError::Unavailable(format!("milvus upsert request failed: {e}")))?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
-            return Err(DomainError::Internal(format!(
-                "milvus upsert failed ({status}): {txt}"
-            )));
-        }
+        milvus_data(resp, "upsert").await?;
         Ok(())
     }
 
@@ -904,13 +924,7 @@ impl VectorStore for MilvusVectorStore {
             .send()
             .await
             .map_err(|e| DomainError::Unavailable(format!("milvus delete request failed: {e}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
-            return Err(DomainError::Internal(format!(
-                "milvus delete failed ({status}): {txt}"
-            )));
-        }
+        milvus_data(resp, "delete").await?;
         Ok(())
     }
 
@@ -938,13 +952,7 @@ impl VectorStore for MilvusVectorStore {
             .map_err(|e| {
                 DomainError::Unavailable(format!("milvus delete_by_generation failed: {e}"))
             })?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
-            return Err(DomainError::Internal(format!(
-                "milvus delete_by_generation failed ({status}): {txt}"
-            )));
-        }
+        milvus_data(resp, "delete_by_generation").await?;
         Ok(0)
     }
 
@@ -1013,28 +1021,10 @@ impl VectorStore for MilvusVectorStore {
             .await
             .map_err(|e| DomainError::Unavailable(format!("milvus search request failed: {e}")))?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
-            return Err(DomainError::Internal(format!(
-                "milvus search failed ({status}): {txt}"
-            )));
-        }
-
-        let parsed: MilvusSearchResponse = resp
-            .json()
-            .await
-            .map_err(|e| DomainError::Internal(format!("decode milvus response: {e}")))?;
-
-        if parsed.code != 0 && !parsed.message.is_empty() {
-            return Err(DomainError::Internal(format!(
-                "milvus search error ({}): {}",
-                parsed.code, parsed.message
-            )));
-        }
-
-        Ok(parsed
-            .data
+        let data = milvus_data(resp, "search").await?;
+        let hits: Vec<MilvusHit> = serde_json::from_value(data)
+            .map_err(|e| DomainError::Unavailable(format!("decode milvus hits: {e}")))?;
+        Ok(hits
             .into_iter()
             .filter(|h| !h.node_id.is_empty())
             .map(|h| VectorSearchResult {
@@ -1054,12 +1044,7 @@ impl VectorStore for MilvusVectorStore {
             .send()
             .await
             .map_err(|e| DomainError::Unavailable(format!("milvus health check failed: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(DomainError::Unavailable(format!(
-                "milvus health check returned {}",
-                resp.status()
-            )));
-        }
+        milvus_data(resp, "health").await?;
         Ok(())
     }
 }
@@ -1218,6 +1203,61 @@ impl VectorStore for InMemoryVectorStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn milvus_checks_application_status_even_for_http_success() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let store = MilvusVectorStore::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "test",
+            None,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            for body in [
+                r#"{"code":42}"#,
+                r#"{"code":42}"#,
+                r#"{"code":42}"#,
+                r#"{"code":42}"#,
+                r#"{"code":42}"#,
+                r#"{}"#,
+                r#"{"code":0,"data":[]}"#,
+            ] {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                let _ = conn.read(&mut buf).await.unwrap();
+                conn.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        assert!(store.health().await.is_err());
+        assert!(
+            store
+                .upsert_embedding(VectorUpsert {
+                    user_id: "u".into(),
+                    node_id: "n".into(),
+                    vector: vec![1.0],
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+        );
+        assert!(store.delete_embedding("u", "ws", "n").await.is_err());
+        assert!(store.delete_by_generation("u", "ws", "g").await.is_err());
+        assert!(
+            store
+                .search_similar(VectorSearchInput {
+                    user_id: "u".into(),
+                    query_vector: vec![1.0],
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+        );
+        assert!(store.health().await.is_err());
+        store.health().await.unwrap();
+        server.await.unwrap();
+    }
 
     #[test]
     fn formats_pgvector_literal_and_computes_exact_cosine() {
