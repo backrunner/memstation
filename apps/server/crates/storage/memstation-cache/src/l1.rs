@@ -1,13 +1,18 @@
-use std::collections::HashMap;
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
+use lru::LruCache;
 use parking_lot::RwLock;
 
 use crate::clock::Clock;
 
 /// Default TTL used when a zero duration is supplied to [`L1Cache`] or [`crate::JsonStore`].
 pub const DEFAULT_TTL: Duration = Duration::from_secs(120);
+
+// Content-addressed keys may never be read again. Lazy TTL alone cannot bound them.
+const MAX_ENTRIES: usize = 4096;
+const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) fn normalize_ttl(ttl: Duration) -> Duration {
     if ttl.is_zero() { DEFAULT_TTL } else { ttl }
@@ -27,12 +32,26 @@ impl L1Entry {
 
 struct L1State {
     ttl: Duration,
-    items: HashMap<String, L1Entry>,
+    items: LruCache<String, L1Entry>,
+    payload_bytes: usize,
+}
+
+impl L1State {
+    fn remove(&mut self, key: &str) {
+        if let Some(entry) = self.items.pop(key) {
+            self.payload_bytes -= key.len() + entry.value.len();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
+        self.payload_bytes = 0;
+    }
 }
 
 /// Thread-safe in-process TTL cache storing raw byte payloads.
 ///
-/// Matches the semantics of Go's `cache.L1Cache`:
+/// Entries are evicted in write order when the entry or byte limit is reached.
 /// - Reads take a shared lock and defensively clone returned bytes.
 /// - Expired entries are lazily removed on read.
 /// - [`L1Cache::update_ttl`] updates the TTL and clears existing entries.
@@ -54,7 +73,8 @@ impl L1Cache {
         Self {
             state: RwLock::new(L1State {
                 ttl: normalize_ttl(ttl),
-                items: HashMap::new(),
+                items: LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap()),
+                payload_bytes: 0,
             }),
             clock,
         }
@@ -73,7 +93,7 @@ impl L1Cache {
         let now = self.clock.now();
         {
             let state = self.state.read();
-            match state.items.get(key) {
+            match state.items.peek(key) {
                 Some(entry) if !entry.is_expired(now) => return Some(entry.value.clone()),
                 Some(_) => {}
                 None => return None,
@@ -81,25 +101,34 @@ impl L1Cache {
         }
 
         let mut state = self.state.write();
-        if let Some(entry) = state.items.get(key)
+        if let Some(entry) = state.items.peek(key)
             && entry.is_expired(now)
         {
-            state.items.remove(key);
+            state.remove(key);
         }
         None
     }
 
     /// Inserts or replaces `key` with `value` using the cache's current TTL.
     pub fn set(&self, key: impl Into<String>, value: impl Into<Vec<u8>>) {
+        let key = key.into();
+        let value = value.into();
+        let bytes = key.len().saturating_add(value.len());
         let mut state = self.state.write();
+        state.remove(&key);
+        if bytes > MAX_PAYLOAD_BYTES {
+            return;
+        }
+        while state.items.len() >= MAX_ENTRIES || state.payload_bytes + bytes > MAX_PAYLOAD_BYTES {
+            if let Some((old_key, old)) = state.items.pop_lru() {
+                state.payload_bytes -= old_key.len() + old.value.len();
+            } else {
+                break;
+            }
+        }
         let expires_at = self.clock.now().checked_add(state.ttl);
-        state.items.insert(
-            key.into(),
-            L1Entry {
-                value: value.into(),
-                expires_at,
-            },
-        );
+        state.payload_bytes += bytes;
+        state.items.put(key, L1Entry { value, expires_at });
     }
 
     /// Updates the cache TTL and clears all currently cached entries.
@@ -109,12 +138,12 @@ impl L1Cache {
         let ttl = normalize_ttl(ttl);
         let mut state = self.state.write();
         state.ttl = ttl;
-        state.items.clear();
+        state.clear();
     }
 
     /// Removes a single key from the cache, if present.
     pub fn delete(&self, key: &str) {
-        self.state.write().items.remove(key);
+        self.state.write().remove(key);
     }
 
     /// Removes all keys starting with `prefix`.
@@ -123,15 +152,23 @@ impl L1Cache {
     pub fn delete_prefix(&self, prefix: &str) {
         let mut state = self.state.write();
         if prefix.is_empty() {
-            state.items.clear();
+            state.clear();
         } else {
-            state.items.retain(|key, _| !key.starts_with(prefix));
+            let keys: Vec<_> = state
+                .items
+                .iter()
+                .filter(|(k, _)| k.starts_with(prefix))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in keys {
+                state.remove(&key);
+            }
         }
     }
 
     /// Removes all entries from the cache.
     pub fn clear(&self) {
-        self.state.write().items.clear();
+        self.state.write().clear();
     }
 
     /// Returns the number of entries currently stored (including uncollected expired entries).
@@ -265,6 +302,23 @@ mod tests {
         cache.set("x", b"y".to_vec());
         cache.clear();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn one_shot_keys_are_bounded_and_replacements_release_payload_bytes() {
+        let cache = L1Cache::default();
+        for n in 0..=MAX_ENTRIES {
+            cache.set(format!("key:{n}"), vec![0; 10]);
+        }
+        assert_eq!(cache.len(), MAX_ENTRIES);
+        assert!(cache.get("key:0").is_none());
+        cache.set("key:1", vec![0; 100]);
+        cache.delete_prefix("key:");
+        assert_eq!(cache.state.read().payload_bytes, 0);
+        cache.set("key", vec![1]);
+        assert_eq!(cache.state.read().payload_bytes, 4);
+        cache.clear();
+        assert_eq!(cache.state.read().payload_bytes, 0);
     }
 
     #[test]
