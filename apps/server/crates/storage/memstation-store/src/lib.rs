@@ -4,6 +4,7 @@
 
 pub mod blob;
 pub mod graph_walk;
+mod ingestion;
 pub mod journal;
 pub mod lexical;
 pub mod memory_store;
@@ -785,20 +786,13 @@ mod tests {
             .await
             .unwrap();
         let accepted = store
-            .update_candidate_status(
-                "u1",
-                &project.id,
-                &cand.id,
-                cand.revision,
-                "accepted",
-                "node-99",
-            )
+            .decide_candidate("u1", &project.id, &cand.id, cand.revision, true)
             .await
             .unwrap();
-        assert_eq!(accepted.status, "accepted");
+        assert_eq!(accepted.status, "approved");
         assert!(matches!(
             store
-                .update_candidate_status("u1", &project.id, &cand.id, 1, "rejected", "")
+                .decide_candidate("u1", &project.id, &cand.id, 1, false)
                 .await,
             Err(DomainError::AccessConflict)
         ));

@@ -170,63 +170,13 @@ impl LifecycleService {
         }
 
         let ws = access.effective_workspace();
-        let cand = self
-            .repo
-            .get_candidate(&access.user_id, &ws, candidate_id)
-            .await?
-            .ok_or(DomainError::AccessNotFound)?;
-
-        if decision == "reject" {
-            return self
-                .repo
-                .update_candidate_status(
-                    &access.user_id,
-                    &ws,
-                    candidate_id,
-                    expected_revision,
-                    "rejected",
-                    "",
-                )
-                .await;
-        }
-
-        let mem_type = match cand.kind.as_str() {
-            "summary" => MemoryType::Summary,
-            "event" => MemoryType::Event,
-            "inference" => MemoryType::Impression,
-            _ => MemoryType::Fact,
-        };
-        let doc_id = Uuid::new_v4().to_string();
-        let node_id = format!("node:{}:{doc_id}", mem_type.as_str());
-        let now = Utc::now();
-        let doc = MemoryDocument {
-            id: doc_id,
-            node_id: node_id.clone(),
-            user_id: access.user_id.clone(),
-            workspace_id: ws.clone(),
-            partition_id: cand.partition_id.clone(),
-            memory_type: mem_type,
-            kind: cand.kind.clone(),
-            content: cand.content.clone(),
-            subject_actor_ids: cand.subject_actor_ids.clone(),
-            source_refs: cand.source_refs.clone(),
-            revision: 1,
-            status: "active".into(),
-            activity_at: Some(now),
-            created_at: now,
-            updated_at: now,
-            ..Default::default()
-        };
-        self.memories.store_document(doc).await?;
-
         self.repo
-            .update_candidate_status(
+            .decide_candidate(
                 &access.user_id,
                 &ws,
                 candidate_id,
                 expected_revision,
-                "approved",
-                &node_id,
+                decision == "approve",
             )
             .await
     }

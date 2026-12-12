@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::ingestion::{self, StoredEvent, should_update_source};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use memstation_domain::{
@@ -18,7 +19,6 @@ use memstation_domain::{
     relation_types_for_mode, stale_penalty, time_decay, validate_relation_mode,
 };
 use parking_lot::RwLock;
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::graph_walk::walk_relations;
@@ -58,6 +58,13 @@ struct StreamState {
     indexed_sequence: i64,
     current_conversation_id: String,
     generation_id: String,
+}
+
+#[derive(Debug)]
+struct SourceProjection {
+    stream_id: String,
+    revision: i64,
+    record: Option<SourceRecord>,
 }
 
 #[derive(Debug, Clone)]
@@ -431,14 +438,15 @@ struct State {
     streams: HashMap<String, StreamState>,
     receipts: HashMap<String, ReceiptEntry>,
     receipt_by_idem: HashMap<(String, String, String, String), String>, // (user, ws, stream, idem) -> receipt_id
-    sources: HashMap<(String, String, String), SourceRecord>,           // (user, ws, source_id)
+    events: HashMap<(String, String, String, String), StoredEvent>,
+    sources: HashMap<(String, String, String), SourceProjection>, // (user, ws, source_id)
     memory_jobs: HashMap<String, MemoryJob>,
 
     // Lifecycle
-    candidates: HashMap<String, MemoryCandidate>,
+    candidates: HashMap<(String, String), MemoryCandidate>,
     operations: HashMap<String, MemoryOperation>,
     publications: HashMap<String, MemoryPublication>,
-    tombstones: HashMap<(String, String, String, String), MemoryTombstone>, // (user, ws, target_type, target_id)
+    tombstones: HashMap<TombstoneKey, MemoryTombstone>,
 
     // Generations
     generations: HashMap<String, MemoryGeneration>,
@@ -506,18 +514,69 @@ fn matches_workspace_filter(requested_ws: &str, user_id: &str, actual_ws: &str) 
     actual == req
 }
 
-fn hash_payload<T: serde::Serialize>(val: &T) -> String {
-    let bytes = serde_json::to_vec(val).unwrap_or_default();
-    hex::encode(Sha256::digest(&bytes))
-}
-
 // ============================================================================
 // MemoryRepository
 // ============================================================================
 
-#[async_trait]
-impl MemoryRepository for InMemoryStore {
-    async fn store_document(&self, mut doc: MemoryDocument) -> DomainResult<()> {
+type TombstoneKey = (String, String, String, String, String);
+
+impl State {
+    fn invalidate_sources(
+        &mut self,
+        user_id: &str,
+        workspace_id: &str,
+        partition_id: &str,
+        changed: &HashSet<&str>,
+    ) {
+        if !changed.is_empty() {
+            let mut invalidated = Vec::new();
+            for doc in self.documents.values_mut() {
+                if doc.user_id == user_id
+                    && doc.workspace_id == workspace_id
+                    && doc.partition_id == partition_id
+                    && doc.status != "source_invalidated"
+                    && doc
+                        .source_refs
+                        .iter()
+                        .any(|r| changed.contains(r.message_id.as_str()))
+                {
+                    doc.status = "source_invalidated".into();
+                    doc.revision += 1;
+                    doc.updated_at = Utc::now();
+                    invalidated.push(doc.node_id.clone());
+                }
+            }
+            for node in invalidated {
+                self.search_index.remove_node(user_id, &node);
+            }
+        }
+    }
+
+    fn visible_documents(&self) -> impl Iterator<Item = &MemoryDocument> {
+        self.documents
+            .values()
+            .filter(|d| d.status != "source_invalidated")
+    }
+
+    fn sources_current(&self, doc: &MemoryDocument) -> bool {
+        doc.source_refs.iter().all(|r| {
+            self.sources
+                .get(&(
+                    doc.user_id.clone(),
+                    doc.workspace_id.clone(),
+                    r.message_id.clone(),
+                ))
+                .and_then(|source| source.record.as_ref())
+                .is_some_and(|source| {
+                    r.workspace_id == doc.workspace_id
+                        && source.partition_id == doc.partition_id
+                        && source.revision == r.revision
+                        && (r.part_index as usize) < source.parts.len()
+                })
+        })
+    }
+
+    fn store_document(&mut self, mut doc: MemoryDocument) -> DomainResult<()> {
         if doc.user_id.trim().is_empty() || doc.id.trim().is_empty() {
             return Err(DomainError::Validation(
                 "memory document requires user_id and id".into(),
@@ -529,6 +588,9 @@ impl MemoryRepository for InMemoryStore {
         }
         if doc.workspace_id.trim().is_empty() {
             doc.workspace_id = personal_workspace_id(&doc.user_id);
+        }
+        if !self.sources_current(&doc) {
+            return Err(DomainError::AccessConflict);
         }
         if doc.status.trim().is_empty() {
             doc.status = "active".into();
@@ -546,9 +608,8 @@ impl MemoryRepository for InMemoryStore {
             doc = ensure_fact_lineage_metadata(doc);
         }
 
-        let mut guard = self.state.write();
         let key = doc_key(&doc.user_id, &doc.generation_id, &doc.memory_type, &doc.id);
-        if let Some(existing) = guard.documents.get(&key) {
+        if let Some(existing) = self.documents.get(&key) {
             doc.revision = existing.revision.max(doc.revision) + 1;
         } else {
             doc.revision = doc.revision.max(1);
@@ -556,7 +617,7 @@ impl MemoryRepository for InMemoryStore {
 
         if doc.memory_type == MemoryType::Fact {
             let hist_key = (doc.user_id.clone(), doc.node_id.clone());
-            let entries = guard.fact_history.entry(hist_key).or_default();
+            let entries = self.fact_history.entry(hist_key).or_default();
             if let Some(last) = entries.last_mut()
                 && last.recorded_to.is_none()
             {
@@ -569,14 +630,21 @@ impl MemoryRepository for InMemoryStore {
             });
         }
 
-        let extra_kws: Vec<String> = guard
+        let extra_kws: Vec<String> = self
             .keywords
             .get(&(doc.user_id.clone(), doc.id.clone()))
             .map(|list| list.iter().map(|k| k.keyword.clone()).collect())
             .unwrap_or_default();
-        guard.search_index.upsert_document(&doc, &extra_kws);
-        guard.documents.insert(key, doc);
+        self.search_index.upsert_document(&doc, &extra_kws);
+        self.documents.insert(key, doc);
         Ok(())
+    }
+}
+
+#[async_trait]
+impl MemoryRepository for InMemoryStore {
+    async fn store_document(&self, doc: MemoryDocument) -> DomainResult<()> {
+        self.state.write().store_document(doc)
     }
 
     async fn get_document(
@@ -587,8 +655,7 @@ impl MemoryRepository for InMemoryStore {
     ) -> DomainResult<MemoryDocument> {
         let guard = self.state.read();
         let mut matches: Vec<&MemoryDocument> = guard
-            .documents
-            .values()
+            .visible_documents()
             .filter(|d| d.user_id == user_id && d.id == id && d.memory_type == kind)
             .collect();
         matches.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
@@ -607,12 +674,20 @@ impl MemoryRepository for InMemoryStore {
     ) -> DomainResult<MemoryDocument> {
         let guard = self.state.read();
         let key = doc_key(user_id, generation_id, &kind, id);
-        if let Some(doc) = guard.documents.get(&key) {
+        if let Some(doc) = guard
+            .documents
+            .get(&key)
+            .filter(|d| d.status != "source_invalidated")
+        {
             return Ok(doc.clone());
         }
         if kind == MemoryType::KeyMemory {
             let fallback_key = doc_key(user_id, "", &kind, id);
-            if let Some(doc) = guard.documents.get(&fallback_key) {
+            if let Some(doc) = guard
+                .documents
+                .get(&fallback_key)
+                .filter(|d| d.status != "source_invalidated")
+            {
                 return Ok(doc.clone());
             }
         }
@@ -633,7 +708,12 @@ impl MemoryRepository for InMemoryStore {
         let target_key = guard
             .documents
             .iter()
-            .find(|(_, d)| d.user_id == user_id && d.id == id && d.memory_type == kind)
+            .find(|(_, d)| {
+                d.status != "source_invalidated"
+                    && d.user_id == user_id
+                    && d.id == id
+                    && d.memory_type == kind
+            })
             .map(|(k, _)| k.clone())
             .ok_or_else(|| DomainError::NotFound(format!("memory document {id} not found")))?;
 
@@ -735,8 +815,7 @@ impl MemoryRepository for InMemoryStore {
     ) -> DomainResult<Vec<MemoryDocument>> {
         let guard = self.state.read();
         let mut docs: Vec<MemoryDocument> = guard
-            .documents
-            .values()
+            .visible_documents()
             .filter(|d| {
                 d.user_id == user_id
                     && matches_doc_generation(generation_id, d)
@@ -755,6 +834,50 @@ impl MemoryRepository for InMemoryStore {
         Ok(docs)
     }
 
+    async fn lifecycle_document_page(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        after_node_id: &str,
+        limit: usize,
+    ) -> DomainResult<Vec<MemoryDocument>> {
+        let guard = self.state.read();
+        let mut page: Vec<_> = guard
+            .documents
+            .values()
+            .filter(|doc| {
+                doc.user_id == user_id
+                    && doc.workspace_id == workspace_id
+                    && doc.node_id.as_str() > after_node_id
+            })
+            .collect();
+        let keys: Vec<_> = guard
+            .key_memories
+            .values()
+            .filter(|km| {
+                km.user_id == user_id
+                    && km.workspace_id == workspace_id
+                    && km.node_id.as_str() > after_node_id
+            })
+            .map(|km| MemoryDocument {
+                user_id: km.user_id.clone(),
+                workspace_id: km.workspace_id.clone(),
+                node_id: km.node_id.clone(),
+                id: km.id.clone(),
+                memory_type: MemoryType::KeyMemory,
+                metadata: HashMap::from([(
+                    "key".into(),
+                    serde_json::Value::String(km.key.clone()),
+                )]),
+                created_at: km.created_at,
+                ..Default::default()
+            })
+            .collect();
+        page.extend(&keys);
+        page.sort_unstable_by(|a, b| a.node_id.cmp(&b.node_id));
+        Ok(page.into_iter().take(limit).cloned().collect())
+    }
+
     async fn list_documents_by_node_ids(
         &self,
         user_id: &str,
@@ -767,8 +890,7 @@ impl MemoryRepository for InMemoryStore {
         let wanted: HashSet<&str> = node_ids.iter().map(String::as_str).collect();
         let guard = self.state.read();
         let mut docs: Vec<MemoryDocument> = guard
-            .documents
-            .values()
+            .visible_documents()
             .filter(|d| {
                 d.user_id == user_id
                     && matches_doc_generation(generation_id, d)
@@ -789,8 +911,7 @@ impl MemoryRepository for InMemoryStore {
     ) -> DomainResult<Vec<MemoryDocument>> {
         let guard = self.state.read();
         let mut docs: Vec<MemoryDocument> = guard
-            .documents
-            .values()
+            .visible_documents()
             .filter(|d| {
                 d.user_id == user_id
                     && d.conversation_id == conversation_id
@@ -843,7 +964,7 @@ impl MemoryRepository for InMemoryStore {
 
         let guard = self.state.read();
         let mut results = Vec::new();
-        for doc in guard.documents.values() {
+        for doc in guard.visible_documents() {
             if doc.user_id != input.user_id
                 || !matches_workspace_filter(&input.workspace_id, &input.user_id, &doc.workspace_id)
                 || !matches_doc_generation(&input.generation_id, doc)
@@ -959,7 +1080,8 @@ impl MemoryRepository for InMemoryStore {
                     continue;
                 };
                 let doc = &entry.doc;
-                if !matches_doc_generation(&input.generation_id, doc)
+                if !guard.sources_current(doc)
+                    || !matches_doc_generation(&input.generation_id, doc)
                     || !matches_workspace_filter(
                         &input.workspace_id,
                         &input.user_id,
@@ -973,7 +1095,7 @@ impl MemoryRepository for InMemoryStore {
                 }
             }
         } else {
-            for doc in guard.documents.values() {
+            for doc in guard.visible_documents() {
                 if doc.user_id != input.user_id
                     || doc.memory_type != MemoryType::Fact
                     || !matches_doc_generation(&input.generation_id, doc)
@@ -1017,8 +1139,7 @@ impl MemoryRepository for InMemoryStore {
     ) -> DomainResult<FactLineage> {
         let guard = self.state.read();
         let target = guard
-            .documents
-            .values()
+            .visible_documents()
             .find(|d| {
                 d.user_id == user_id
                     && d.memory_type == MemoryType::Fact
@@ -1033,8 +1154,7 @@ impl MemoryRepository for InMemoryStore {
             return Ok(build_fact_lineage(vec![target]));
         }
         let siblings: Vec<MemoryDocument> = guard
-            .documents
-            .values()
+            .visible_documents()
             .filter(|d| {
                 d.user_id == user_id
                     && d.memory_type == MemoryType::Fact
@@ -1055,8 +1175,7 @@ impl MemoryRepository for InMemoryStore {
         let target_group = canonical_fact_lineage_group_id(user_id, fact_key);
         let guard = self.state.read();
         let siblings: Vec<MemoryDocument> = guard
-            .documents
-            .values()
+            .visible_documents()
             .filter(|d| {
                 d.user_id == user_id
                     && d.memory_type == MemoryType::Fact
@@ -1093,7 +1212,7 @@ impl MemoryRepository for InMemoryStore {
         let mut out: HashMap<String, EntityNameMatch> = HashMap::new();
 
         // Direct entity matches on canonical_name or title.
-        for doc in guard.documents.values() {
+        for doc in guard.visible_documents() {
             if doc.user_id != user_id
                 || doc.memory_type != MemoryType::Entity
                 || !matches_doc_generation(generation_id, doc)
@@ -1136,8 +1255,7 @@ impl MemoryRepository for InMemoryStore {
             if normalized_names.contains(&norm_alias) {
                 out.entry(alias.target_node_id.clone()).or_insert_with(|| {
                     let entity_id = guard
-                        .documents
-                        .values()
+                        .visible_documents()
                         .find(|d| d.user_id == user_id && d.node_id == alias.target_node_id)
                         .map(|d| d.id.clone())
                         .unwrap_or_else(|| alias.target_node_id.clone());
@@ -1238,8 +1356,7 @@ impl MemoryRepository for InMemoryStore {
             .keywords
             .insert((user_id.to_string(), summary_id.to_string()), keywords);
         let matching_docs: Vec<MemoryDocument> = guard
-            .documents
-            .values()
+            .visible_documents()
             .filter(|d| d.user_id == user_id && d.id == summary_id)
             .cloned()
             .collect();
@@ -1495,8 +1612,7 @@ impl MemoryRepository for InMemoryStore {
         let (valid_nodes, candidate_edges): (HashSet<String>, Vec<MemoryRelation>) = {
             let guard = self.state.read();
             let mut nodes: HashSet<String> = guard
-                .documents
-                .values()
+                .visible_documents()
                 .filter(|d| {
                     d.user_id == q.user_id
                         && matches_workspace_filter(&q.workspace_id, &q.user_id, &d.workspace_id)
@@ -2836,18 +2952,15 @@ impl IngestionRepository for InMemoryStore {
         batch: IngestBatch,
     ) -> DomainResult<IngestionReceipt> {
         let workspace_id = resolve_workspace(user_id, &batch.workspace_id);
-        let stream_id = access_id(
-            "stream",
-            &format!(
-                "{}:{}:{}:{}:{}",
-                user_id,
-                workspace_id,
-                batch.integration_id,
-                batch.external_space_id,
-                batch.thread_id
-            ),
+        let stream_id = ingestion::stream_id(
+            user_id,
+            &workspace_id,
+            &batch.integration_id,
+            &batch.external_space_id,
+            &batch.thread_id,
+            &batch.partition_id,
         );
-        let payload_hash = hash_payload(&batch);
+        let payload_hash = ingestion::payload_hash(&batch)?;
 
         let mut guard = self.state.write();
         if !idempotency_key.trim().is_empty() {
@@ -2855,7 +2968,7 @@ impl IngestionRepository for InMemoryStore {
                 user_id.to_string(),
                 workspace_id.clone(),
                 stream_id.clone(),
-                idempotency_key.to_string(),
+                idempotency_key.trim().to_string(),
             );
             if let Some(existing_id) = guard.receipt_by_idem.get(&idem_key).cloned()
                 && let Some(entry) = guard.receipts.get(&existing_id)
@@ -2869,10 +2982,12 @@ impl IngestionRepository for InMemoryStore {
             }
         }
 
-        let stream = guard
+        // Stage only this batch. Conflicts must leave no partial sources or sequence gaps.
+        let mut stream = guard
             .streams
-            .entry(stream_id.clone())
-            .or_insert_with(|| StreamState {
+            .get(&stream_id)
+            .cloned()
+            .unwrap_or_else(|| StreamState {
                 stream_id: stream_id.clone(),
                 user_id: user_id.to_string(),
                 workspace_id: workspace_id.clone(),
@@ -2882,54 +2997,99 @@ impl IngestionRepository for InMemoryStore {
                 current_conversation_id: format!("conv:{stream_id}"),
                 generation_id: String::new(),
             });
-
-        let conv_id = stream.current_conversation_id.clone();
         let mut acceptances = Vec::with_capacity(batch.events.len());
-        let mut new_sources = Vec::with_capacity(batch.events.len());
+        let mut events = HashMap::new();
+        let mut sources = HashMap::new();
         for ev in &batch.events {
-            stream.accepted_sequence += 1;
-            let seq = stream.accepted_sequence;
-            let occurred_at = DateTime::parse_from_rfc3339(&ev.occurred_at)
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
-            let source_id = if ev.source_message_id.is_empty() {
-                Uuid::new_v4().to_string()
-            } else {
-                ev.source_message_id.clone()
+            let event_key = (
+                user_id.to_string(),
+                workspace_id.clone(),
+                batch.integration_id.clone(),
+                ev.event_id.clone(),
+            );
+            let hash = ingestion::payload_hash(ev)?;
+            if let Some(previous) = events
+                .get(&event_key)
+                .or_else(|| guard.events.get(&event_key))
+            {
+                acceptances.push(previous.replay(&stream_id, &hash)?);
+                continue;
+            }
+            let source_id = ingestion::source_id(
+                user_id,
+                &workspace_id,
+                &batch.integration_id,
+                &ev.source_message_id,
+            );
+            let key = (user_id.to_string(), workspace_id.clone(), source_id.clone());
+            let update = match sources.get(&key).or_else(|| guard.sources.get(&key)) {
+                Some(prev) => should_update_source(
+                    &prev.stream_id,
+                    &stream_id,
+                    prev.record.is_none(),
+                    prev.revision,
+                    ev.source_revision,
+                )?,
+                None => true,
             };
-            new_sources.push(SourceRecord {
-                id: source_id.clone(),
-                workspace_id: workspace_id.clone(),
-                partition_id: batch.partition_id.clone(),
-                integration_id: batch.integration_id.clone(),
-                revision: ev.source_revision.max(1),
-                speaker_actor_id: ev
-                    .speaker
-                    .as_ref()
-                    .map(|s| s.actor_id.clone())
-                    .unwrap_or_default(),
-                parts: ev.parts.clone(),
-                reply_to: ev.reply_to.clone(),
-                occurred_at,
-            });
-            acceptances.push(EventAcceptance {
-                conversation_id: conv_id.clone(),
+            if update {
+                let occurred_at = DateTime::parse_from_rfc3339(ev.occurred_at.trim())
+                    .map_err(|_| DomainError::Validation("invalid event timestamp".into()))?
+                    .with_timezone(&Utc);
+                let record = (ev.event_type != "message.deleted").then(|| SourceRecord {
+                    id: source_id.clone(),
+                    workspace_id: workspace_id.clone(),
+                    partition_id: batch.partition_id.clone(),
+                    integration_id: batch.integration_id.clone(),
+                    revision: ev.source_revision,
+                    speaker_actor_id: ev
+                        .speaker
+                        .as_ref()
+                        .map(|s| s.actor_id.clone())
+                        .unwrap_or_default(),
+                    parts: ev.parts.clone(),
+                    reply_to: ev.reply_to.clone(),
+                    occurred_at,
+                });
+                sources.insert(
+                    key,
+                    SourceProjection {
+                        stream_id: stream_id.clone(),
+                        revision: ev.source_revision,
+                        record,
+                    },
+                );
+            }
+            stream.accepted_sequence += 1;
+            let acceptance = EventAcceptance {
+                conversation_id: stream.current_conversation_id.clone(),
                 event_id: ev.event_id.clone(),
                 message_id: source_id,
                 status: "accepted".into(),
-                sequence: seq,
-            });
+                sequence: stream.accepted_sequence,
+            };
+            events.insert(
+                event_key,
+                StoredEvent {
+                    stream_id: stream_id.clone(),
+                    hash,
+                    acceptance: acceptance.clone(),
+                },
+            );
+            acceptances.push(acceptance);
         }
         let accepted_seq = stream.accepted_sequence;
         let indexed_seq = stream.indexed_sequence;
         let gen_id = stream.generation_id.clone();
-
-        for src in new_sources {
-            guard.sources.insert(
-                (user_id.to_string(), workspace_id.clone(), src.id.clone()),
-                src,
-            );
-        }
+        guard.streams.insert(stream_id.clone(), stream);
+        let changed: HashSet<_> = sources
+            .keys()
+            .filter(|key| guard.sources.contains_key(*key))
+            .map(|key| key.2.as_str())
+            .collect();
+        guard.invalidate_sources(user_id, &workspace_id, &batch.partition_id, &changed);
+        guard.sources.extend(sources);
+        guard.events.extend(events);
 
         let receipt = IngestionReceipt {
             id: Uuid::new_v4().to_string(),
@@ -2961,7 +3121,7 @@ impl IngestionRepository for InMemoryStore {
                     user_id.to_string(),
                     workspace_id,
                     stream_id,
-                    idempotency_key.to_string(),
+                    idempotency_key.trim().to_string(),
                 ),
                 receipt.id.clone(),
             );
@@ -3015,16 +3175,13 @@ impl IngestionRepository for InMemoryStore {
         input: WindowInput,
     ) -> DomainResult<ConversationWindow> {
         let workspace_id = resolve_workspace(user_id, &input.workspace_id);
-        let stream_id = access_id(
-            "stream",
-            &format!(
-                "{}:{}:{}:{}:{}",
-                user_id,
-                workspace_id,
-                input.integration_id,
-                input.external_space_id,
-                input.thread_id
-            ),
+        let stream_id = ingestion::stream_id(
+            user_id,
+            &workspace_id,
+            &input.integration_id,
+            &input.external_space_id,
+            &input.thread_id,
+            &input.partition_id,
         );
         let mut guard = self.state.write();
         let stream = guard
@@ -3062,7 +3219,7 @@ impl IngestionRepository for InMemoryStore {
             .read()
             .sources
             .get(&(user_id.to_string(), ws, source_id.to_string()))
-            .cloned())
+            .and_then(|s| s.record.clone()))
     }
 
     async fn list_source_records(
@@ -3077,7 +3234,7 @@ impl IngestionRepository for InMemoryStore {
             .sources
             .iter()
             .filter(|((u, w, _), _)| u == user_id && w == &ws)
-            .map(|(_, s)| s.clone())
+            .filter_map(|(_, s)| s.record.clone())
             .collect();
         out.sort_by_key(|a| std::cmp::Reverse(a.occurred_at));
         if limit > 0 && out.len() > limit {
@@ -3124,9 +3281,15 @@ impl IngestionRepository for InMemoryStore {
             .get_mut(stream_id)
             .filter(|s| s.user_id == user_id && s.workspace_id == ws)
             .ok_or_else(|| DomainError::NotFound(format!("stream {stream_id} not found")))?;
-        if indexed_sequence > stream.indexed_sequence {
-            stream.indexed_sequence = indexed_sequence;
+        if !(0..=stream.accepted_sequence).contains(&indexed_sequence) {
+            return Err(DomainError::Conflict(
+                "invalid stream or index watermark".into(),
+            ));
         }
+        if indexed_sequence < stream.indexed_sequence {
+            return Ok(());
+        }
+        stream.indexed_sequence = indexed_sequence;
         if !generation_id.is_empty() {
             stream.generation_id = generation_id.to_string();
         }
@@ -3208,16 +3371,16 @@ impl LifecycleRepository for InMemoryStore {
             created_at: now,
             updated_at: now,
         };
-        self.state
-            .write()
-            .candidates
-            .insert(candidate.id.clone(), candidate.clone());
+        self.state.write().candidates.insert(
+            (user_id.to_string(), candidate.id.clone()),
+            candidate.clone(),
+        );
         Ok(candidate)
     }
 
     async fn get_candidate(
         &self,
-        _user_id: &str,
+        user_id: &str,
         workspace_id: &str,
         candidate_id: &str,
     ) -> DomainResult<Option<MemoryCandidate>> {
@@ -3225,14 +3388,14 @@ impl LifecycleRepository for InMemoryStore {
             .state
             .read()
             .candidates
-            .get(candidate_id)
+            .get(&(user_id.to_string(), candidate_id.to_string()))
             .filter(|c| workspace_id.is_empty() || c.workspace_id == workspace_id)
             .cloned())
     }
 
     async fn list_candidates(
         &self,
-        _user_id: &str,
+        user_id: &str,
         workspace_id: &str,
         status: Option<&str>,
         limit: usize,
@@ -3240,7 +3403,8 @@ impl LifecycleRepository for InMemoryStore {
         let guard = self.state.read();
         let mut out: Vec<MemoryCandidate> = guard
             .candidates
-            .values()
+            .iter()
+            .filter_map(|((owner, _), c)| (owner == user_id).then_some(c))
             .filter(|c| {
                 (workspace_id.is_empty() || c.workspace_id == workspace_id)
                     && status.map(|s| c.status == s).unwrap_or(true)
@@ -3254,31 +3418,36 @@ impl LifecycleRepository for InMemoryStore {
         Ok(out)
     }
 
-    async fn update_candidate_status(
+    async fn decide_candidate(
         &self,
-        _user_id: &str,
+        user_id: &str,
         workspace_id: &str,
         candidate_id: &str,
         expected_revision: i64,
-        status: &str,
-        result_node_id: &str,
+        approve: bool,
     ) -> DomainResult<MemoryCandidate> {
         let mut guard = self.state.write();
-        let cand = guard
+        let key = (user_id.to_string(), candidate_id.to_string());
+        let ws = resolve_workspace(user_id, workspace_id);
+        let mut candidate = guard
             .candidates
-            .get_mut(candidate_id)
-            .filter(|c| workspace_id.is_empty() || c.workspace_id == workspace_id)
-            .ok_or_else(|| DomainError::NotFound(format!("candidate {candidate_id} not found")))?;
-        if expected_revision > 0 && cand.revision != expected_revision {
+            .get(&key)
+            .filter(|c| c.workspace_id == ws)
+            .cloned()
+            .ok_or(DomainError::AccessNotFound)?;
+        if candidate.status != "pending" || candidate.revision != expected_revision {
             return Err(DomainError::AccessConflict);
         }
-        cand.status = status.to_string();
-        if !result_node_id.is_empty() {
-            cand.result_node_id = result_node_id.to_string();
+        if approve {
+            let doc = candidate.approved_document(user_id, Uuid::new_v4().to_string(), Utc::now());
+            candidate.result_node_id = doc.node_id.clone();
+            guard.store_document(doc)?;
         }
-        cand.revision += 1;
-        cand.updated_at = Utc::now();
-        Ok(cand.clone())
+        candidate.status = if approve { "approved" } else { "rejected" }.into();
+        candidate.revision += 1;
+        candidate.updated_at = Utc::now();
+        guard.candidates.insert(key, candidate.clone());
+        Ok(candidate)
     }
 
     async fn create_operation(
@@ -3454,10 +3623,33 @@ impl LifecycleRepository for InMemoryStore {
         let key = (
             tombstone.user_id.clone(),
             tombstone.workspace_id.clone(),
+            tombstone.partition_id.clone(),
             tombstone.target_type.clone(),
             tombstone.target_id.clone(),
         );
-        self.state.write().tombstones.insert(key, tombstone);
+        let mut guard = self.state.write();
+        if tombstone.target_type == "source" {
+            let source = (
+                tombstone.user_id.clone(),
+                tombstone.workspace_id.clone(),
+                tombstone.target_id.clone(),
+            );
+            if let Some(projection) = guard.sources.get_mut(&source)
+                && projection
+                    .record
+                    .as_ref()
+                    .is_some_and(|r| r.partition_id == tombstone.partition_id)
+            {
+                projection.record = None;
+            }
+            guard.invalidate_sources(
+                &tombstone.user_id,
+                &tombstone.workspace_id,
+                &tombstone.partition_id,
+                &HashSet::from([tombstone.target_id.as_str()]),
+            );
+        }
+        guard.tombstones.insert(key, tombstone);
         Ok(())
     }
 

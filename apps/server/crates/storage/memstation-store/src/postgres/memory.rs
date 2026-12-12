@@ -241,7 +241,7 @@ impl PostgresStore {
     }
 
     const UNIFIED_DOCS_CTE: &'static str = r#"
-        WITH all_docs AS (
+        WITH stored_docs AS (
             SELECT s.id, s.node_id, s.generation_id, s.user_id, n.workspace_id, n.partition_id,
                    s.conversation_id, 'summary'::TEXT AS node_type, s.summary AS content,
                    n.importance, n.decay_factor, n.activity_at, n.time_tier,
@@ -285,7 +285,8 @@ impl PostgresStore {
                    n.importance, n.decay_factor, n.activity_at, n.time_tier,
                    mi.valid_from, mi.valid_to,
                    mi.metadata, n.subject_actor_ids, n.source_refs, n.revision,
-                   mi.status, mi.created_at, mi.updated_at
+                   CASE WHEN n.access_status = 'source_invalidated' THEN n.access_status ELSE mi.status END,
+                   mi.created_at, mi.updated_at
             FROM memory_items mi
             JOIN memory_nodes n ON n.user_id = mi.user_id AND n.id = mi.node_id
             WHERE mi.deleted_at IS NULL
@@ -311,13 +312,17 @@ impl PostgresStore {
             FROM key_memories k
             JOIN memory_nodes n ON n.user_id = k.user_id AND n.id = k.node_id
             WHERE k.deleted_at IS NULL
+        ), all_docs AS (
+            SELECT * FROM stored_docs WHERE status <> 'source_invalidated'
         )
     "#;
 }
 
-#[async_trait]
-impl MemoryRepository for PostgresStore {
-    async fn store_document(&self, mut doc: MemoryDocument) -> DomainResult<()> {
+impl PostgresStore {
+    pub(super) async fn store_document_tx(
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        mut doc: MemoryDocument,
+    ) -> DomainResult<()> {
         if doc.user_id.trim().is_empty() || doc.id.trim().is_empty() {
             return Err(DomainError::Validation(
                 "memory document requires user_id and id".into(),
@@ -337,13 +342,52 @@ impl MemoryRepository for PostgresStore {
         let time_tier = classify_time_tier(Some(activity), now);
         let meta = serde_json::to_value(&doc.metadata).unwrap_or_else(|_| json!({}));
 
-        let mut tx = self
-            .pool
-            .begin()
+        // Serialize document creation against source edits. Both paths lock the
+        // source before its dependent nodes, so a stale worker cannot restore it.
+        let refs = serde_json::to_value(&doc.source_refs)
+            .map_err(|_| DomainError::Validation("invalid source references".into()))?;
+        if !doc.source_refs.is_empty() {
+            let locked = sqlx::query(
+                r#"
+                SELECT s.id
+                FROM jsonb_to_recordset($4) AS r(workspace_id text, message_id text, revision bigint, part_index int)
+                JOIN source_messages s ON s.id = r.message_id AND s.revision = r.revision
+                WHERE s.user_id = $1 AND s.workspace_id = $2 AND r.workspace_id = $2
+                  AND s.partition_id = $3 AND NOT s.tombstoned AND s.content_status = 'active'
+                  AND r.part_index >= 0 AND r.part_index < jsonb_array_length(s.parts)
+                ORDER BY s.id FOR SHARE OF s
+                "#,
+            )
+            .bind(&doc.user_id)
+            .bind(&workspace_id)
+            .bind(&doc.partition_id)
+            .bind(&refs)
+            .fetch_all(&mut **tx)
             .await
-            .map_err(|e| map_sqlx_err("store_document begin", e))?;
-
-        Self::upsert_memory_node_tx(&mut tx, &doc, &workspace_id, activity, time_tier).await?;
+            .map_err(|e| map_sqlx_err("lock document sources", e))?;
+            if locked.len() != doc.source_refs.len() {
+                return Err(DomainError::AccessConflict);
+            }
+        }
+        Self::upsert_memory_node_tx(tx, &doc, &workspace_id, activity, time_tier).await?;
+        if !doc.source_refs.is_empty() {
+            sqlx::query(
+                r#"
+                INSERT INTO memory_source_dependencies
+                    (id, user_id, workspace_id, node_id, source_message_id, source_revision)
+                SELECT gen_random_uuid()::text, $1, $2, $3, r.message_id, r.revision
+                FROM jsonb_to_recordset($4) AS r(message_id text, revision bigint)
+                ON CONFLICT (node_id, source_message_id, source_revision) DO NOTHING
+                "#,
+            )
+            .bind(&doc.user_id)
+            .bind(&workspace_id)
+            .bind(&doc.node_id)
+            .bind(&refs)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| map_sqlx_err("link document sources", e))?;
+        }
 
         match doc.memory_type {
             MemoryType::Summary => {
@@ -391,7 +435,7 @@ impl MemoryRepository for PostgresStore {
                 .bind(chunk_index)
                 .bind(chunk_total)
                 .bind(&meta)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .map_err(|e| map_sqlx_err("upsert memory_summaries", e))?;
             }
@@ -433,7 +477,7 @@ impl MemoryRepository for PostgresStore {
                 .bind(&familiarity)
                 .bind(&doc.content)
                 .bind(&meta)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .map_err(|e| map_sqlx_err("upsert impressions", e))?;
             }
@@ -499,7 +543,7 @@ impl MemoryRepository for PostgresStore {
                 .bind(doc.valid_from)
                 .bind(doc.valid_to)
                 .bind(&meta)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .map_err(|e| map_sqlx_err("upsert facts", e))?;
             }
@@ -553,7 +597,7 @@ impl MemoryRepository for PostgresStore {
                 .bind(&doc.content)
                 .bind(&content_hash)
                 .bind(&meta)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .map_err(|e| map_sqlx_err("upsert conversation_segments", e))?;
             }
@@ -589,7 +633,7 @@ impl MemoryRepository for PostgresStore {
                 .bind(&key)
                 .bind(&value)
                 .bind(&category)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .map_err(|e| map_sqlx_err("upsert key_memories from doc", e))?;
             }
@@ -650,7 +694,7 @@ impl MemoryRepository for PostgresStore {
                 .bind(doc.valid_to)
                 .bind(&review_status)
                 .bind(&meta)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .map_err(|e| map_sqlx_err("upsert memory_items", e))?;
             }
@@ -664,7 +708,7 @@ impl MemoryRepository for PostgresStore {
             )
             .bind(&doc.user_id)
             .bind(&doc.id)
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut **tx)
             .await
             .unwrap_or_default()
         } else {
@@ -678,7 +722,7 @@ impl MemoryRepository for PostgresStore {
         };
         if doc.status.is_empty() || doc.status == "active" || doc.status == "current" {
             Self::upsert_search_index_tx(
-                &mut tx,
+                tx,
                 SearchIndexScope {
                     user_id: &doc.user_id,
                     workspace_id: &workspace_id,
@@ -691,9 +735,23 @@ impl MemoryRepository for PostgresStore {
             )
             .await?;
         } else {
-            Self::delete_search_index_tx(&mut tx, &doc.user_id, &doc.node_id).await?;
+            Self::delete_search_index_tx(tx, &doc.user_id, &doc.node_id).await?;
         }
 
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl MemoryRepository for PostgresStore {
+    async fn store_document(&self, doc: MemoryDocument) -> DomainResult<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("store_document begin", e))?;
+
+        Self::store_document_tx(&mut tx, doc).await?;
         tx.commit()
             .await
             .map_err(|e| map_sqlx_err("store_document commit", e))?;
@@ -982,6 +1040,27 @@ impl MemoryRepository for PostgresStore {
             .fetch_all(&self.pool)
             .await
             .map_err(|e| map_sqlx_err("list_documents", e))?;
+        rows.iter().map(Self::decode_unified_doc_row).collect()
+    }
+
+    async fn lifecycle_document_page(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        after_node_id: &str,
+        limit: usize,
+    ) -> DomainResult<Vec<MemoryDocument>> {
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(Self::UNIFIED_DOCS_CTE);
+        qb.push(" SELECT * FROM stored_docs WHERE user_id = ")
+            .push_bind(user_id);
+        qb.push(" AND workspace_id = ").push_bind(workspace_id);
+        qb.push(" AND node_id > ").push_bind(after_node_id);
+        qb.push(" ORDER BY node_id LIMIT ").push_bind(limit as i64);
+        let rows = qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_sqlx_err("lifecycle_document_page", e))?;
         rows.iter().map(Self::decode_unified_doc_row).collect()
     }
 
@@ -1556,7 +1635,7 @@ impl MemoryRepository for PostgresStore {
             let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
                 "SELECT h.document, n.workspace_id, n.partition_id \
                  FROM memory_fact_history h \
-                 JOIN memory_nodes n ON n.user_id = h.user_id AND n.id = h.node_id \
+                 JOIN memory_nodes n ON n.user_id = h.user_id AND n.id = h.node_id AND n.access_status <> 'source_invalidated' \
                  WHERE h.user_id = ",
             );
             qb.push_bind(&input.user_id);

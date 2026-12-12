@@ -65,6 +65,16 @@ pub trait MemoryRepository: Send + Sync {
         limit: usize,
     ) -> DomainResult<Vec<MemoryDocument>>;
 
+    /// Workspace-scoped scan for erasure and export. Includes invalidated
+    /// documents so a cleanup can remove them. Exports must filter visibility.
+    async fn lifecycle_document_page(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        after_node_id: &str,
+        limit: usize,
+    ) -> DomainResult<Vec<MemoryDocument>>;
+
     async fn list_documents_by_node_ids(
         &self,
         user_id: &str,
@@ -475,14 +485,14 @@ pub trait LifecycleRepository: Send + Sync {
         limit: usize,
     ) -> DomainResult<Vec<MemoryCandidate>>;
 
-    async fn update_candidate_status(
+    /// Atomically decide a pending candidate and persist its document on approval.
+    async fn decide_candidate(
         &self,
         user_id: &str,
         workspace_id: &str,
         candidate_id: &str,
         expected_revision: i64,
-        status: &str,
-        result_node_id: &str,
+        approve: bool,
     ) -> DomainResult<MemoryCandidate>;
 
     async fn create_operation(

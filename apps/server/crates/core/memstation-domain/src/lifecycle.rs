@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::access::WorkspaceActor;
+use crate::gateway::MemoryType;
 use crate::ingestion::{IngestionReceipt, SourceRef};
-use crate::memory::{MemoryJob, ProcessingPolicy, SourceSummary};
+use crate::memory::{MemoryDocument, MemoryJob, ProcessingPolicy, SourceSummary};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct CandidateInput {
@@ -48,6 +49,41 @@ pub struct MemoryCandidate {
     pub result_node_id: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl MemoryCandidate {
+    pub fn approved_document(
+        &self,
+        user_id: &str,
+        doc_id: String,
+        now: DateTime<Utc>,
+    ) -> MemoryDocument {
+        let mem_type = match self.kind.as_str() {
+            "summary" => MemoryType::Summary,
+            "event" => MemoryType::Event,
+            "inference" => MemoryType::Impression,
+            _ => MemoryType::Fact,
+        };
+        let node_id = format!("node:{}:{doc_id}", mem_type.as_str());
+        MemoryDocument {
+            id: doc_id,
+            node_id,
+            user_id: user_id.to_string(),
+            workspace_id: self.workspace_id.clone(),
+            partition_id: self.partition_id.clone(),
+            memory_type: mem_type,
+            kind: self.kind.clone(),
+            content: self.content.clone(),
+            subject_actor_ids: self.subject_actor_ids.clone(),
+            source_refs: self.source_refs.clone(),
+            revision: 1,
+            status: "active".into(),
+            activity_at: Some(now),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

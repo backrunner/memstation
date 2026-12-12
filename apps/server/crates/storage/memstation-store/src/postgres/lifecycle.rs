@@ -180,25 +180,59 @@ impl LifecycleRepository for PostgresStore {
         rows.iter().map(decode_candidate).collect()
     }
 
-    async fn update_candidate_status(
+    async fn decide_candidate(
         &self,
         user_id: &str,
         workspace_id: &str,
         candidate_id: &str,
         expected_revision: i64,
-        status: &str,
-        result_node_id: &str,
+        approve: bool,
     ) -> DomainResult<MemoryCandidate> {
         let ws = resolve_workspace(user_id, workspace_id);
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("decide_candidate begin", e))?;
+        let row = sqlx::query(
+            r#"
+            SELECT id, workspace_id, partition_id, agent_id, kind, content,
+                   subject_actor_ids, source_refs, origin, status, revision,
+                   target_node_id, target_revision, result_node_id, created_at, updated_at
+            FROM memory_candidates
+            WHERE user_id = $1 AND workspace_id = $2 AND id = $3 FOR UPDATE
+            "#,
+        )
+        .bind(user_id)
+        .bind(&ws)
+        .bind(candidate_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("decide_candidate lock", e))?
+        .ok_or(DomainError::AccessNotFound)?;
+
+        let candidate = decode_candidate(&row)?;
+        if candidate.status != "pending" || candidate.revision != expected_revision {
+            return Err(DomainError::AccessConflict);
+        }
+
+        let result_node_id = if approve {
+            let doc = candidate.approved_document(
+                user_id,
+                Uuid::new_v4().to_string(),
+                chrono::Utc::now(),
+            );
+            let node = doc.node_id.clone();
+            Self::store_document_tx(&mut tx, doc).await?;
+            node
+        } else {
+            String::new()
+        };
         let row = sqlx::query(
             r#"
             UPDATE memory_candidates
-            SET status = $4,
-                result_node_id = CASE WHEN $5 <> '' THEN $5 ELSE result_node_id END,
-                revision = revision + 1,
-                updated_at = NOW()
+            SET status = $4, result_node_id = $5, revision = revision + 1, updated_at = NOW()
             WHERE user_id = $1 AND workspace_id = $2 AND id = $3
-              AND ($6 <= 0 OR revision = $6)
             RETURNING id, workspace_id, partition_id, agent_id, kind, content,
                       subject_actor_ids, source_refs, origin, status, revision,
                       target_node_id, target_revision, result_node_id, created_at, updated_at
@@ -207,15 +241,16 @@ impl LifecycleRepository for PostgresStore {
         .bind(user_id)
         .bind(&ws)
         .bind(candidate_id)
-        .bind(status)
+        .bind(if approve { "approved" } else { "rejected" })
         .bind(result_node_id)
-        .bind(expected_revision)
-        .fetch_optional(&self.pool)
+        .fetch_one(&mut *tx)
         .await
-        .map_err(|e| map_sqlx_err("update_candidate_status", e))?
-        .ok_or(DomainError::AccessConflict)?;
-
-        decode_candidate(&row)
+        .map_err(|e| map_sqlx_err("decide_candidate", e))?;
+        let result = decode_candidate(&row)?;
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("decide_candidate commit", e))?;
+        Ok(result)
     }
 
     async fn create_operation(
@@ -482,6 +517,35 @@ impl LifecycleRepository for PostgresStore {
         }
         tombstone.workspace_id = resolve_workspace(&tombstone.user_id, &tombstone.workspace_id);
 
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("put_tombstone begin", e))?;
+        if tombstone.target_type == "source" {
+            sqlx::query(
+                "UPDATE source_messages SET tombstoned = TRUE, content_status = 'deleted',
+                    parts = '[]'::jsonb, reply_to = NULL, updated_at = NOW()
+                 WHERE user_id = $1 AND workspace_id = $2 AND partition_id = $3 AND id = $4",
+            )
+            .bind(&tombstone.user_id)
+            .bind(&tombstone.workspace_id)
+            .bind(&tombstone.partition_id)
+            .bind(&tombstone.target_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("retract source", e))?;
+            sqlx::query(
+                "UPDATE memory_nodes n SET access_status = 'source_invalidated', revision = n.revision + 1, updated_at = NOW()
+                 FROM memory_source_dependencies d
+                 WHERE d.user_id = $1 AND d.workspace_id = $2 AND d.source_message_id = $4
+                   AND n.user_id = d.user_id AND n.workspace_id = d.workspace_id AND n.id = d.node_id
+                   AND n.partition_id = $3 AND n.access_status <> 'source_invalidated'
+                   AND n.source_refs @> jsonb_build_array(jsonb_build_object('message_id', d.source_message_id))",
+            ).bind(&tombstone.user_id).bind(&tombstone.workspace_id)
+            .bind(&tombstone.partition_id).bind(&tombstone.target_id)
+            .execute(&mut *tx).await.map_err(|e| map_sqlx_err("retract documents",e))?;
+        }
         sqlx::query(
             r#"
             INSERT INTO memory_tombstones (
@@ -503,9 +567,12 @@ impl LifecycleRepository for PostgresStore {
         .bind(&tombstone.target_type)
         .bind(&tombstone.target_id)
         .bind(tombstone.cutoff)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| map_sqlx_err("put_tombstone", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("put_tombstone commit", e))?;
         Ok(())
     }
 

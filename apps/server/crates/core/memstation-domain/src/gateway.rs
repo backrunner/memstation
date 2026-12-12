@@ -459,8 +459,23 @@ pub struct ContentBlock {
     pub text: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub raw: String,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        serialize_with = "serialize_metadata"
+    )]
     pub metadata: HashMap<String, Value>,
+}
+
+// Event idempotency includes media bytes. HashMap iteration order must not
+// change the serialized payload across processes.
+fn serialize_metadata<S: serde::Serializer>(
+    metadata: &HashMap<String, Value>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut value = serde_json::to_value(metadata).map_err(serde::ser::Error::custom)?;
+    value.sort_all_objects();
+    value.serialize(serializer)
 }
 
 impl ContentBlock {
