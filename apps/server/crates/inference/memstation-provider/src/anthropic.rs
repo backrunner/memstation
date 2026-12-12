@@ -123,6 +123,11 @@ impl crate::ProviderAdapter for AnthropicAdapter {
         })
         .await?;
 
+        if state.finish_reason.is_empty() {
+            return Err(DomainError::Unavailable(
+                "Anthropic stream ended before completion".into(),
+            ));
+        }
         let (start_event, unified) = state.finalize();
         if let Some(event) = start_event {
             emit_stream_event(&tx, event).await?;
@@ -380,6 +385,7 @@ impl AnthropicStreamState {
 
         let mut events = Vec::new();
         match event_name.as_str() {
+            "error" => return Err(DomainError::Unavailable("Anthropic stream failed".into())),
             "ping" | "content_block_stop" | "message_stop" => return Ok(events),
             "message_start" => {
                 let chunk: MessageStartEvent = serde_json::from_str(data).map_err(|err| {
@@ -472,10 +478,12 @@ impl AnthropicStreamState {
                     if let Some(v) = usage_delta.cache_creation_input_tokens {
                         self.usage.cache_creation_tokens = self.usage.cache_creation_tokens.max(v);
                     }
-                    self.usage.total_tokens = self.usage.input_tokens
-                        + self.usage.output_tokens
-                        + self.usage.cached_input_tokens
-                        + self.usage.cache_creation_tokens;
+                    self.usage.total_tokens = self
+                        .usage
+                        .input_tokens
+                        .saturating_add(self.usage.output_tokens)
+                        .saturating_add(self.usage.cached_input_tokens)
+                        .saturating_add(self.usage.cache_creation_tokens);
 
                     if self.usage.total_tokens > 0 {
                         self.ensure_started(&mut events);
@@ -551,10 +559,11 @@ impl AnthropicUsage {
         UsageRecord {
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
-            total_tokens: self.input_tokens
-                + self.output_tokens
-                + self.cache_read_input_tokens
-                + self.cache_creation_input_tokens,
+            total_tokens: self
+                .input_tokens
+                .saturating_add(self.output_tokens)
+                .saturating_add(self.cache_read_input_tokens)
+                .saturating_add(self.cache_creation_input_tokens),
             cached_input_tokens: self.cache_read_input_tokens,
             cache_creation_tokens: self.cache_creation_input_tokens,
         }

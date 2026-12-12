@@ -125,6 +125,11 @@ impl crate::ProviderAdapter for GeminiAdapter {
         })
         .await?;
 
+        if state.finish_reason.is_empty() {
+            return Err(DomainError::Unavailable(
+                "Gemini stream ended before completion".into(),
+            ));
+        }
         let (start_event, unified) = state.finalize();
         if let Some(event) = start_event {
             emit_stream_event(&tx, event).await?;
@@ -193,6 +198,9 @@ pub fn parse_gemini_response(
     let parsed: GeminiResponse = serde_json::from_slice(raw)
         .map_err(|err| DomainError::Unavailable(format!("decode gemini response: {err}")))?;
 
+    if parsed.error.is_some() {
+        return Err(DomainError::Unavailable("Gemini response failed".into()));
+    }
     let (role, text, tool_calls, finish_reason) = parsed.extract_message();
     let model = first_non_empty(&[&parsed.model_version, &req.model]).to_string();
     let usage = parsed.usage_metadata.into_usage_record();
@@ -280,6 +288,9 @@ impl GeminiStreamState {
             DomainError::Unavailable(format!("decode gemini stream chunk: {err}"))
         })?;
 
+        if chunk.error.is_some() {
+            return Err(DomainError::Unavailable("Gemini stream failed".into()));
+        }
         if !chunk.model_version.trim().is_empty() {
             self.model = chunk.model_version.clone();
         }
@@ -369,6 +380,7 @@ impl GeminiStreamState {
 
 #[derive(Debug, Default, Deserialize)]
 struct GeminiResponse {
+    error: Option<Value>,
     #[serde(default)]
     candidates: Vec<GeminiCandidate>,
     #[serde(rename = "usageMetadata", default)]
@@ -427,11 +439,13 @@ struct GeminiUsageMetadata {
 
 impl GeminiUsageMetadata {
     fn into_usage_record(self) -> UsageRecord {
-        let output = self.candidates_token_count + self.thoughts_token_count;
+        let output = self
+            .candidates_token_count
+            .saturating_add(self.thoughts_token_count);
         let total = if self.total_token_count > 0 {
             self.total_token_count
         } else {
-            self.prompt_token_count + output
+            self.prompt_token_count.saturating_add(output)
         };
         UsageRecord {
             input_tokens: self.prompt_token_count,

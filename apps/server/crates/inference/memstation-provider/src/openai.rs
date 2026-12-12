@@ -151,6 +151,11 @@ impl OpenAIAdapter {
         })
         .await?;
 
+        if state.finish_reason.is_empty() {
+            return Err(DomainError::Unavailable(
+                "OpenAI stream ended before completion".into(),
+            ));
+        }
         let (start_event, unified) = state.finalize();
         if let Some(event) = start_event {
             emit_stream_event(&tx, event).await?;
@@ -193,6 +198,11 @@ impl OpenAIAdapter {
         })
         .await?;
 
+        if state.finish_reason.is_empty() {
+            return Err(DomainError::Unavailable(
+                "OpenAI stream ended before completion".into(),
+            ));
+        }
         let (start_event, unified) = state.finalize();
         if let Some(event) = start_event {
             emit_stream_event(&tx, event).await?;
@@ -497,6 +507,9 @@ impl ChatStreamState {
 
     pub fn apply_sse_event(&mut self, event: &SseEvent) -> Result<Vec<StreamEvent>, DomainError> {
         let data = event.data.trim();
+        if data == "[DONE]" && self.started && self.finish_reason.is_empty() {
+            self.finish_reason = "stop".into();
+        }
         if data.is_empty() || data == "[DONE]" {
             return Ok(Vec::new());
         }
@@ -505,6 +518,9 @@ impl ChatStreamState {
             DomainError::Unavailable(format!("decode openai chat stream chunk: {err}"))
         })?;
 
+        if chunk.error.is_some() {
+            return Err(DomainError::Unavailable("OpenAI chat stream failed".into()));
+        }
         if !chunk.id.is_empty() {
             self.response_id = chunk.id;
         }
@@ -668,6 +684,11 @@ impl ResponsesStreamState {
 
         let mut events = Vec::new();
         match event_kind {
+            "response.failed" | "error" => {
+                return Err(DomainError::Unavailable(
+                    "OpenAI response stream failed".into(),
+                ));
+            }
             "response.created" => {
                 self.ensure_started(&mut events);
             }
@@ -808,7 +829,7 @@ impl OpenAIChatUsage {
         let total = if self.total_tokens > 0 {
             self.total_tokens
         } else {
-            self.prompt_tokens + self.completion_tokens
+            self.prompt_tokens.saturating_add(self.completion_tokens)
         };
         UsageRecord {
             input_tokens: self.prompt_tokens,
@@ -840,7 +861,7 @@ impl OpenAIResponsesUsage {
         let total = if self.total_tokens > 0 {
             self.total_tokens
         } else {
-            self.input_tokens + self.output_tokens
+            self.input_tokens.saturating_add(self.output_tokens)
         };
         UsageRecord {
             input_tokens: self.input_tokens,
@@ -905,6 +926,7 @@ struct OpenAIFunctionCall {
 
 #[derive(Debug, Default, Deserialize)]
 struct OpenAIChatStreamChunk {
+    error: Option<Value>,
     #[serde(default)]
     id: String,
     #[serde(default)]
@@ -2280,6 +2302,55 @@ mod tests {
         assert_eq!(emitted[1].delta, "Hi ");
         assert_eq!(emitted[2].delta, "there");
         assert_eq!(emitted.last().unwrap().event_type, StreamEventType::Usage);
+    }
+
+    #[tokio::test]
+    async fn stream_rejects_eof_errors_and_stalled_consumers() {
+        for (suffix, capacity) in [
+            ("", 8),
+            (
+                "data: {\"error\":{\"message\":\"failed\"}}\n\ndata: [DONE]\n\n",
+                8,
+            ),
+            ("data: [DONE]\n\n", 1),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let data = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
+                    .to_string()
+                    + suffix;
+                sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{data}", data.len()).as_bytes()).await.unwrap();
+            });
+            let resolver = Arc::new(StaticConfigResolver::single(
+                Provider::OpenAICompatible,
+                RuntimeConfig::new(format!("http://{addr}/v1"), "fixture"),
+            ));
+            let adapter = OpenAIAdapter::new_compatible(resolver, Duration::from_millis(500));
+            let (tx, _slow_reader) = mpsc::channel(capacity);
+            let req = UnifiedRequest {
+                protocol: Protocol::OpenAIChat,
+                provider: Provider::OpenAICompatible,
+                model: "fixture".into(),
+                ..Default::default()
+            };
+            let err = tokio::time::timeout(Duration::from_secs(3), adapter.stream(&req, tx))
+                .await
+                .unwrap()
+                .unwrap_err();
+            let reason = if capacity == 1 {
+                "consumer timed out"
+            } else if suffix.is_empty() {
+                "before completion"
+            } else {
+                "stream failed"
+            };
+            assert!(err.to_string().contains(reason), "{err}");
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]

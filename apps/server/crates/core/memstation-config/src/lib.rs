@@ -40,6 +40,13 @@ mod tests {
     }
 
     #[test]
+    fn bearer_redaction_handles_short_and_multibyte_values() {
+        assert_eq!(redact_bearer_token("短いトークン"), "[redacted]");
+        assert_eq!(redact_bearer_token("abcdefgh"), "[redacted]");
+        assert_eq!(redact_bearer_token("abcdefghij"), "abcd...ghij");
+    }
+
+    #[test]
     fn rate_limiter_enforces_burst() {
         let limiter = RateLimiter::new(1.0, 2);
         assert!(limiter.allow("u1:k1"));

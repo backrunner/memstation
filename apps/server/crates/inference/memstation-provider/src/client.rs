@@ -17,6 +17,10 @@ pub const DEFAULT_PROVIDER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum number of attempts for retryable upstream provider requests.
 pub const MAX_PROVIDER_ATTEMPTS: usize = 3;
 
+// Count decoded bytes, including compressed or chunked bodies without Content-Length.
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ERROR_BYTES: usize = 64 * 1024;
+
 /// Upper bound on backoff delay between retry attempts.
 pub const MAX_PROVIDER_BACKOFF: Duration = Duration::from_millis(500);
 
@@ -490,10 +494,9 @@ async fn do_single_attempt(
     let status = response.status().as_u16();
     if status >= 400 {
         let retry_after = parse_retry_after(response.headers().get(RETRY_AFTER));
-        let body = match tokio::time::timeout_at(deadline, response.bytes()).await {
-            Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).trim().to_string(),
-            Ok(Err(err)) => sanitize_transport_error(&err),
-            Err(_) => "timed out reading error response body".to_string(),
+        let body = match read_body(response, deadline, spec.provider, MAX_ERROR_BYTES).await {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).trim().to_string(),
+            Err(_) => "error response body unavailable".to_string(),
         };
         return Err(AttemptFailure::Http {
             error: ProviderHttpError::new(status, body),
@@ -505,31 +508,45 @@ async fn do_single_attempt(
         return Ok(AttemptOutput::Stream(response));
     }
 
-    let bytes = match tokio::time::timeout_at(deadline, response.bytes()).await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(err)) => {
-            let retryable = should_retry_reqwest_error(&err);
-            return Err(AttemptFailure::Transport {
-                message: format!(
-                    "provider {} failed reading response body: {}",
-                    spec.provider,
-                    sanitize_transport_error(&err)
-                ),
-                retryable,
-            });
-        }
-        Err(_) => {
-            return Err(AttemptFailure::Transport {
-                message: format!("provider {} timed out reading response body", spec.provider),
-                retryable: true,
-            });
-        }
-    };
-
+    let bytes = read_body(response, deadline, spec.provider, MAX_RESPONSE_BYTES).await?;
     Ok(AttemptOutput::Json {
         body: bytes,
         status,
     })
+}
+
+async fn read_body(
+    mut response: reqwest::Response,
+    deadline: Instant,
+    provider: &Provider,
+    limit: usize,
+) -> Result<Bytes, AttemptFailure> {
+    let mut body = bytes::BytesMut::new();
+    loop {
+        let chunk = tokio::time::timeout_at(deadline, response.chunk())
+            .await
+            .map_err(|_| AttemptFailure::Transport {
+                message: format!("provider {provider} timed out reading response body"),
+                retryable: true,
+            })?
+            .map_err(|err| AttemptFailure::Transport {
+                retryable: should_retry_reqwest_error(&err),
+                message: format!(
+                    "provider {provider} failed reading response body: {}",
+                    sanitize_transport_error(&err)
+                ),
+            })?;
+        let Some(chunk) = chunk else {
+            return Ok(body.freeze());
+        };
+        if chunk.len() > limit - body.len() {
+            return Err(AttemptFailure::Transport {
+                message: format!("provider {provider} response exceeds {limit} bytes"),
+                retryable: false,
+            });
+        }
+        body.extend_from_slice(&chunk);
+    }
 }
 
 pub fn should_retry_status(status_code: u16) -> bool {
@@ -818,12 +835,14 @@ impl SseParser {
 
     /// Feed a chunk of raw bytes and collect all complete SSE events emitted so far.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
+        // Earlier pushes already scanned the retained, unterminated line.
+        let mut scan = self.buffer.len();
         self.buffer.extend_from_slice(chunk);
         let mut events = Vec::new();
         let mut cursor = 0;
 
-        while let Some(rel_nl) = self.buffer[cursor..].iter().position(|&b| b == b'\n') {
-            let line_end = cursor + rel_nl;
+        while let Some(rel_nl) = self.buffer[scan..].iter().position(|&b| b == b'\n') {
+            let line_end = scan + rel_nl;
             let mut slice = &self.buffer[cursor..line_end];
             if slice.ends_with(b"\r") {
                 slice = &slice[..slice.len() - 1];
@@ -831,6 +850,7 @@ impl SseParser {
             let line = String::from_utf8_lossy(slice);
             self.state.process_line(&line, &mut events);
             cursor = line_end + 1;
+            scan = cursor;
         }
 
         if cursor > 0 {
@@ -911,6 +931,7 @@ where
 {
     let mut parser = SseParser::new();
     let mut byte_stream = response.bytes_stream();
+    let mut remaining = MAX_RESPONSE_BYTES;
 
     loop {
         let next_chunk = match tokio::time::timeout_at(deadline, byte_stream.next()).await {
@@ -923,8 +944,19 @@ where
         };
         match next_chunk {
             Some(Ok(chunk)) => {
+                remaining = remaining.checked_sub(chunk.len()).ok_or_else(|| {
+                    DomainError::Unavailable(format!(
+                        "provider {provider} stream exceeds {MAX_RESPONSE_BYTES} bytes"
+                    ))
+                })?;
                 for event in parser.push(&chunk) {
-                    on_event(event).await?;
+                    tokio::time::timeout_at(deadline, on_event(event))
+                        .await
+                        .map_err(|_| {
+                            DomainError::Unavailable(format!(
+                                "provider {provider} stream consumer timed out"
+                            ))
+                        })??;
                 }
             }
             Some(Err(err)) => {
@@ -938,7 +970,11 @@ where
     }
 
     for event in parser.finish() {
-        on_event(event).await?;
+        tokio::time::timeout_at(deadline, on_event(event))
+            .await
+            .map_err(|_| {
+                DomainError::Unavailable(format!("provider {provider} stream consumer timed out"))
+            })??;
     }
     Ok(())
 }

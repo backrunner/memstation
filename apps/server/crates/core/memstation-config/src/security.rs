@@ -100,8 +100,11 @@ pub fn derive_user_id_from_api_key(raw: &str) -> String {
 
 pub fn redact_bearer_token(token: &str) -> String {
     let trimmed = token.trim();
-    if trimmed.len() <= 8 {
-        return trimmed.to_string();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if !trimmed.is_ascii() || trimmed.len() <= 8 {
+        return "[redacted]".into();
     }
     format!("{}...{}", &trimmed[..4], &trimmed[trimmed.len() - 4..])
 }
