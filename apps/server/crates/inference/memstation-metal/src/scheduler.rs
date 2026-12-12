@@ -114,6 +114,20 @@ struct SchedulerState {
     closed: bool,
 }
 
+struct WorkerExit(Arc<(Mutex<SchedulerState>, Condvar)>);
+
+impl Drop for WorkerExit {
+    fn drop(&mut self) {
+        let (lock, _) = &*self.0;
+        let mut state = lock.lock();
+        state.closed = true;
+        state.pending_prewarms.clear();
+        let pending = std::mem::take(&mut state.heap);
+        drop(state);
+        drop(pending);
+    }
+}
+
 /// Dedicated single-Metal-queue 3-tier priority GPU scheduler.
 pub struct PriorityGPUScheduler {
     shared: Arc<(Mutex<SchedulerState>, Condvar)>,
@@ -134,7 +148,12 @@ impl PriorityGPUScheduler {
         let worker_shared = shared.clone();
         let handle = thread::Builder::new()
             .name("memstation-metal-gpu".to_string())
-            .spawn(move || run_loop(worker_shared))
+            .spawn(move || {
+                // On unwind the engine may be inconsistent. Drop queued senders and
+                // reject future work instead of leaving callers waiting on a dead thread.
+                let _exit = WorkerExit(worker_shared.clone());
+                run_loop(worker_shared);
+            })
             .expect("failed to spawn memstation-metal-gpu scheduler thread");
         Self {
             shared,
@@ -333,7 +352,10 @@ impl PriorityGPUScheduler {
             st.closed = true;
             cvar.notify_all();
         }
-        if let Some(handle) = self.thread.lock().take() {
+        let handle = self.thread.lock().take();
+        if let Some(handle) = handle
+            && handle.thread().id() != thread::current().id()
+        {
             let _ = handle.join();
         }
     }
@@ -670,4 +692,35 @@ fn run_cascade(
             doc_tokens: s1_meta.doc_tokens,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn worker_panic_closes_queue_and_releases_pending_receivers() {
+        let scheduler = PriorityGPUScheduler::new();
+        let (release, wait) = std::sync::mpsc::channel();
+        let broken = scheduler.submit_callable(Priority::Interactive, move || -> Result<()> {
+            wait.recv().unwrap();
+            panic!("test worker failure");
+        });
+        let pending = scheduler.submit_callable(Priority::Background, || Ok(()));
+        release.send(()).unwrap();
+        assert!(broken.await.is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), pending)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(matches!(
+            scheduler
+                .submit_callable(Priority::Interactive, || Ok(()))
+                .await
+                .unwrap(),
+            Err(MetalError::SchedulerShutdown)
+        ));
+    }
 }
