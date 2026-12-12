@@ -631,11 +631,12 @@ pub fn normalize_topic_tag(raw: &str) -> String {
         if ch.is_alphanumeric() || ch == '_' || ch == '-' {
             out.push(ch);
             last_sep = false;
-        } else if ch.is_whitespace() || ch == '/' || ch == '.' || ch == ':' {
-            if !last_sep && !out.is_empty() {
-                out.push('_');
-                last_sep = true;
-            }
+        } else if (ch.is_whitespace() || matches!(ch, '/' | '.' | ':'))
+            && !last_sep
+            && !out.is_empty()
+        {
+            out.push('_');
+            last_sep = true;
         }
         if out.chars().count() >= 64 {
             break;

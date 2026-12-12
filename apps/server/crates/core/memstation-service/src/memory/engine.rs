@@ -409,10 +409,8 @@ impl MemoryEngine {
             return Ok(res);
         }
 
-        let rrf_scores = fuse_channel_ranks_rrf(
-            &[&semantic_scores, &keyword_scores, &entities.scores],
-            60.0,
-        );
+        let rrf_scores =
+            fuse_channel_ranks_rrf(&[&semantic_scores, &keyword_scores, &entities.scores], 60.0);
         let mut base_node_ids: Vec<String> = seed_scores.keys().cloned().collect();
         base_node_ids.sort_by(|a, b| {
             let ra = rrf_scores.get(a).copied().unwrap_or(0.0);

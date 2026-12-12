@@ -7,6 +7,14 @@ use memstation_domain::{
 };
 use serde_json::Value;
 
+/// Scope shared by the search document and all postings derived from it.
+pub(crate) struct SearchIndexScope<'a> {
+    pub user_id: &'a str,
+    pub workspace_id: &'a str,
+    pub partition_id: &'a str,
+    pub generation_id: &'a str,
+}
+
 /// Per-term posting entry emitted by the shared multilingual BM25 tokenizer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TermPosting {
@@ -74,7 +82,12 @@ pub fn normalize_english_token(word: &str) -> String {
         s.truncate(s.len() - 2);
         return s;
     }
-    if s.len() >= 4 && s.ends_with('s') && !s.ends_with("ss") && !s.ends_with("us") && !s.ends_with("is") {
+    if s.len() >= 4
+        && s.ends_with('s')
+        && !s.ends_with("ss")
+        && !s.ends_with("us")
+        && !s.ends_with("is")
+    {
         s.pop();
     }
     if s.len() >= 4 && s.ends_with('y') && !is_ascii_vowel(s.as_bytes()[s.len() - 2]) {
@@ -82,7 +95,11 @@ pub fn normalize_english_token(word: &str) -> String {
         s.push('i');
         return s;
     }
-    if s.len() >= 4 && s.ends_with('e') && !s.ends_with("ee") && !is_ascii_vowel(s.as_bytes()[s.len() - 2]) {
+    if s.len() >= 4
+        && s.ends_with('e')
+        && !s.ends_with("ee")
+        && !is_ascii_vowel(s.as_bytes()[s.len() - 2])
+    {
         s.pop();
     }
     s
@@ -94,10 +111,12 @@ fn is_ascii_vowel(b: u8) -> bool {
 
 fn collapse_double_consonant(s: &mut String) {
     let b = s.as_bytes();
-    if b.len() >= 3 && b[b.len() - 1] == b[b.len() - 2] && !is_ascii_vowel(b[b.len() - 1]) {
-        if !matches!(b[b.len() - 1], b'l' | b's' | b'z') {
-            s.pop();
-        }
+    if b.len() >= 3
+        && b[b.len() - 1] == b[b.len() - 2]
+        && !is_ascii_vowel(b[b.len() - 1])
+        && !matches!(b[b.len() - 1], b'l' | b's' | b'z')
+    {
+        s.pop();
     }
 }
 
@@ -270,7 +289,8 @@ fn tokenize_weighted_inner(text: &str, filter_stopwords: bool) -> Vec<(String, f
         }
 
         let has_sep = trimmed.contains('_') || trimmed.contains('-');
-        let has_camel = raw.chars().any(|c| c.is_uppercase()) && raw.chars().any(|c| c.is_lowercase());
+        let has_camel =
+            raw.chars().any(|c| c.is_uppercase()) && raw.chars().any(|c| c.is_lowercase());
 
         if trimmed.chars().count() >= 2 {
             let norm = normalize_english_token(trimmed);
@@ -391,11 +411,7 @@ pub fn extract_query_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
-fn add_field_tokens(
-    acc: &mut HashMap<String, (u32, f64)>,
-    text: &str,
-    field_boost: f64,
-) -> u32 {
+fn add_field_tokens(acc: &mut HashMap<String, (u32, f64)>, text: &str, field_boost: f64) -> u32 {
     if text.trim().is_empty() {
         return 0;
     }
@@ -474,7 +490,9 @@ pub fn build_search_index_payload(
     postings.sort_by(|a, b| a.term.cmp(&b.term));
 
     let search_text = indexed_document_text(doc);
-    let doc_len = body_len.max(postings.len().min(u32::MAX as usize) as u32).max(1);
+    let doc_len = body_len
+        .max(postings.len().min(u32::MAX as usize) as u32)
+        .max(1);
 
     SearchIndexPayload {
         category,
@@ -506,7 +524,7 @@ pub fn build_key_memory_search_payload(km: &KeyMemory) -> SearchIndexPayload {
         metadata,
         ..Default::default()
     };
-    build_search_index_payload(&doc, &[km.key.clone()])
+    build_search_index_payload(&doc, std::slice::from_ref(&km.key))
 }
 
 /// Compute Robertson-Sparck Jones IDF for a term given corpus size `total_docs` and document frequency `df`.
@@ -539,11 +557,7 @@ pub fn bm25_query_term_idf(total_docs: usize, df: usize) -> f64 {
 /// - Long conversational or multi-branch (`A or B`) queries do not linearly inflate the pivot and
 ///   crush exact rare-term hits below dense noise.
 #[inline]
-pub fn normalize_bm25_score(
-    raw_bm25: f64,
-    matched_idf_sum: f64,
-    query_idf_mass: f64,
-) -> f64 {
+pub fn normalize_bm25_score(raw_bm25: f64, matched_idf_sum: f64, query_idf_mass: f64) -> f64 {
     if raw_bm25 <= 0.0 || query_idf_mass <= 0.0 {
         return 0.0;
     }
@@ -762,11 +776,26 @@ mod tests {
 
     #[test]
     fn inflection_normalizer_aligns_variants_without_mangling_proper_nouns() {
-        assert_eq!(normalize_english_token("allergies"), normalize_english_token("allergy"));
-        assert_eq!(normalize_english_token("likes"), normalize_english_token("liked"));
-        assert_eq!(normalize_english_token("like"), normalize_english_token("liking"));
-        assert_eq!(normalize_english_token("cities"), normalize_english_token("city"));
-        assert_eq!(normalize_english_token("running"), normalize_english_token("run"));
+        assert_eq!(
+            normalize_english_token("allergies"),
+            normalize_english_token("allergy")
+        );
+        assert_eq!(
+            normalize_english_token("likes"),
+            normalize_english_token("liked")
+        );
+        assert_eq!(
+            normalize_english_token("like"),
+            normalize_english_token("liking")
+        );
+        assert_eq!(
+            normalize_english_token("cities"),
+            normalize_english_token("city")
+        );
+        assert_eq!(
+            normalize_english_token("running"),
+            normalize_english_token("run")
+        );
         assert_eq!(normalize_english_token("tokyo"), "tokyo");
         assert_eq!(normalize_english_token("kyoto"), "kyoto");
         assert_eq!(normalize_english_token("rust"), "rust");
@@ -813,7 +842,10 @@ mod tests {
         // Long conversational query with strong rare-term hits stays well-calibrated (>0.55)
         // instead of collapsing under linear query_idf_mass growth.
         let long_q_score = normalize_bm25_score(25.0, 20.0, 50.0);
-        assert!(long_q_score > 0.50 && long_q_score < 0.75, "got {long_q_score}");
+        assert!(
+            long_q_score > 0.50 && long_q_score < 0.75,
+            "got {long_q_score}"
+        );
 
         // Short 2-word mediocre hit does not over-saturate above strong dense matches.
         let short_weak = normalize_bm25_score(5.0, 4.0, 6.0);

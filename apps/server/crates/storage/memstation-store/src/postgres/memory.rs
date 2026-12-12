@@ -15,9 +15,10 @@ use uuid::Uuid;
 
 use crate::graph_walk::walk_relations;
 use crate::lexical::{
-    BM25_B, BM25_K1, SearchIndexPayload, build_fact_lineage, build_key_memory_search_payload,
-    build_search_index_payload, canonical_fact_lineage_group_id, ensure_fact_lineage_metadata,
-    extract_query_term_weights, extract_query_terms, revision_seq_from_metadata,
+    BM25_B, BM25_K1, SearchIndexPayload, SearchIndexScope, build_fact_lineage,
+    build_key_memory_search_payload, build_search_index_payload, canonical_fact_lineage_group_id,
+    ensure_fact_lineage_metadata, extract_query_term_weights, extract_query_terms,
+    revision_seq_from_metadata,
 };
 use crate::models::{EntityNameMatch, KeyMemoryQuery, LexicalSearchInput, MemoryKeywordRecord};
 use crate::postgres::{
@@ -91,14 +92,17 @@ impl PostgresStore {
 
     async fn upsert_search_index_tx(
         tx: &mut sqlx::Transaction<'_, Postgres>,
-        user_id: &str,
-        workspace_id: &str,
-        partition_id: &str,
-        generation_id: &str,
+        scope: SearchIndexScope<'_>,
         node_id: &str,
         node_type: &MemoryType,
         payload: &SearchIndexPayload,
     ) -> DomainResult<()> {
+        let SearchIndexScope {
+            user_id,
+            workspace_id,
+            partition_id,
+            generation_id,
+        } = scope;
         sqlx::query(
             r#"
             INSERT INTO memory_search_docs (
@@ -675,10 +679,12 @@ impl MemoryRepository for PostgresStore {
         if doc.status.is_empty() || doc.status == "active" || doc.status == "current" {
             Self::upsert_search_index_tx(
                 &mut tx,
-                &doc.user_id,
-                &workspace_id,
-                &doc.partition_id,
-                index_gen,
+                SearchIndexScope {
+                    user_id: &doc.user_id,
+                    workspace_id: &workspace_id,
+                    partition_id: &doc.partition_id,
+                    generation_id: index_gen,
+                },
                 &doc.node_id,
                 &doc.memory_type,
                 &search_payload,
@@ -845,10 +851,12 @@ impl MemoryRepository for PostgresStore {
             .map_err(|e| map_sqlx_err("update_document reindex begin", e))?;
         Self::upsert_search_index_tx(
             &mut tx,
-            &updated.user_id,
-            &ws,
-            &updated.partition_id,
-            index_gen,
+            SearchIndexScope {
+                user_id: &updated.user_id,
+                workspace_id: &ws,
+                partition_id: &updated.partition_id,
+                generation_id: index_gen,
+            },
             &updated.node_id,
             &updated.memory_type,
             &payload,
@@ -1469,8 +1477,7 @@ impl MemoryRepository for PostgresStore {
                 fuzzy_tokens.push(needle.clone());
             }
 
-            let mut fqb: QueryBuilder<Postgres> =
-                QueryBuilder::new("WITH fterms(tok) AS (VALUES ");
+            let mut fqb: QueryBuilder<Postgres> = QueryBuilder::new("WITH fterms(tok) AS (VALUES ");
             {
                 let mut sep = fqb.separated(", ");
                 for tok in &fuzzy_tokens {
@@ -1521,7 +1528,9 @@ impl MemoryRepository for PostgresStore {
                 fqb.push(" AND d.topics && ");
                 fqb.push_bind(&topics);
             }
-            fqb.push(" GROUP BY d.node_id ORDER BY score DESC, matched_terms DESC, d.node_id ASC LIMIT ");
+            fqb.push(
+                " GROUP BY d.node_id ORDER BY score DESC, matched_terms DESC, d.node_id ASC LIMIT ",
+            );
             fqb.push_bind(limit);
 
             if let Ok(fallback_rows) = fqb.build().fetch_all(&self.pool).await {
@@ -1922,7 +1931,10 @@ impl MemoryRepository for PostgresStore {
             .map_err(|e| map_sqlx_err("replace_keywords commit", e))?;
 
         // Re-index the owning summary node with its refreshed keywords.
-        if let Ok(summary_doc) = self.get_document(user_id, summary_id, MemoryType::Summary).await {
+        if let Ok(summary_doc) = self
+            .get_document(user_id, summary_id, MemoryType::Summary)
+            .await
+        {
             let ws = resolve_workspace(&summary_doc.user_id, &summary_doc.workspace_id);
             let payload = build_search_index_payload(&summary_doc, &kw_texts);
             let mut rtx = self
@@ -1932,10 +1944,12 @@ impl MemoryRepository for PostgresStore {
                 .map_err(|e| map_sqlx_err("replace_keywords reindex begin", e))?;
             Self::upsert_search_index_tx(
                 &mut rtx,
-                &summary_doc.user_id,
-                &ws,
-                &summary_doc.partition_id,
-                &summary_doc.generation_id,
+                SearchIndexScope {
+                    user_id: &summary_doc.user_id,
+                    workspace_id: &ws,
+                    partition_id: &summary_doc.partition_id,
+                    generation_id: &summary_doc.generation_id,
+                },
                 &summary_doc.node_id,
                 &MemoryType::Summary,
                 &payload,
@@ -2205,10 +2219,12 @@ impl MemoryRepository for PostgresStore {
         let km_payload = build_key_memory_search_payload(&km);
         Self::upsert_search_index_tx(
             &mut tx,
-            &km.user_id,
-            &km.workspace_id,
-            "",
-            "",
+            SearchIndexScope {
+                user_id: &km.user_id,
+                workspace_id: &km.workspace_id,
+                partition_id: "",
+                generation_id: "",
+            },
             &km.node_id,
             &MemoryType::KeyMemory,
             &km_payload,

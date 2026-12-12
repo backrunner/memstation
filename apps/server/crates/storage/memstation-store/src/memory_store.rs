@@ -23,9 +23,10 @@ use uuid::Uuid;
 
 use crate::graph_walk::walk_relations;
 use crate::lexical::{
-    BM25_B, BM25_K1, bm25_query_term_idf, build_fact_lineage, build_key_memory_search_payload,
-    build_search_index_payload, canonical_fact_lineage_group_id, ensure_fact_lineage_metadata,
-    extract_query_term_weights, extract_query_terms, normalize_bm25_score,
+    BM25_B, BM25_K1, SearchIndexScope, bm25_query_term_idf, build_fact_lineage,
+    build_key_memory_search_payload, build_search_index_payload, canonical_fact_lineage_group_id,
+    ensure_fact_lineage_metadata, extract_query_term_weights, extract_query_terms,
+    normalize_bm25_score,
 };
 use crate::models::{
     APIKeyRecord, ActorRecord, BlobObject, ConversationFinalizeInput, ConversationStateUpdate,
@@ -87,17 +88,24 @@ struct IndexedSearchDoc {
     terms: Vec<String>,
 }
 
+type PostingKey = (String, String, String, String);
+type PostingBucket = HashMap<String, (u32, f64)>;
+type TermHit<'a> = (&'a str, u32, f64, u32);
+
 /// True in-memory inverted BM25 index mirrored identically with PostgreSQL `memory_search_docs`
 /// + `memory_search_postings`.
 #[derive(Debug, Default)]
 struct InMemorySearchIndex {
     docs: HashMap<(String, String), IndexedSearchDoc>, // (user_id, node_id) -> doc
-    postings: HashMap<(String, String, String, String), HashMap<String, (u32, f64)>>, // (user, ws, gen, term) -> node_id -> (tf, field_boost)
+    postings: HashMap<PostingKey, PostingBucket>, // (user, ws, gen, term) -> node_id -> (tf, field_boost)
 }
 
 impl InMemorySearchIndex {
     fn remove_node(&mut self, user_id: &str, node_id: &str) {
-        if let Some(prev) = self.docs.remove(&(user_id.to_string(), node_id.to_string())) {
+        if let Some(prev) = self
+            .docs
+            .remove(&(user_id.to_string(), node_id.to_string()))
+        {
             for term in prev.terms {
                 let pkey = (
                     prev.user_id.clone(),
@@ -120,14 +128,17 @@ impl InMemorySearchIndex {
 
     fn upsert_payload(
         &mut self,
-        user_id: &str,
-        workspace_id: &str,
-        partition_id: &str,
-        generation_id: &str,
+        scope: SearchIndexScope<'_>,
         node_id: &str,
         node_type: MemoryType,
         payload: crate::lexical::SearchIndexPayload,
     ) {
+        let SearchIndexScope {
+            user_id,
+            workspace_id,
+            partition_id,
+            generation_id,
+        } = scope;
         self.remove_node(user_id, node_id);
         let mut terms = Vec::with_capacity(payload.postings.len());
         for p in payload.postings {
@@ -169,10 +180,12 @@ impl InMemorySearchIndex {
         let ws = resolve_workspace(&doc.user_id, &doc.workspace_id);
         let payload = build_search_index_payload(doc, extra_keywords);
         self.upsert_payload(
-            &doc.user_id,
-            &ws,
-            &doc.partition_id,
-            &doc.generation_id,
+            SearchIndexScope {
+                user_id: &doc.user_id,
+                workspace_id: &ws,
+                partition_id: &doc.partition_id,
+                generation_id: &doc.generation_id,
+            },
             &doc.node_id,
             doc.memory_type.clone(),
             payload,
@@ -188,10 +201,12 @@ impl InMemorySearchIndex {
         };
         let payload = build_key_memory_search_payload(km);
         self.upsert_payload(
-            &km.user_id,
-            &ws,
-            "",
-            "",
+            SearchIndexScope {
+                user_id: &km.user_id,
+                workspace_id: &ws,
+                partition_id: "",
+                generation_id: "",
+            },
             &node_id,
             MemoryType::KeyMemory,
             payload,
@@ -200,26 +215,30 @@ impl InMemorySearchIndex {
 
     fn matches_filters(
         doc: &IndexedSearchDoc,
-        user_id: &str,
+        input: &LexicalSearchInput,
         ws: &str,
-        partition_id: &str,
-        generation_id: &str,
-        allowed_types: &[MemoryType],
         categories: &[String],
         topics: &[String],
     ) -> bool {
-        if doc.user_id != user_id || doc.workspace_id != ws {
+        let LexicalSearchInput {
+            user_id,
+            partition_id,
+            generation_id,
+            allowed_types,
+            ..
+        } = input;
+        if &doc.user_id != user_id || doc.workspace_id != ws {
             return false;
         }
         if !partition_id.trim().is_empty() {
-            if !doc.partition_id.is_empty() && doc.partition_id != partition_id {
+            if !doc.partition_id.is_empty() && &doc.partition_id != partition_id {
                 return false;
             }
         } else if !doc.partition_id.is_empty() {
             return false;
         }
         if !generation_id.trim().is_empty()
-            && doc.generation_id != generation_id
+            && &doc.generation_id != generation_id
             && !(doc.generation_id.is_empty() && doc.node_type == MemoryType::KeyMemory)
         {
             return false;
@@ -256,16 +275,7 @@ impl InMemorySearchIndex {
         let mut total_len = 0u64;
         let mut distinct_gens: HashSet<&str> = HashSet::new();
         for doc in self.docs.values() {
-            if Self::matches_filters(
-                doc,
-                &input.user_id,
-                &ws,
-                &input.partition_id,
-                &input.generation_id,
-                &input.allowed_types,
-                &categories,
-                &topics,
-            ) {
+            if Self::matches_filters(doc, input, &ws, &categories, &topics) {
                 total_docs += 1;
                 total_len += u64::from(doc.doc_len.max(1));
                 distinct_gens.insert(doc.generation_id.as_str());
@@ -287,15 +297,20 @@ impl InMemorySearchIndex {
         };
 
         // Gather inverted postings per query term.
-        let mut per_term_hits: Vec<(&str, f64, Vec<(&str, u32, f64, u32)>)> =
+        let mut per_term_hits: Vec<(&str, f64, Vec<TermHit<'_>>)> =
             Vec::with_capacity(qterms.len());
         let mut query_idf_mass = 0.0_f64;
 
         for (term, qweight) in &qterms {
-            let mut hits: Vec<(&str, u32, f64, u32)> = Vec::new();
+            let mut hits: Vec<TermHit<'_>> = Vec::new();
             let mut seen_nodes: HashSet<&str> = HashSet::new();
             for gen_id in &search_gens {
-                let pkey = (input.user_id.clone(), ws.clone(), gen_id.clone(), term.clone());
+                let pkey = (
+                    input.user_id.clone(),
+                    ws.clone(),
+                    gen_id.clone(),
+                    term.clone(),
+                );
                 if let Some(bucket) = self.postings.get(&pkey) {
                     for (node_id, &(tf, field_boost)) in bucket {
                         if !seen_nodes.insert(node_id.as_str()) {
@@ -305,16 +320,7 @@ impl InMemorySearchIndex {
                         else {
                             continue;
                         };
-                        if !Self::matches_filters(
-                            doc,
-                            &input.user_id,
-                            &ws,
-                            &input.partition_id,
-                            &input.generation_id,
-                            &input.allowed_types,
-                            &categories,
-                            &topics,
-                        ) {
+                        if !Self::matches_filters(doc, input, &ws, &categories, &topics) {
                             continue;
                         }
                         hits.push((doc.node_id.as_str(), tf, field_boost, doc.doc_len.max(1)));
@@ -363,16 +369,8 @@ impl InMemorySearchIndex {
             let needle = input.query.trim().to_lowercase();
             if needle.chars().count() >= 2 {
                 for doc in self.docs.values() {
-                    if Self::matches_filters(
-                        doc,
-                        &input.user_id,
-                        &ws,
-                        &input.partition_id,
-                        &input.generation_id,
-                        &input.allowed_types,
-                        &categories,
-                        &topics,
-                    ) && doc.search_text_lower.contains(&needle)
+                    if Self::matches_filters(doc, input, &ws, &categories, &topics)
+                        && doc.search_text_lower.contains(&needle)
                     {
                         matches.push(KeywordMatch {
                             node_id: doc.node_id.clone(),
@@ -1396,9 +1394,10 @@ impl MemoryRepository for InMemoryStore {
     ) -> DomainResult<()> {
         let ws = resolve_workspace(user_id, workspace_id);
         let mut guard = self.state.write();
-        if let Some(removed) = guard
-            .key_memories
-            .remove(&(user_id.to_string(), ws, key.to_string()))
+        if let Some(removed) =
+            guard
+                .key_memories
+                .remove(&(user_id.to_string(), ws, key.to_string()))
         {
             let node_id = if removed.node_id.is_empty() {
                 format!("node:key_memory:{}", removed.id)
