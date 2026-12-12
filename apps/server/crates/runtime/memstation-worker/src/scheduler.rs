@@ -153,8 +153,8 @@ impl Scheduler {
                 break;
             }
             tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
                         break;
                     }
                 }
@@ -201,6 +201,17 @@ mod tests {
 
     use super::*;
     use crate::queue::InMemoryQueue;
+
+    #[tokio::test]
+    async fn scheduler_stops_on_closed_shutdown_channel() {
+        let (tx, rx) = watch::channel(false);
+        drop(tx);
+        let scheduler = Scheduler::new(SchedulerConfig::default());
+        tokio::time::timeout(Duration::from_secs(1), scheduler.run(rx))
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn scheduler_finalizes_timed_out_flushes_outbox_and_shuts_down_cleanly() {

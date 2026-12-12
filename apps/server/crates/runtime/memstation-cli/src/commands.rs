@@ -223,19 +223,10 @@ pub async fn serve_with_listeners(
     tracing::info!(addr = %http_local, "starting HTTP + GraphQL server");
 
     let (stop_tx, stop_rx) = watch::channel(*shutdown_rx.borrow());
-    let mut external_rx = shutdown_rx.clone();
     let forward_tx = stop_tx.clone();
     let forward_task = tokio::spawn(async move {
-        if *external_rx.borrow() {
-            let _ = forward_tx.send(true);
-            return;
-        }
-        while external_rx.changed().await.is_ok() {
-            if *external_rx.borrow() {
-                let _ = forward_tx.send(true);
-                break;
-            }
-        }
+        wait_for_watch_true(shutdown_rx).await;
+        let _ = forward_tx.send(true);
     });
 
     let http_stop = stop_rx.clone();

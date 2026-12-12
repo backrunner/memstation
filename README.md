@@ -83,6 +83,12 @@ flowchart LR
 4. Later requests retrieve memories within their authorized scope. Manager exposes
    the source, history and editing controls.
 
+Run both the scheduler and workers for queue recovery. Each Redis delivery has
+a 20-second heartbeat. The scheduler reclaims deliveries after 120 seconds
+without a heartbeat and applies the normal retry budget. A task may run again
+after a crash, so handlers must keep side effects idempotent. See the
+[storage checks](docs/guides/ci.md#storage-contracts) for a local verification procedure.
+
 The pure-Rust server ships as one binary with `serve`, `worker`, `scheduler`, `migrate`,
 `seed`, `extractor`, `reranker`, and `eval` roles — with zero Go or Python runtime dependencies. SvelteKit Manager runs separately with encrypted server-side sessions.
 See [architecture](docs/architecture/overview.md), [LLM generation](docs/architecture/llm-memory.md) and

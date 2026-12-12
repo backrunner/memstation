@@ -2,7 +2,7 @@
 //!
 //! - [`QueueBackend`]: core async queue operations (`enqueue`, `dequeue_next`, `ack`,
 //!   `nack_with_retry`, `move_due_retries`, `health`), extending [`TaskPublisher`] and [`QueueInspector`].
-//! - [`RedisQueue`]: Redis Streams + ZSET + Hash + `SET NX EX` dedup backend with exponential
+//! - [`RedisQueue`]: Redis Streams + ZSET + Hash + atomic dedup backend with exponential
 //!   backoff retries and `archived` dead-letter sets.
 //! - [`InMemoryQueue`]: thread-safe `parking_lot::Mutex` implementation with identical semantics
 //!   for zero-dependency tests and embedded single-process execution.
@@ -15,7 +15,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use memstation_domain::{DomainError, DomainResult, TaskMessage};
 use memstation_service::TaskPublisher;
 use parking_lot::Mutex;
-use redis::streams::StreamReadReply;
+use redis::Script;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -26,6 +26,9 @@ use crate::inspector::{
     QueueTaskInfo, default_queue_names,
 };
 use crate::tasks::bind_processing_policy;
+
+pub(crate) const LEASE_HEARTBEAT: Duration = Duration::from_secs(20);
+const LEASE_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub const DEFAULT_MAX_RETRY: i32 = 5;
 pub const DEFAULT_UNIQUE_TTL_SECS: u64 = 24 * 60 * 60;
@@ -75,6 +78,9 @@ impl Default for QueueConfig {
 /// Durable job record tracked across queue lifecycle states.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueuedJob {
+    // Only a live claim may complete or retry this delivery. Never part of the task payload.
+    #[serde(skip)]
+    delivery_id: String,
     pub id: String,
     pub queue: String,
     pub task_type: String,
@@ -158,14 +164,16 @@ pub trait QueueBackend: TaskPublisher + QueueInspector + Send + Sync {
     async fn dequeue_next(&self, queues: &[&str]) -> DomainResult<Option<QueuedJob>>;
 
     /// Marks an `active` job as `completed` and releases its `unique_key` dedup lock.
-    async fn ack(&self, queue: &str, job_id: &str) -> DomainResult<()>;
+    async fn ack(&self, delivery: &QueuedJob) -> DomainResult<()>;
+
+    /// Extend the lease only if this delivery still owns the active job.
+    async fn renew(&self, delivery: &QueuedJob) -> DomainResult<()>;
 
     /// Handles a failed `active` job: schedules it for exponential-backoff retry if
     /// `!skip_retry && retried < max_retry`, or moves it to the `archived` dead-letter set.
     async fn nack_with_retry(
         &self,
-        queue: &str,
-        job_id: &str,
+        delivery: &QueuedJob,
         error_message: &str,
         skip_retry: bool,
     ) -> DomainResult<QueuedJob>;
@@ -185,11 +193,33 @@ pub trait QueueBackend: TaskPublisher + QueueInspector + Send + Sync {
 #[derive(Default)]
 struct InMemoryQueueState {
     jobs: HashMap<String, QueuedJob>,
+    completed: VecDeque<(DateTime<Utc>, String)>,
     pending: HashMap<String, VecDeque<String>>,
     /// Maps `unique_key -> (job_id, expires_at)`.
     unique_locks: HashMap<String, (String, DateTime<Utc>)>,
     /// Tracks known queue names beyond the default four.
     known_queues: HashSet<String>,
+}
+
+impl InMemoryQueueState {
+    fn active_delivery(&mut self, delivery: &QueuedJob) -> DomainResult<&mut QueuedJob> {
+        self.jobs
+            .get_mut(&delivery.id)
+            .filter(|job| job.state == STATE_ACTIVE && job.delivery_id == delivery.delivery_id)
+            .ok_or(DomainError::AccessConflict)
+    }
+
+    fn purge_completed(&mut self, now: DateTime<Utc>) {
+        while self
+            .completed
+            .front()
+            .is_some_and(|(expiry, _)| *expiry <= now)
+        {
+            if let Some((_, id)) = self.completed.pop_front() {
+                self.jobs.remove(&id);
+            }
+        }
+    }
 }
 
 /// Zero-dependency thread-safe in-memory queue with priority ordering, unique-key deduplication,
@@ -263,6 +293,7 @@ impl InMemoryQueue {
             STATE_PENDING
         };
         let job = QueuedJob {
+            delivery_id: String::new(),
             id: id.clone(),
             queue: queue.clone(),
             task_type: task.task_type,
@@ -323,6 +354,7 @@ impl QueueBackend for InMemoryQueue {
                 if let Some(job) = guard.jobs.get_mut(&job_id)
                     && job.state == STATE_PENDING
                 {
+                    job.delivery_id = Uuid::new_v4().to_string();
                     job.state = STATE_ACTIVE.to_string();
                     job.next_process_at = None;
                     return Ok(Some(job.clone()));
@@ -332,19 +364,25 @@ impl QueueBackend for InMemoryQueue {
         Ok(None)
     }
 
-    async fn ack(&self, _queue: &str, job_id: &str) -> DomainResult<()> {
+    async fn renew(&self, delivery: &QueuedJob) -> DomainResult<()> {
+        self.state.lock().active_delivery(delivery).map(|_| ())
+    }
+
+    async fn ack(&self, delivery: &QueuedJob) -> DomainResult<()> {
+        let job_id = &delivery.id;
         let now = Utc::now();
         let mut guard = self.state.lock();
         let unique_key = {
-            let job = guard
-                .jobs
-                .get_mut(job_id)
-                .ok_or_else(|| DomainError::NotFound(format!("job not found: {job_id}")))?;
+            let job = guard.active_delivery(delivery)?;
             job.state = STATE_COMPLETED.to_string();
             job.completed_at = Some(now);
             job.next_process_at = None;
             job.unique_key.clone()
         };
+        guard.purge_completed(now);
+        let ttl = chrono::Duration::from_std(self.config.completed_ttl)
+            .unwrap_or_else(|_| chrono::Duration::hours(24));
+        guard.completed.push_back((now + ttl, job_id.clone()));
         if !unique_key.is_empty()
             && guard
                 .unique_locks
@@ -358,18 +396,15 @@ impl QueueBackend for InMemoryQueue {
 
     async fn nack_with_retry(
         &self,
-        _queue: &str,
-        job_id: &str,
+        delivery: &QueuedJob,
         error_message: &str,
         skip_retry: bool,
     ) -> DomainResult<QueuedJob> {
         let now = Utc::now();
         let mut guard = self.state.lock();
+        let job_id = &delivery.id;
         let (updated, release_unique) = {
-            let job = guard
-                .jobs
-                .get_mut(job_id)
-                .ok_or_else(|| DomainError::NotFound(format!("job not found: {job_id}")))?;
+            let job = guard.active_delivery(delivery)?;
             job.last_error = error_message.to_string();
             let will_retry = !skip_retry && job.retried < job.max_retry;
             if will_retry {
@@ -404,6 +439,7 @@ impl QueueBackend for InMemoryQueue {
 
     async fn move_due_retries(&self, now: DateTime<Utc>) -> DomainResult<usize> {
         let mut guard = self.state.lock();
+        guard.purge_completed(now);
         let mut due: Vec<(DateTime<Utc>, String, String)> = guard
             .jobs
             .values()
@@ -504,7 +540,8 @@ impl QueueInspector for InMemoryQueue {
                 .collect()
         };
         let queue_filter = queue.map(normalize_queue_name);
-        let guard = self.state.lock();
+        let mut guard = self.state.lock();
+        guard.purge_completed(Utc::now());
         let mut jobs: Vec<&QueuedJob> = guard
             .jobs
             .values()
@@ -528,7 +565,8 @@ impl QueueInspector for InMemoryQueue {
 
     async fn get_task(&self, queue: &str, task_id: &str) -> DomainResult<Option<QueueTaskInfo>> {
         let q = queue.trim();
-        let guard = self.state.lock();
+        let mut guard = self.state.lock();
+        guard.purge_completed(Utc::now());
         Ok(guard
             .jobs
             .get(task_id)
@@ -540,6 +578,13 @@ impl QueueInspector for InMemoryQueue {
         let q = queue.trim();
         let now = Utc::now();
         let mut guard = self.state.lock();
+        if let Some(job) = guard.jobs.get(task_id)
+            && let Some((owner, expires)) = guard.unique_locks.get(&job.unique_key)
+            && owner != task_id
+            && *expires > now
+        {
+            return Ok(false);
+        }
         let (target_queue, unique_key) = {
             let Some(job) = guard.jobs.get_mut(task_id) else {
                 return Ok(false);
@@ -623,10 +668,17 @@ impl RedisQueue {
         if let Some(conn) = self.conn_manager.read().clone() {
             return Ok(conn);
         }
-        let mgr =
-            self.client.get_connection_manager().await.map_err(|e| {
-                DomainError::Unavailable(format!("redis queue connect failed: {e}"))
-            })?;
+        let config = redis::aio::ConnectionManagerConfig::new()
+            .set_connection_timeout(Some(Duration::from_secs(2)))
+            .set_response_timeout(Some(Duration::from_secs(5)))
+            .set_number_of_retries(2)
+            .set_min_delay(Duration::from_millis(100))
+            .set_max_delay(Duration::from_millis(500));
+        let mgr = self
+            .client
+            .get_connection_manager_with_config(config)
+            .await
+            .map_err(|e| DomainError::Unavailable(format!("redis queue connect failed: {e}")))?;
         *self.conn_manager.write() = Some(mgr.clone());
         Ok(mgr)
     }
@@ -677,7 +729,7 @@ impl RedisQueue {
         &self,
         conn: &mut redis::aio::ConnectionManager,
         job_id: &str,
-    ) -> DomainResult<Option<(QueuedJob, String)>> {
+    ) -> DomainResult<Option<QueuedJob>> {
         let map: HashMap<String, String> = redis::cmd("HGETALL")
             .arg(self.job_key(job_id))
             .query_async(conn)
@@ -686,6 +738,10 @@ impl RedisQueue {
         if map.is_empty() {
             return Ok(None);
         }
+        self.decode_job(&map).map(Some)
+    }
+
+    fn decode_job(&self, map: &HashMap<String, String>) -> DomainResult<QueuedJob> {
         let payload: HashMap<String, Value> = map
             .get("payload_json")
             .and_then(|s| serde_json::from_str(s).ok())
@@ -704,7 +760,11 @@ impl RedisQueue {
             .and_then(|s| s.parse::<i64>().ok());
 
         let job = QueuedJob {
-            id: map.get("id").cloned().unwrap_or_else(|| job_id.to_string()),
+            delivery_id: map.get("stream_id").cloned().unwrap_or_default(),
+            id: map
+                .get("id")
+                .cloned()
+                .ok_or_else(|| DomainError::Internal("missing queue job id".into()))?,
             queue: map
                 .get("queue")
                 .cloned()
@@ -732,8 +792,7 @@ impl RedisQueue {
             next_process_at: next_ms.and_then(|ms| Utc.timestamp_millis_opt(ms).single()),
             completed_at: completed_ms.and_then(|ms| Utc.timestamp_millis_opt(ms).single()),
         };
-        let stream_id = map.get("stream_id").cloned().unwrap_or_default();
-        Ok(Some((job, stream_id)))
+        Ok(job)
     }
 
     async fn tracked_queues(
@@ -748,7 +807,7 @@ impl RedisQueue {
             .arg(self.queues_set_key())
             .query_async(conn)
             .await
-            .unwrap_or_default();
+            .map_err(|e| redis_err("list tracked queues", e))?;
         for q in extra {
             if !queues.contains(&q) {
                 queues.push(q);
@@ -757,35 +816,80 @@ impl RedisQueue {
         Ok(queues)
     }
 
-    async fn push_pending_stream(
+    async fn promote(
         &self,
         conn: &mut redis::aio::ConnectionManager,
-        queue: &str,
-        job_id: &str,
-        task_type: &str,
+        job: &QueuedJob,
         now_ms: i64,
-    ) -> DomainResult<()> {
-        let _: i64 = redis::cmd("ZADD")
-            .arg(self.state_zset_key(queue, STATE_PENDING))
+        manual: bool,
+    ) -> DomainResult<bool> {
+        Script::new(include_str!("queue/promote.lua"))
+            .key(self.job_key(&job.id))
+            .key(self.state_zset_key(&job.queue, &job.state))
+            .key(self.state_zset_key(&job.queue, STATE_PENDING))
+            .key(self.stream_key(&job.queue))
+            .key(self.unique_key(&job.unique_key))
+            .arg(&job.id)
+            .arg(&job.state)
             .arg(now_ms)
-            .arg(job_id)
-            .query_async(conn)
+            .arg(u8::from(manual))
+            .arg(self.config.unique_ttl.as_secs().max(1))
+            .arg(&job.unique_key)
+            .invoke_async(conn)
             .await
-            .map_err(|e| redis_err("zadd pending", e))?;
-        let _: String = redis::cmd("XADD")
-            .arg(self.stream_key(queue))
-            .arg("MAXLEN")
-            .arg("~")
-            .arg(100_000)
-            .arg("*")
-            .arg("job_id")
-            .arg(job_id)
-            .arg("task_type")
-            .arg(task_type)
-            .query_async(conn)
+            .map_err(|e| redis_err("promote", e))
+    }
+
+    async fn settle(&self, job: &QueuedJob, cutoff: Option<i64>) -> DomainResult<bool> {
+        let mut conn = self.connection().await?;
+        let now = Utc::now().timestamp_millis();
+        let score = job
+            .next_process_at
+            .map(|t| t.timestamp_millis())
+            .unwrap_or(now);
+        Script::new(include_str!("queue/settle.lua"))
+            .key(self.job_key(&job.id))
+            .key(self.stream_key(&job.queue))
+            .key(self.state_zset_key(&job.queue, STATE_ACTIVE))
+            .key(self.state_zset_key(&job.queue, &job.state))
+            .key(self.unique_key(&job.unique_key))
+            .arg(&self.config.consumer_group)
+            .arg(&job.id)
+            .arg(&job.delivery_id)
+            .arg(&job.state)
+            .arg(now)
+            .arg(score)
+            .arg(job.retried)
+            .arg(&job.last_error)
+            .arg(self.config.unique_ttl.as_secs().max(1))
+            .arg(self.config.completed_ttl.as_secs().max(1))
+            .arg(cutoff.map(|n| n.to_string()).unwrap_or_default())
+            .invoke_async(&mut conn)
             .await
-            .map_err(|e| redis_err("xadd pending stream", e))?;
-        Ok(())
+            .map_err(|e| redis_err("settle", e))
+    }
+
+    fn failed_delivery(&self, delivery: &QueuedJob, message: &str, skip_retry: bool) -> QueuedJob {
+        let mut job = delivery.clone();
+        job.last_error = message.into();
+        if !skip_retry && job.retried < job.max_retry {
+            job.retried += 1;
+            let delay = retry_backoff_delay(
+                job.retried,
+                self.config.base_retry_delay,
+                self.config.max_retry_delay,
+            );
+            job.state = STATE_RETRY.into();
+            job.next_process_at = Some(
+                Utc::now()
+                    + chrono::Duration::from_std(delay)
+                        .unwrap_or_else(|_| chrono::Duration::seconds(5)),
+            );
+        } else {
+            job.state = STATE_ARCHIVED.into();
+            job.next_process_at = None;
+        }
+        job
     }
 }
 
@@ -800,77 +904,39 @@ impl QueueBackend for RedisQueue {
         let mut conn = self.connection().await?;
         let id = Uuid::new_v4().to_string();
         let now = Utc::now();
-        let now_ms = now.timestamp_millis();
-
-        if !task.unique_key.trim().is_empty() {
-            let ttl_secs = self.config.unique_ttl.as_secs().max(1);
-            let acquired: Option<String> = redis::cmd("SET")
-                .arg(self.unique_key(&task.unique_key))
-                .arg(&id)
-                .arg("NX")
-                .arg("EX")
-                .arg(ttl_secs)
-                .query_async(&mut conn)
-                .await
-                .map_err(|e| redis_err("set unique key", e))?;
-            if acquired.is_none() {
-                return Ok(None);
-            }
-        }
-
         let payload_json = serde_json::to_string(&task.payload)
             .map_err(|e| DomainError::Internal(format!("serialize job payload: {e}")))?;
         let max_retry = self.config.max_retry.max(0);
-
-        let _: i64 = redis::cmd("SADD")
-            .arg(self.queues_set_key())
-            .arg(&queue)
-            .query_async(&mut conn)
-            .await
-            .map_err(|e| redis_err("track queue", e))?;
-
-        let _: () = redis::cmd("HSET")
-            .arg(self.job_key(&id))
-            .arg("id")
+        let unique_key = if task.unique_key.trim().is_empty() {
+            String::new()
+        } else {
+            task.unique_key
+        };
+        let inserted: bool = Script::new(include_str!("queue/enqueue.lua"))
+            .key(self.queues_set_key())
+            .key(self.job_key(&id))
+            .key(self.state_zset_key(&queue, STATE_PENDING))
+            .key(self.stream_key(&queue))
+            .key(self.unique_key(&unique_key))
             .arg(&id)
-            .arg("queue")
             .arg(&queue)
-            .arg("task_type")
             .arg(&task.task_type)
-            .arg("unique_key")
-            .arg(&task.unique_key)
-            .arg("payload_json")
-            .arg(&payload_json)
-            .arg("state")
-            .arg(STATE_PENDING)
-            .arg("max_retry")
+            .arg(&unique_key)
+            .arg(payload_json)
             .arg(max_retry)
-            .arg("retried")
-            .arg(0)
-            .arg("last_error")
-            .arg("")
-            .arg("enqueued_at_ms")
-            .arg(now_ms)
-            .arg("next_process_at_ms")
-            .arg("")
-            .arg("completed_at_ms")
-            .arg("")
-            .arg("stream_id")
-            .arg("")
-            .query_async(&mut conn)
+            .arg(now.timestamp_millis())
+            .arg(self.config.unique_ttl.as_secs().max(1))
+            .invoke_async(&mut conn)
             .await
-            .map_err(|e| redis_err("hset job metadata", e))?;
-
-        self.push_pending_stream(&mut conn, &queue, &id, &task.task_type, now_ms)
-            .await?;
-
-        Ok(Some(QueuedJob {
+            .map_err(|e| redis_err("enqueue", e))?;
+        Ok(inserted.then_some(QueuedJob {
+            delivery_id: String::new(),
             id,
             queue,
             task_type: task.task_type,
-            unique_key: task.unique_key,
+            unique_key,
             payload: task.payload,
-            state: STATE_PENDING.to_string(),
+            state: STATE_PENDING.into(),
             max_retry,
             retried: 0,
             last_error: String::new(),
@@ -888,328 +954,117 @@ impl QueueBackend for RedisQueue {
             queues
         };
         let mut conn = self.connection().await?;
-        let now_ms = Utc::now().timestamp_millis();
-
         for &raw_queue in order {
             let queue = normalize_queue_name(raw_queue);
             self.ensure_consumer_group(&mut conn, &queue).await?;
-            let stream = self.stream_key(&queue);
-
-            loop {
-                let reply: Option<StreamReadReply> = redis::cmd("XREADGROUP")
-                    .arg("GROUP")
-                    .arg(&self.config.consumer_group)
-                    .arg(&self.config.consumer_id)
-                    .arg("COUNT")
-                    .arg(1)
-                    .arg("STREAMS")
-                    .arg(&stream)
-                    .arg(">")
-                    .query_async(&mut conn)
-                    .await
-                    .map_err(|e| redis_err("xreadgroup", e))?;
-
-                let Some(entry) = reply
-                    .and_then(|r| r.keys.into_iter().next())
-                    .and_then(|k| k.ids.into_iter().next())
-                else {
-                    break;
-                };
-
-                let stream_id = entry.id.clone();
-                let job_id: String = entry.get("job_id").unwrap_or_default();
-                if job_id.is_empty() {
-                    let _: i64 = redis::cmd("XACK")
-                        .arg(&stream)
+            // Bound stale-entry cleanup per poll so shutdown and other queues can make progress.
+            for _ in 0..100 {
+                let result: Option<HashMap<String, String>> =
+                    Script::new(include_str!("queue/claim.lua"))
+                        .key(self.stream_key(&queue))
+                        .key(self.state_zset_key(&queue, STATE_PENDING))
+                        .key(self.state_zset_key(&queue, STATE_ACTIVE))
                         .arg(&self.config.consumer_group)
-                        .arg(&stream_id)
-                        .query_async(&mut conn)
+                        .arg(&self.config.consumer_id)
+                        .arg(&queue)
+                        .arg(self.job_key(""))
+                        .arg(Utc::now().timestamp_millis())
+                        .invoke_async(&mut conn)
                         .await
-                        .unwrap_or(0);
-                    continue;
+                        .map_err(|e| redis_err("claim", e))?;
+                match result {
+                    None => break,
+                    Some(map) if map.is_empty() => continue,
+                    Some(map) => return self.decode_job(&map).map(Some),
                 }
-
-                let Some((mut job, _)) = self.load_job(&mut conn, &job_id).await? else {
-                    let _: i64 = redis::cmd("XACK")
-                        .arg(&stream)
-                        .arg(&self.config.consumer_group)
-                        .arg(&stream_id)
-                        .query_async(&mut conn)
-                        .await
-                        .unwrap_or(0);
-                    continue;
-                };
-
-                if job.state != STATE_PENDING {
-                    let _: i64 = redis::cmd("XACK")
-                        .arg(&stream)
-                        .arg(&self.config.consumer_group)
-                        .arg(&stream_id)
-                        .query_async(&mut conn)
-                        .await
-                        .unwrap_or(0);
-                    continue;
-                }
-
-                let _: i64 = redis::cmd("ZREM")
-                    .arg(self.state_zset_key(&queue, STATE_PENDING))
-                    .arg(&job_id)
-                    .query_async(&mut conn)
-                    .await
-                    .map_err(|e| redis_err("zrem pending", e))?;
-                let _: i64 = redis::cmd("ZADD")
-                    .arg(self.state_zset_key(&queue, STATE_ACTIVE))
-                    .arg(now_ms)
-                    .arg(&job_id)
-                    .query_async(&mut conn)
-                    .await
-                    .map_err(|e| redis_err("zadd active", e))?;
-                let _: () = redis::cmd("HSET")
-                    .arg(self.job_key(&job_id))
-                    .arg("state")
-                    .arg(STATE_ACTIVE)
-                    .arg("stream_id")
-                    .arg(&stream_id)
-                    .arg("next_process_at_ms")
-                    .arg("")
-                    .query_async(&mut conn)
-                    .await
-                    .map_err(|e| redis_err("hset active", e))?;
-
-                job.state = STATE_ACTIVE.to_string();
-                job.next_process_at = None;
-                return Ok(Some(job));
             }
         }
         Ok(None)
     }
 
-    async fn ack(&self, queue: &str, job_id: &str) -> DomainResult<()> {
+    async fn renew(&self, delivery: &QueuedJob) -> DomainResult<()> {
         let mut conn = self.connection().await?;
-        let now_ms = Utc::now().timestamp_millis();
-        let Some((job, stream_id)) = self.load_job(&mut conn, job_id).await? else {
-            return Err(DomainError::NotFound(format!("job not found: {job_id}")));
-        };
-        let q = if queue.trim().is_empty() {
-            job.queue.clone()
-        } else {
-            normalize_queue_name(queue)
-        };
+        let renewed: bool = Script::new(
+            r#"
+            if redis.call('HGET', KEYS[1], 'stream_id') ~= ARGV[1]
+               or redis.call('HGET', KEYS[1], 'state') ~= 'active' then return 0 end
+            redis.call('ZADD', KEYS[2], ARGV[2], ARGV[3])
+            if redis.call('GET', KEYS[3]) == ARGV[3] then redis.call('EXPIRE', KEYS[3], ARGV[4]) end
+            return 1
+        "#,
+        )
+        .key(self.job_key(&delivery.id))
+        .key(self.state_zset_key(&delivery.queue, STATE_ACTIVE))
+        .key(self.unique_key(&delivery.unique_key))
+        .arg(&delivery.delivery_id)
+        .arg(Utc::now().timestamp_millis())
+        .arg(&delivery.id)
+        .arg(self.config.unique_ttl.as_secs().max(1))
+        .invoke_async(&mut conn)
+        .await
+        .map_err(|e| redis_err("renew", e))?;
+        renewed.then_some(()).ok_or(DomainError::AccessConflict)
+    }
 
-        if !stream_id.is_empty() {
-            let _: i64 = redis::cmd("XACK")
-                .arg(self.stream_key(&q))
-                .arg(&self.config.consumer_group)
-                .arg(&stream_id)
-                .query_async(&mut conn)
-                .await
-                .unwrap_or(0);
-        }
-        let _: i64 = redis::cmd("ZREM")
-            .arg(self.state_zset_key(&q, STATE_ACTIVE))
-            .arg(job_id)
-            .query_async(&mut conn)
-            .await
-            .map_err(|e| redis_err("zrem active", e))?;
-        let _: i64 = redis::cmd("ZREM")
-            .arg(self.state_zset_key(&q, STATE_PENDING))
-            .arg(job_id)
-            .query_async(&mut conn)
-            .await
-            .unwrap_or(0);
-        let _: i64 = redis::cmd("ZADD")
-            .arg(self.state_zset_key(&q, STATE_COMPLETED))
-            .arg(now_ms)
-            .arg(job_id)
-            .query_async(&mut conn)
-            .await
-            .map_err(|e| redis_err("zadd completed", e))?;
-        let _: () = redis::cmd("HSET")
-            .arg(self.job_key(job_id))
-            .arg("state")
-            .arg(STATE_COMPLETED)
-            .arg("completed_at_ms")
-            .arg(now_ms)
-            .arg("next_process_at_ms")
-            .arg("")
-            .query_async(&mut conn)
-            .await
-            .map_err(|e| redis_err("hset completed", e))?;
-        let _: i64 = redis::cmd("EXPIRE")
-            .arg(self.job_key(job_id))
-            .arg(self.config.completed_ttl.as_secs().max(60))
-            .query_async(&mut conn)
-            .await
-            .unwrap_or(0);
-
-        if !job.unique_key.is_empty() {
-            let _: i64 = redis::cmd("DEL")
-                .arg(self.unique_key(&job.unique_key))
-                .query_async(&mut conn)
-                .await
-                .unwrap_or(0);
-        }
-        Ok(())
+    async fn ack(&self, delivery: &QueuedJob) -> DomainResult<()> {
+        let mut job = delivery.clone();
+        job.state = STATE_COMPLETED.into();
+        self.settle(&job, None)
+            .await?
+            .then_some(())
+            .ok_or(DomainError::AccessConflict)
     }
 
     async fn nack_with_retry(
         &self,
-        queue: &str,
-        job_id: &str,
+        delivery: &QueuedJob,
         error_message: &str,
         skip_retry: bool,
     ) -> DomainResult<QueuedJob> {
-        let mut conn = self.connection().await?;
-        let now = Utc::now();
-        let now_ms = now.timestamp_millis();
-        let Some((mut job, stream_id)) = self.load_job(&mut conn, job_id).await? else {
-            return Err(DomainError::NotFound(format!("job not found: {job_id}")));
-        };
-        let q = if queue.trim().is_empty() {
-            job.queue.clone()
-        } else {
-            normalize_queue_name(queue)
-        };
-
-        if !stream_id.is_empty() {
-            let _: i64 = redis::cmd("XACK")
-                .arg(self.stream_key(&q))
-                .arg(&self.config.consumer_group)
-                .arg(&stream_id)
-                .query_async(&mut conn)
-                .await
-                .unwrap_or(0);
-        }
-        let _: i64 = redis::cmd("ZREM")
-            .arg(self.state_zset_key(&q, STATE_ACTIVE))
-            .arg(job_id)
-            .query_async(&mut conn)
-            .await
-            .map_err(|e| redis_err("zrem active on nack", e))?;
-
-        job.last_error = error_message.to_string();
-        let will_retry = !skip_retry && job.retried < job.max_retry;
-        if will_retry {
-            job.retried += 1;
-            let delay = retry_backoff_delay(
-                job.retried,
-                self.config.base_retry_delay,
-                self.config.max_retry_delay,
-            );
-            let next_at = now
-                + chrono::Duration::from_std(delay)
-                    .unwrap_or_else(|_| chrono::Duration::seconds(5));
-            let next_ms = next_at.timestamp_millis();
-            job.state = STATE_RETRY.to_string();
-            job.next_process_at = Some(next_at);
-
-            let _: () = redis::cmd("HSET")
-                .arg(self.job_key(job_id))
-                .arg("state")
-                .arg(STATE_RETRY)
-                .arg("retried")
-                .arg(job.retried)
-                .arg("last_error")
-                .arg(&job.last_error)
-                .arg("next_process_at_ms")
-                .arg(next_ms)
-                .query_async(&mut conn)
-                .await
-                .map_err(|e| redis_err("hset retry", e))?;
-            let _: i64 = redis::cmd("ZADD")
-                .arg(self.state_zset_key(&q, STATE_RETRY))
-                .arg(next_ms)
-                .arg(job_id)
-                .query_async(&mut conn)
-                .await
-                .map_err(|e| redis_err("zadd retry", e))?;
-            if !job.unique_key.is_empty() {
-                let _: i64 = redis::cmd("EXPIRE")
-                    .arg(self.unique_key(&job.unique_key))
-                    .arg(self.config.unique_ttl.as_secs().max(60))
-                    .query_async(&mut conn)
-                    .await
-                    .unwrap_or(0);
-            }
-        } else {
-            job.state = STATE_ARCHIVED.to_string();
-            job.next_process_at = None;
-            let _: () = redis::cmd("HSET")
-                .arg(self.job_key(job_id))
-                .arg("state")
-                .arg(STATE_ARCHIVED)
-                .arg("retried")
-                .arg(job.retried)
-                .arg("last_error")
-                .arg(&job.last_error)
-                .arg("next_process_at_ms")
-                .arg("")
-                .query_async(&mut conn)
-                .await
-                .map_err(|e| redis_err("hset archived", e))?;
-            let _: i64 = redis::cmd("ZADD")
-                .arg(self.state_zset_key(&q, STATE_ARCHIVED))
-                .arg(now_ms)
-                .arg(job_id)
-                .query_async(&mut conn)
-                .await
-                .map_err(|e| redis_err("zadd archived", e))?;
-            if !job.unique_key.is_empty() {
-                let _: i64 = redis::cmd("DEL")
-                    .arg(self.unique_key(&job.unique_key))
-                    .query_async(&mut conn)
-                    .await
-                    .unwrap_or(0);
-            }
-        }
-        Ok(job)
+        let job = self.failed_delivery(delivery, error_message, skip_retry);
+        self.settle(&job, None)
+            .await?
+            .then_some(job)
+            .ok_or(DomainError::AccessConflict)
     }
 
     async fn move_due_retries(&self, now: DateTime<Utc>) -> DomainResult<usize> {
         let mut conn = self.connection().await?;
         let now_ms = now.timestamp_millis();
         let queues = self.tracked_queues(&mut conn).await?;
-        let mut moved = 0usize;
-
+        let mut moved = 0;
         for queue in queues {
-            for state in [STATE_RETRY, STATE_SCHEDULED] {
-                let zset = self.state_zset_key(&queue, state);
-                let due_ids: Vec<String> = redis::cmd("ZRANGEBYSCORE")
-                    .arg(&zset)
+            for state in [STATE_ACTIVE, STATE_RETRY, STATE_SCHEDULED] {
+                let cutoff = if state == STATE_ACTIVE {
+                    now_ms.saturating_sub(LEASE_TIMEOUT.as_millis() as i64)
+                } else {
+                    now_ms
+                };
+                let ids: Vec<String> = redis::cmd("ZRANGEBYSCORE")
+                    .arg(self.state_zset_key(&queue, state))
                     .arg("-inf")
-                    .arg(now_ms)
+                    .arg(cutoff)
                     .arg("LIMIT")
                     .arg(0)
                     .arg(100)
                     .query_async(&mut conn)
                     .await
-                    .map_err(|e| redis_err("zrangebyscore due retries", e))?;
-
-                for job_id in due_ids {
-                    let removed: i64 = redis::cmd("ZREM")
-                        .arg(&zset)
-                        .arg(&job_id)
-                        .query_async(&mut conn)
-                        .await
-                        .map_err(|e| redis_err("zrem due retry", e))?;
-                    if removed == 0 {
-                        continue;
-                    }
-                    let Some((job, _)) = self.load_job(&mut conn, &job_id).await? else {
+                    .map_err(|e| redis_err("scan due jobs", e))?;
+                for id in ids {
+                    let Some(job) = self.load_job(&mut conn, &id).await? else {
                         continue;
                     };
-                    let _: () = redis::cmd("HSET")
-                        .arg(self.job_key(&job_id))
-                        .arg("state")
-                        .arg(STATE_PENDING)
-                        .arg("next_process_at_ms")
-                        .arg("")
-                        .query_async(&mut conn)
-                        .await
-                        .map_err(|e| redis_err("hset promoted pending", e))?;
-                    self.push_pending_stream(&mut conn, &queue, &job_id, &job.task_type, now_ms)
-                        .await?;
-                    moved += 1;
+                    if job.state != state || job.queue != queue {
+                        continue;
+                    }
+                    if state == STATE_ACTIVE {
+                        let failed = self.failed_delivery(&job, "worker lease expired", false);
+                        if self.settle(&failed, Some(cutoff)).await? {
+                            tracing::warn!(job_id=%id, state=%failed.state, "recovered expired worker delivery");
+                        }
+                    } else if self.promote(&mut conn, &job, now_ms, false).await? {
+                        moved += 1;
+                    }
                 }
             }
         }
@@ -1341,7 +1196,7 @@ impl QueueInspector for RedisQueue {
                     .await
                     .map_err(|e| redis_err("zrange list_tasks", e))?;
                 for id in ids {
-                    if let Some((job, _)) = self.load_job(&mut conn, &id).await? {
+                    if let Some(job) = self.load_job(&mut conn, &id).await? {
                         out.push(job.to_task_info());
                     }
                     if out.len() >= cap {
@@ -1356,7 +1211,7 @@ impl QueueInspector for RedisQueue {
     async fn get_task(&self, queue: &str, task_id: &str) -> DomainResult<Option<QueueTaskInfo>> {
         let mut conn = self.connection().await?;
         let q = queue.trim();
-        let Some((job, _)) = self.load_job(&mut conn, task_id).await? else {
+        let Some(job) = self.load_job(&mut conn, task_id).await? else {
             return Ok(None);
         };
         if !q.is_empty() && job.queue != q {
@@ -1367,7 +1222,7 @@ impl QueueInspector for RedisQueue {
 
     async fn run_task(&self, queue: &str, task_id: &str) -> DomainResult<bool> {
         let mut conn = self.connection().await?;
-        let Some((mut job, _)) = self.load_job(&mut conn, task_id).await? else {
+        let Some(job) = self.load_job(&mut conn, task_id).await? else {
             return Ok(false);
         };
         let q = queue.trim();
@@ -1381,45 +1236,8 @@ impl QueueInspector for RedisQueue {
             return Ok(false);
         }
 
-        let removed: i64 = redis::cmd("ZREM")
-            .arg(self.state_zset_key(&job.queue, &job.state))
-            .arg(task_id)
-            .query_async(&mut conn)
+        self.promote(&mut conn, &job, Utc::now().timestamp_millis(), true)
             .await
-            .map_err(|e| redis_err("zrem run_task", e))?;
-        if removed == 0 {
-            return Ok(false);
-        }
-
-        if job.state == STATE_ARCHIVED && job.retried >= job.max_retry {
-            job.retried = 0;
-        }
-        let now_ms = Utc::now().timestamp_millis();
-        let _: () = redis::cmd("HSET")
-            .arg(self.job_key(task_id))
-            .arg("state")
-            .arg(STATE_PENDING)
-            .arg("retried")
-            .arg(job.retried)
-            .arg("next_process_at_ms")
-            .arg("")
-            .query_async(&mut conn)
-            .await
-            .map_err(|e| redis_err("hset run_task", e))?;
-
-        if !job.unique_key.is_empty() {
-            let _: String = redis::cmd("SET")
-                .arg(self.unique_key(&job.unique_key))
-                .arg(task_id)
-                .arg("EX")
-                .arg(self.config.unique_ttl.as_secs().max(60))
-                .query_async(&mut conn)
-                .await
-                .unwrap_or_default();
-        }
-        self.push_pending_stream(&mut conn, &job.queue, task_id, &job.task_type, now_ms)
-            .await?;
-        Ok(true)
     }
 }
 
@@ -1431,6 +1249,9 @@ fn redis_err(op: &str, err: redis::RedisError) -> DomainError {
 pub fn priority_queues() -> [&'static str; 4] {
     [QUEUE_CRITICAL, QUEUE_DEFAULT, QUEUE_LOW, QUEUE_BULK]
 }
+
+#[cfg(test)]
+mod delivery_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1518,7 +1339,7 @@ mod tests {
         assert!(queue.dequeue_next(&[]).await.unwrap().is_none());
 
         // Ack critical job -> releases unique_key lock so a fresh job with same key can enqueue later.
-        queue.ack(QUEUE_CRITICAL, &d1.id).await.unwrap();
+        queue.ack(&d1).await.unwrap();
         let crit_stats = queue.queue_info(QUEUE_CRITICAL).await.unwrap();
         assert_eq!(crit_stats.size, 0);
         assert_eq!(crit_stats.active, 0);
@@ -1536,7 +1357,7 @@ mod tests {
 
         // Test retry exponential backoff + dead-letter archival on `default_job`.
         let r1 = queue
-            .nack_with_retry(QUEUE_DEFAULT, &d2.id, "transient 1", false)
+            .nack_with_retry(&d2, "transient 1", false)
             .await
             .unwrap();
         assert_eq!(r1.state, STATE_RETRY);
@@ -1557,7 +1378,7 @@ mod tests {
         let d2_retry1 = queue.dequeue_next(&[QUEUE_DEFAULT]).await.unwrap().unwrap();
         assert_eq!(d2_retry1.id, d2.id);
         let r2 = queue
-            .nack_with_retry(QUEUE_DEFAULT, &d2.id, "transient 2", false)
+            .nack_with_retry(&d2_retry1, "transient 2", false)
             .await
             .unwrap();
         assert_eq!(r2.state, STATE_RETRY);
@@ -1578,7 +1399,7 @@ mod tests {
 
         // Third failure exceeds max_retry=2 -> archived (dead-letter)!
         let archived = queue
-            .nack_with_retry(QUEUE_DEFAULT, &d2.id, "permanent fail", false)
+            .nack_with_retry(&d2_retry2, "permanent fail", false)
             .await
             .unwrap();
         assert_eq!(archived.state, STATE_ARCHIVED);

@@ -33,7 +33,8 @@ use memstation_store::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::inspector::{QUEUE_BULK, QUEUE_DEFAULT, QUEUE_LOW, default_queue_names};
@@ -176,7 +177,7 @@ impl WorkerRuntime {
     /// `shutdown_grace_period` for all in-flight jobs to finish cleanly.
     pub async fn run(&self, mut shutdown: watch::Receiver<bool>) -> DomainResult<()> {
         let concurrency = self.config.concurrency.max(1);
-        let semaphore = Arc::new(Semaphore::new(concurrency));
+        let mut workers = JoinSet::new();
         let queues: Vec<String> = if self.config.queues.is_empty() {
             default_queue_names()
                 .into_iter()
@@ -187,66 +188,66 @@ impl WorkerRuntime {
         };
         let poll_interval = self.config.poll_interval.max(Duration::from_millis(5));
 
-        loop {
-            if *shutdown.borrow() {
-                break;
+        let queue_refs: Vec<&str> = queues.iter().map(String::as_str).collect();
+        while !*shutdown.borrow() {
+            // Reap finished tasks between polls. Do not race join_next against a Redis
+            // claim: cancelling a successful network request can strand its delivery.
+            while let Some(result) = workers.try_join_next() {
+                if let Err(err) = result {
+                    tracing::error!(error = %err, "worker task panicked");
+                }
             }
-
-            let permit = tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        break;
+            let next = tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() { break; }
+                    continue;
+                }
+                result = workers.join_next(), if workers.len() >= concurrency => {
+                    if let Some(Err(err)) = result {
+                        tracing::error!(error = %err, "worker task panicked");
                     }
                     continue;
                 }
-                res = Arc::clone(&semaphore).acquire_owned() => match res {
-                    Ok(permit) => permit,
-                    Err(_) => break,
-                }
+                next = self.queue.dequeue_next(&queue_refs), if workers.len() < concurrency => next,
             };
-
-            let queue_refs: Vec<&str> = queues.iter().map(String::as_str).collect();
-            match self.queue.dequeue_next(&queue_refs).await {
+            match next {
                 Ok(Some(job)) => {
                     let queue = Arc::clone(&self.queue);
                     let services = self.services.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        execute_and_settle(queue, &services, job).await;
+                    workers.spawn(async move {
+                        if let Err(err) = execute_and_settle(queue, &services, job).await {
+                            tracing::error!(error = %err, "worker delivery failed");
+                        }
                     });
+                    continue;
                 }
-                Ok(None) => {
-                    drop(permit);
-                    tokio::select! {
-                        _ = shutdown.changed() => {
-                            if *shutdown.borrow() {
-                                break;
-                            }
-                        }
-                        _ = tokio::time::sleep(poll_interval) => {}
-                    }
-                }
-                Err(err) => {
-                    drop(permit);
-                    tracing::error!(error = %err, "worker dequeue failed");
-                    tokio::select! {
-                        _ = shutdown.changed() => {
-                            if *shutdown.borrow() {
-                                break;
-                            }
-                        }
-                        _ = tokio::time::sleep(poll_interval) => {}
-                    }
-                }
+                Ok(None) => {}
+                Err(err) => tracing::error!(error = %err, "worker dequeue failed"),
+            }
+            tokio::select! {
+                changed = shutdown.changed() => if changed.is_err() { break; },
+                _ = tokio::time::sleep(poll_interval) => {}
             }
         }
 
-        // Drain all in-flight worker tasks gracefully within the shutdown grace window.
-        let _ = tokio::time::timeout(
-            self.config.shutdown_grace_period,
-            semaphore.acquire_many(concurrency as u32),
-        )
-        .await;
+        let drain = async {
+            while let Some(result) = workers.join_next().await {
+                if let Err(err) = result {
+                    tracing::error!(error = %err, "worker task panicked during shutdown");
+                }
+            }
+        };
+        if tokio::time::timeout(self.config.shutdown_grace_period, drain)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                remaining = workers.len(),
+                "worker shutdown grace period expired"
+            );
+            workers.shutdown().await;
+        }
         Ok(())
     }
 
@@ -265,7 +266,7 @@ impl WorkerRuntime {
         let Some(job) = self.queue.dequeue_next(&queue_refs).await? else {
             return Ok(false);
         };
-        execute_and_settle(Arc::clone(&self.queue), &self.services, job).await;
+        execute_and_settle(Arc::clone(&self.queue), &self.services, job).await?;
         Ok(true)
     }
 
@@ -293,17 +294,19 @@ async fn execute_and_settle(
     queue: Arc<dyn QueueBackend>,
     services: &WorkerServices,
     job: QueuedJob,
-) {
-    match dispatch_task(services, &job).await {
-        Ok(()) => {
-            if let Err(err) = queue.ack(&job.queue, &job.id).await {
-                tracing::error!(job_id = %job.id, task_type = %job.task_type, error = %err, "failed to ack job");
+) -> DomainResult<()> {
+    let dispatch = dispatch_task(services, &job);
+    tokio::pin!(dispatch);
+    let result = loop {
+        tokio::select! {
+            result = &mut dispatch => break result,
+            _ = tokio::time::sleep(crate::queue::LEASE_HEARTBEAT) => {
+                queue.renew(&job).await?;
             }
         }
-        Err(DomainError::MemoryTaskObsolete) => {
-            tracing::info!(job_id = %job.id, task_type = %job.task_type, "acking obsolete worker task");
-            let _ = queue.ack(&job.queue, &job.id).await;
-        }
+    };
+    match result {
+        Ok(()) | Err(DomainError::MemoryTaskObsolete) => queue.ack(&job).await,
         Err(err) => {
             let skip_retry = is_non_retryable(&err);
             tracing::warn!(
@@ -313,12 +316,10 @@ async fn execute_and_settle(
                 error = %err,
                 "worker task execution failed"
             );
-            if let Err(nack_err) = queue
-                .nack_with_retry(&job.queue, &job.id, &err.to_string(), skip_retry)
+            queue
+                .nack_with_retry(&job, &err.to_string(), skip_retry)
                 .await
-            {
-                tracing::error!(job_id = %job.id, error = %nack_err, "failed to nack job");
-            }
+                .map(|_| ())
         }
     }
 }
@@ -995,10 +996,11 @@ async fn handle_embedding_generate(services: &WorkerServices, job: &QueuedJob) -
         )
         .await?;
 
-    let (node_type, partition_id, category, topics, content) = if let Some(doc) = docs.into_iter().find(|d| {
-        d.node_id == payload.node_id
-            && (payload.node_type.is_empty() || d.memory_type.as_str() == payload.node_type)
-    }) {
+    let (node_type, partition_id, category, topics, content) = if let Some(doc) =
+        docs.into_iter().find(|d| {
+            d.node_id == payload.node_id
+                && (payload.node_type.is_empty() || d.memory_type.as_str() == payload.node_type)
+        }) {
         if !doc.workspace_id.is_empty() {
             ws = doc.workspace_id.clone();
         }
@@ -1024,13 +1026,7 @@ async fn handle_embedding_generate(services: &WorkerServices, job: &QueuedJob) -
         } else {
             format!("[key_memory | category: {cat}]\n{}: {}", km.key, km.value)
         };
-        (
-            MemoryType::KeyMemory,
-            String::new(),
-            cat,
-            Vec::new(),
-            text,
-        )
+        (MemoryType::KeyMemory, String::new(), cat, Vec::new(), text)
     } else {
         tracing::info!(
             node_id = %payload.node_id,

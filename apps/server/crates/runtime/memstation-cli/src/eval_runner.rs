@@ -3845,8 +3845,13 @@ impl QueueBackend for InstrumentedRecoveryQueue {
         Ok(next)
     }
 
-    async fn ack(&self, queue: &str, job_id: &str) -> DomainResult<()> {
-        let res = self.inner.ack(queue, job_id).await;
+    async fn renew(&self, delivery: &QueuedJob) -> DomainResult<()> {
+        self.inner.renew(delivery).await
+    }
+
+    async fn ack(&self, delivery: &QueuedJob) -> DomainResult<()> {
+        let job_id = &delivery.id;
+        let res = self.inner.ack(delivery).await;
         let mut m = self.metrics.lock();
         m.in_flight = m.in_flight.saturating_sub(1);
         if let Some((task_type, started)) = m.started_jobs.remove(job_id) {
@@ -3862,18 +3867,17 @@ impl QueueBackend for InstrumentedRecoveryQueue {
 
     async fn nack_with_retry(
         &self,
-        queue: &str,
-        job_id: &str,
+        delivery: &QueuedJob,
         error_message: &str,
         skip_retry: bool,
     ) -> DomainResult<QueuedJob> {
         let res = self
             .inner
-            .nack_with_retry(queue, job_id, error_message, skip_retry)
+            .nack_with_retry(delivery, error_message, skip_retry)
             .await;
         let mut m = self.metrics.lock();
         m.in_flight = m.in_flight.saturating_sub(1);
-        m.started_jobs.remove(job_id);
+        m.started_jobs.remove(&delivery.id);
         res
     }
 

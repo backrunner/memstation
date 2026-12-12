@@ -198,8 +198,9 @@ impl OutboxRelay {
     pub async fn flush(&self) -> DomainResult<RelayFlushReport> {
         let mut report = RelayFlushReport::default();
 
+        // Keep new arrivals for the next tick so producers cannot starve retry recovery.
+        let now = Utc::now();
         loop {
-            let now = Utc::now();
             let events = self.outbox.pending(now, self.batch_size).await?;
             if events.is_empty() {
                 break;
@@ -217,7 +218,7 @@ impl OutboxRelay {
                             error = %err,
                             "outbox event rejected by ownership validation"
                         );
-                        self.defer_failed_event(&event).await;
+                        self.defer_failed_event(&event).await?;
                         report.failed += 1;
                         report.errors.push(format!("{}: {err}", event.id));
                         batch_had_failure = true;
@@ -246,7 +247,7 @@ impl OutboxRelay {
                                 error = %err,
                                 "outbox task authority validation failed"
                             );
-                            self.defer_failed_event(&event).await;
+                            self.defer_failed_event(&event).await?;
                             report.failed += 1;
                             report.errors.push(format!("{}: {err}", event.id));
                             batch_had_failure = true;
@@ -267,7 +268,7 @@ impl OutboxRelay {
                             error = %err,
                             "outbox processing policy binding failed"
                         );
-                        self.defer_failed_event(&event).await;
+                        self.defer_failed_event(&event).await?;
                         report.failed += 1;
                         report.errors.push(format!("{}: {err}", event.id));
                         batch_had_failure = true;
@@ -282,7 +283,7 @@ impl OutboxRelay {
                         error = %err,
                         "outbox publish failed"
                     );
-                    self.defer_failed_event(&event).await;
+                    self.defer_failed_event(&event).await?;
                     report.failed += 1;
                     report.errors.push(format!("{}: {err}", event.id));
                     batch_had_failure = true;
@@ -301,15 +302,15 @@ impl OutboxRelay {
         Ok(report)
     }
 
-    async fn defer_failed_event(&self, event: &OutboxEvent) {
+    async fn defer_failed_event(&self, event: &OutboxEvent) -> DomainResult<()> {
         let delay = retry_backoff_delay(
-            event.retry_count + 1,
+            event.retry_count.saturating_add(1),
             self.retry_base_delay,
             self.retry_max_delay,
         );
         let next_at = Utc::now()
             + chrono::Duration::from_std(delay).unwrap_or_else(|_| chrono::Duration::seconds(5));
-        let _ = self.outbox.mark_failed(&event.id, next_at).await;
+        self.outbox.mark_failed(&event.id, next_at).await
     }
 }
 
