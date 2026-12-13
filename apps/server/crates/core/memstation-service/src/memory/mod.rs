@@ -7,6 +7,7 @@ pub mod graph;
 pub mod reranking;
 pub mod scoring;
 pub mod service;
+mod user_turns;
 
 pub use engine::{DebugSearchResult, MemoryEngine, SearchTimings, SeedAdmissionDiagnostics};
 pub use evidence::{
@@ -30,3 +31,4 @@ pub use scoring::{
     fuse_channel_ranks_rrf, score_document_at,
 };
 pub use service::MemoryService;
+pub use user_turns::pack_supplemental_turns;

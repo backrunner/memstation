@@ -62,6 +62,51 @@ Replay validates persisted spans again. Source checkpoints are storage internals
 excluded from public conversation and memory metadata. Source deletion and
 generation disposal continue through existing lifecycle controls.
 
+## User turns in injected context
+
+New conversation segments record the sequence number and UTF-8 byte range of
+each user message from its structured role. During context injection, primary
+records take priority. If space remains, the gateway can add reading guidance
+and quote complete user messages from the same authorized search, up to rank
+128. It checks the segment hash and message boundaries, skips duplicate turns
+across overlapping segments and counts timestamps and headers against the
+injection budget. Segments without verified ranges remain eligible as whole
+records. Excerpts carry `excerpt_sequences` in the injection result. Search
+ordering and the requested result count are unchanged.
+
+When primary records are present, supplementary messages use at most 12 KiB
+of the remaining budget, including formatting. Selection combines segment rank
+with query terms in the user's own words. Terms shared by many candidate
+messages carry less weight. A strong match can promote the preceding user
+message within the same conversation, at most two message positions away.
+This promotion applies once.
+
+The gateway spends the first two thirds of the remaining excerpt budget in
+relevance order. Up to one third is reserved for brief background from different
+conversations. Each conversation can contribute at most one message through
+this reservation, its earliest eligible user turn among the verified primary
+and candidate records. An opening already in the primary records needs no
+second copy. Earlier message positions take precedence, with relevance breaking
+ties. The message text must fit one quarter of the reservation in both bytes
+and words. The gateway uses this reservation only if at least half the eligible
+turns could each fit that individual share. Otherwise, brief replies could
+displace more informative messages just because the remaining space is small.
+Formatting also counts against the budget. If the strongest match needs the
+full budget, it keeps priority. Remaining space goes back to the ranked turns,
+including long messages.
+
+Selected turns are grouped by conversation and recording time, then restored
+to message order within each group. The numbers are original message positions.
+Replies and gaps may be absent.
+
+The date on an excerpt records the source time. An event described in the
+message may have occurred earlier or may still be planned. The reader should
+resolve references within a conversation, match people and events before
+combining statements, and distinguish personal contributions from group
+outcomes. Missing records leave the count unknown. For current state, a later
+applicable update takes precedence even when it is less specific. New advice
+can draw on recorded preferences without claiming a prior recommendation.
+
 ## Local encoder service
 
 The pure-Rust `memstation-extractor` crate (running in-process or standalone via `memstation extractor`) implements the version-1 authenticated

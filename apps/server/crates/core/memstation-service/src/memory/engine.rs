@@ -38,6 +38,18 @@ use super::scoring::{
     ScoreComponents, SearchVariant, balance_seed_channels, combine_direct_signal,
     fuse_channel_ranks_rrf, score_document_at,
 };
+use super::user_turns::supplement_injection;
+
+// Keep the bounded, already-ranked pool available to the evidence packer.
+// Move the tail instead of cloning potentially long source segments.
+fn split_ranked_pool(
+    mut ranked: Vec<MemoryDocument>,
+    top_n: usize,
+) -> (Vec<MemoryDocument>, Vec<MemoryDocument>) {
+    ranked.truncate(128);
+    let primary = ranked[..ranked.len().min(top_n)].to_vec();
+    (primary, ranked)
+}
 
 /// Pre-graph seed admission diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -726,8 +738,7 @@ impl MemoryEngine {
                 .then_with(|| a.node_id.cmp(&b.node_id))
         });
 
-        let pool = memories[..memories.len().min(50)].to_vec();
-        memories.truncate(input.top_n);
+        let (memories, pool) = split_ranked_pool(memories, input.top_n);
 
         timings.ranking_millis = phase.elapsed().as_secs_f64() * 1000.0;
         timings.total_millis = started.elapsed().as_secs_f64() * 1000.0;
@@ -1099,10 +1110,7 @@ impl MemoryEngine {
                 .then_with(|| a.node_id.cmp(&b.node_id))
         });
 
-        let pool = filtered[..filtered.len().min(50)].to_vec();
-        if input.top_n > 0 {
-            filtered.truncate(input.top_n);
-        }
+        let (filtered, pool) = split_ranked_pool(filtered, input.top_n);
         let total = filtered.len();
         let rerank_val = serde_json::to_value(&rerank_diag).ok();
         Ok(DebugSearchResult {
@@ -1581,7 +1589,7 @@ impl MemoryEngine {
         };
 
         let (general_res, key_res) = tokio::join!(
-            self.search_with_variant(general_input, SearchVariant::Full),
+            self.search_with_variant(general_input.clone(), SearchVariant::Full),
             self.search(key_input)
         );
         let general_debug = general_res?;
@@ -1601,15 +1609,12 @@ impl MemoryEngine {
         };
 
         let ev_cfg = self.evidence_config();
-        let (injected_memories, system_prompt) = if ev_cfg.enabled {
-            let max_bytes = token_budget.min(64_000) * 4;
-            let base_opts = EvidenceOptions {
-                required_ids: Vec::new(),
-                max_bytes,
-                max_estimated_tokens: token_budget,
-                neighbor_turns: 0,
-                max_anchors: 16,
-            };
+        let base_opts = EvidenceOptions {
+            max_bytes: token_budget.min(64_000) * 4,
+            max_estimated_tokens: token_budget,
+            ..Default::default()
+        };
+        let (mut injected_memories, mut system_prompt) = if ev_cfg.enabled {
             let scope_input = SearchInput {
                 user_id: req.user_id.clone(),
                 workspace_id: ws.clone(),
@@ -1623,17 +1628,15 @@ impl MemoryEngine {
                 baseline.memories.iter().map(|d| d.id.clone()).collect();
             let required_ids: Vec<String> =
                 baseline.memories.iter().map(|d| d.id.clone()).collect();
-            for cand in &general_debug.candidates {
+            for cand in general_debug.candidates.iter().take(50) {
                 if injection_eligible(cand) && seen.insert(cand.id.clone()) {
                     pool.push(cand.clone());
                 }
             }
             let full_opts = EvidenceOptions {
                 required_ids,
-                max_bytes,
-                max_estimated_tokens: token_budget,
                 neighbor_turns: ev_cfg.neighbor_turns,
-                max_anchors: 16,
+                ..base_opts
             };
             let packet = self
                 .prepare_evidence(&scope_input, &pool, &full_opts)
@@ -1644,6 +1647,19 @@ impl MemoryEngine {
             let prompt = build_injection_system_prompt(&packed);
             (packed, prompt)
         };
+
+        if req.inject_context {
+            if system_prompt.is_empty() {
+                system_prompt = build_evidence_system_prompt(&[]);
+            }
+            supplement_injection(
+                &general_input,
+                &general_debug.candidates,
+                &mut injected_memories,
+                &mut system_prompt,
+                &base_opts,
+            );
+        }
 
         let result = SearchResult {
             total: injected_memories.len(),

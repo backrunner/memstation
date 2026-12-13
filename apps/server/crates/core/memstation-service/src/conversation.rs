@@ -7,12 +7,12 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use memstation_domain::{
     ConversationListItem, ConversationRecord, ConversationSegment, DomainError, DomainResult,
-    OutboxEvent, UnifiedRequest, UnifiedResponse, personal_workspace_id,
+    MessageRole, OutboxEvent, UnifiedRequest, UnifiedResponse, personal_workspace_id,
     strip_injected_memory_context,
 };
 use memstation_store::{ConversationFinalizeInput, ConversationRepository};
 use parking_lot::RwLock;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -332,6 +332,15 @@ impl ConversationService {
     }
 }
 
+/// Byte range in the rendered segment, including the original role prefix.
+/// Store the structured message boundary so quoted role labels cannot create turns.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct UserTurnSpan {
+    pub sequence: i32,
+    pub start: usize,
+    pub end: usize,
+}
+
 /// Splits a conversation's messages into deterministic overlapping segments for source indexing.
 pub fn build_conversation_segments(
     conv: &ConversationRecord,
@@ -340,13 +349,17 @@ pub fn build_conversation_segments(
     overlap_messages: usize,
 ) -> Vec<ConversationSegment> {
     let max_chars = max_chars.max(256);
-    let mut lines: Vec<(i32, String)> = Vec::new();
+    let mut lines = Vec::new();
     for (idx, msg) in conv.messages.iter().enumerate() {
         let text = msg.effective_text();
         if text.is_empty() {
             continue;
         }
-        lines.push(((idx + 1) as i32, format!("{}: {text}", msg.role.as_str())));
+        lines.push((
+            (idx + 1) as i32,
+            format!("{}: {text}", msg.role.as_str()),
+            msg.role == MessageRole::User,
+        ));
     }
     if lines.is_empty() {
         return Vec::new();
@@ -365,16 +378,25 @@ pub fn build_conversation_segments(
         };
 
         let mut buf = String::new();
+        let mut user_turns = Vec::new();
         let mut end_idx = start_idx;
         while end_idx < lines.len() {
-            let line = &lines[end_idx].1;
+            let (sequence, line, is_user) = &lines[end_idx];
             if !buf.is_empty() && buf.len() + 1 + line.len() > max_chars && end_idx > i {
                 break;
             }
             if !buf.is_empty() {
                 buf.push('\n');
             }
+            let start = buf.len();
             buf.push_str(line);
+            if *is_user {
+                user_turns.push(UserTurnSpan {
+                    sequence: *sequence,
+                    start,
+                    end: buf.len(),
+                });
+            }
             end_idx += 1;
         }
         if end_idx <= i {
@@ -389,6 +411,9 @@ pub fn build_conversation_segments(
         metadata.insert("start_sequence".into(), Value::Number(start_seq.into()));
         metadata.insert("end_sequence".into(), Value::Number(end_seq.into()));
         metadata.insert("source_turn".into(), Value::Bool(start_seq == end_seq));
+        if !user_turns.is_empty() {
+            metadata.insert("user_turn_spans".into(), json!(user_turns));
+        }
 
         segments.push(ConversationSegment {
             id: format!("seg:{}:{seg_index}", conv.conversation_id),
