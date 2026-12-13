@@ -7155,7 +7155,8 @@ fn pipeline_reader_instruction(policy: &str) -> String {
         ),
         "interpretation" => PIPELINE_INTERPRETATION_INSTRUCTION.into(),
         "current_state_interpretation" => format!(
-            "{PIPELINE_INTERPRETATION_INSTRUCTION} When the memories record the same fact, count or status at different times, the most recently stated value is the current one."
+            "{PIPELINE_INTERPRETATION_INSTRUCTION} {}",
+            memstation_service::memory::evidence::MEMORY_READING_GUIDANCE
         ),
         "direct" => format!(
             "{PIPELINE_INTERPRETATION_INSTRUCTION} Lead with the best supported direct answer to what is asked."

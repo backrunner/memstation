@@ -1,5 +1,7 @@
 //! Pure-Rust evaluation preparation, summarization, sealing, and two-group integration checks.
 
+mod longmemeval_guard;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -43,6 +45,8 @@ pub enum EvalCommand {
     QaEval(EvalQaEvalArgs),
     /// Guard candidate LOCOMO reports against baseline regressions and denominator/protocol drift.
     LocomoGuard(EvalLocomoGuardArgs),
+    /// Check paired LongMemEval answers and visible evidence against two frozen controls.
+    LongmemevalGuard(longmemeval_guard::GuardArgs),
     /// Run end-to-end LOCOMO or daily-chat ingestion, retrieval, answering, judging, or rescoring.
     LocomoPipeline(Box<EvalLocomoPipelineArgs>),
     /// Summarize a preregistered static-cohort retrieval profile without dropping failures.
@@ -201,6 +205,7 @@ pub async fn run_eval(cmd: EvalCommand) -> Result<()> {
             let _ = run_locomo_guard(&args)?;
             Ok(())
         }
+        EvalCommand::LongmemevalGuard(args) => longmemeval_guard::run(&args),
         EvalCommand::LocomoPipeline(args) => {
             let _ = run_locomo_pipeline(&args).await?;
             Ok(())

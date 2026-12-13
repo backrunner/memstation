@@ -56,6 +56,37 @@ External data remains outside the repository regardless of redistribution terms.
 
 The summary command `cargo run --release -p memstation-cli --bin memstation -- eval summarize-external --run /absolute/run` verifies the original source hashes and refuses missing or reduced case files. The shell runner invokes it even after an execution failure while preserving the original nonzero exit code. It writes `reports/summary.json` and `reports/failures.json`. Paired differences with identical context hashes, including arena first steps without history, are reported separately as generation/judging variation rather than evidence of a memory effect. One run per condition does not establish statistical significance.
 
+## Check paired LongMemEval results
+
+Use `memstation eval longmemeval-guard` for an offline development comparison of text answers on at least 200 questions, balanced across the seven LongMemEval strata. Keep a previously strong anchor and the current code, each with a same-code repeat. Freeze the cohort, code, prompts, input modality, model digests, judge, budgets and controls before scoring the candidate. Keep the plan hash separately.
+
+```sh
+memstation eval longmemeval-guard \
+  --plan "$PLAN" --plan-sha256 "$PLAN_SHA256" \
+  --report "$REPORT" --out "$NEW_VERDICT"
+```
+
+The command consumes two offline JSON exports from verified run journals. The exporter must verify journal seals, prompt fingerprints, model usage, and source visibility before exporting. Keep all annotations and control outcomes out of ingestion, retrieval and reader requests.
+
+| Export | Fields |
+| --- | --- |
+| Plan | `protocol_sha256` of the frozen experiment manifest, candidate-only `max_calls` and `max_tokens`, ordered `controls` |
+| Each control | `id` (opaque input digest), `group`, boolean `tail`, candidate `prompt_sha256`, outcomes `anchor`, `anchor_repeat`, `current`, `current_repeat`, plus `main` and `gateway` |
+| Report | Same `protocol_sha256`, ordered `rows` |
+| Each row | Same `id` and `prompt_sha256`, candidate `outcome`, `calls`, `tokens`, `main` and `gateway` |
+
+Use lowercase SHA-256 hex digests. Outcomes are `correct`, `wrong` or `error`. Each successful execution uses one reader and one judge call. For each surface, export visible marked messages as arrays of unique, case-local string identifiers. Controls use the union across the two baselines. Reports use the candidate's actual visible messages. A quoted user message only covers that message. Use empty arrays for abstention cases.
+
+Before evaluating the candidate, freeze a reference ranking of complete rounds and its cutoff in the experiment manifest. After reference retrieval, set `tail` to true if any marked message for the question falls outside that prefix, even if a supplement later recovers it. Set it to false for abstentions. Derive membership once from the reference and keep it fixed across comparisons. A missing field invalidates the plan. Never supply membership to the candidate.
+
+The guard rejects mismatched inputs. It writes a new verdict and exits nonzero on failed quality checks. Errors remain in the denominator. Neither marked messages nor answers consistently correct in all four control runs may be lost. Each stratum, the tail and the remaining questions must independently match or exceed both original controls. The verdict reports paired gains and losses against each control in every group and in the `tail` and `non_tail` partitions. Equal scores may include changes in both directions. An empty partition provides no evidence of performance.
+
+Overall gains must beat each control's absolute repeat variation with two-sided exact McNemar p < 0.05. A one-sided binomial test checks excess losses against each repeat. This development check does not authorize a release or replace the LOCOMO gate.
+
+Use the verdict's `changes` array to inspect paired outcomes in frozen order. It includes every case where any control or repeat disagrees with the candidate. Each entry includes the opaque ID, group, tail membership and all five outcomes. A change may be a gain, a loss or a disagreement between repeats. Execution errors remain distinct from wrong answers. Only `issues` and the aggregate checks affect the verdict.
+
+To isolate two edits, freeze the original, each edit alone and their combination on the same questions. Compare each edit both with and without the other present. For reader edits, verify that the evidence and question bytes match in all four runs. Check the two original runs before attributing a flip to an edit. Preserve every run and report uncertainty when the controls disagree.
+
 ## Continue an interrupted journal
 
 The runner seals its full case journal after the Rust eval process exits, including all successful, incorrect and failed outcomes. Never seal a process that is still writing. When supervising the binary directly, run `cargo run --release -p memstation-cli --bin memstation -- eval seal-external --run /absolute/prior/run --process-exit-code <actual-exit-code>` after the process has stopped.
@@ -64,7 +95,13 @@ For a continuation, keep the exact plan and provider configuration, set `MEMSTAT
 
 Every attempted outcome remains unchanged. An in-flight call interrupted before its checkpoint is explicitly failed without retry; only literal `not executed` steps receive their first model call. Previous complete own solutions are restored into the isolated raw-memory store, including wrong solutions and solutions whose judge failed; partial reader outputs and grading feedback are excluded. A fully resolved task performs no new model calls. All expected tasks and failures remain in the child journal, and the child manifest records parent hashes and code revision. This is execution-journal continuation, not taking successful rows from different complete runs or rerunning failures until they pass. Record the binary/source fingerprint for each process; cloud sampling and weights remain subject to the same stated limitations.
 
-The plan's `reader_policy` selects the LongMemEval reader: `interpretation` (the prepared default) or `current_state_interpretation`, which adds two general rules — a fact restated over time is answered with its latest statement, and advice requests get suggestions grounded in recorded preferences. `committed_current_state` extends it with general rules for hedged or refused answers when evidence is present: read incidental mentions, treat different wording for the same thing as a match but a different thing of the same kind as unrecorded, enumerate before giving one count or total, and commit to the best-supported answer. The manifest records the selected prompt hash; a reader change is reported as such, never as a recall gain, and plans with any other policy are rejected before provider work. Whole-session records can exceed a local reranker's window; see [reranking](../../../../docs/architecture/reranking.md) for sizing the context so one oversized session does not degrade the whole batch.
+Freeze the reader instruction and its hash before running a comparison. The Rust pipeline reader `current_state_interpretation` builds on `interpretation` with the guidance used by context injection. It checks the subject, role and event date, counts distinct events, applies relevant updates and grounds recommendations in recorded experience. Suggestions must remain distinguishable from observed facts.
+
+For a reader-only comparison, keep the evidence byte-identical and run a separate empty-memory control. When changing evidence selection too, freeze the original and updated contexts separately and test each with both readers. Report the primary comparison, same-code repeat, paired gains and losses, execution errors and actual input tokens.
+
+When adding [user turns](../../../../docs/architecture/memory-processing.md#user-turns-in-injected-context), record the supplemental byte limit separately from the overall context limit. An excerpt omits assistant replies. Count only messages actually shown and report annotated message coverage separately from whole-round retrieval and answer accuracy.
+
+Whole-session records can exceed a local reranker's window; see [reranking](../../../../docs/architecture/reranking.md) for sizing the context so one oversized session does not degrade the whole batch.
 
 Every plan declares its retrieval and layout explicitly; there is no implicit default. `granularity` is `session` (whole sessions), `round` (a user turn with the following replies) or `turn`; `rerank_max_candidates` (20–300) and `rerank_candidate_multiplier` (1–16) bound the cross-encoder pool; `context_order` is `relevance`, `chronological` or `session_grouped`. Records are always admitted to the context budget in retrieval order; `chronological` only reorders the admitted records by source time (then stored position within a session), so the admitted set and context length are identical. `session_grouped` renders the same admitted records grouped by source conversation in chronological order: one dated header per conversation, records in stored order, and `[...]` between non-adjacent records; the conversation key never enters the prompt and the context is never longer than the per-record layout. Evidence availability (`all_evidence_sessions_hit`, `admitted_session_recall`) is counted per annotated answer session at every granularity; the per-record retrieval metrics use the records of the declared granularity. The prepare script writes the whole-session defaults (`session`, 50, 6, `relevance`).
 
