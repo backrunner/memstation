@@ -1,7 +1,6 @@
-use memstation_domain::{
-    Agent, KeyMemory, KeywordMatch, MemoryDocument, MemoryType, Partition, UserRecord,
-    personal_workspace_id,
-};
+mod common;
+
+use memstation_domain::{KeyMemory, KeywordMatch, MemoryDocument, MemoryType};
 use memstation_store::{
     IdentityRepository, InMemoryStore, LexicalSearchInput, MemoryRepository, PostgresStore,
     UserRepository, default_migrations_dir, run_migrations,
@@ -21,46 +20,7 @@ struct ScopeCase {
 async fn check_measurements(
     store: &(impl MemoryRepository + IdentityRepository + UserRepository),
 ) -> Vec<(LexicalSearchInput, Vec<KeywordMatch>)> {
-    let user = uuid::Uuid::new_v4().to_string();
-    let ws = personal_workspace_id(&user);
-    store
-        .upsert_user(
-            UserRecord {
-                id: user.clone(),
-                name: "Walker".into(),
-                email: format!("{user}@example.test"),
-                ..Default::default()
-            },
-            true,
-        )
-        .await
-        .unwrap();
-    store
-        .ensure_personal_workspace(&user, "Walker")
-        .await
-        .unwrap();
-    let agent = store
-        .create_agent(
-            Agent {
-                user_id: user.clone(),
-                name: "Trail".into(),
-                ..Default::default()
-            },
-            vec!["memory.read".into()],
-        )
-        .await
-        .unwrap()
-        .agent;
-    let partition = store
-        .create_partition(Partition {
-            user_id: user.clone(),
-            workspace_id: ws.clone(),
-            agent_id: agent.id,
-            audience_actor_ids: vec![agent.actor_id],
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let (user, ws, partition) = common::create_scoped_user(store).await;
     let distance = |key: &str, text: &str, partition: &str, category: &str| MemoryDocument {
         id: format!("{user}-{key}"),
         node_id: format!("node:fact:{user}-{key}"),

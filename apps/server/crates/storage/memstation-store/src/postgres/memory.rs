@@ -2311,12 +2311,25 @@ impl MemoryRepository for PostgresStore {
                     "SELECT e.id, e.generation_id, e.user_id, e.src_node_id, e.dst_node_id, \
                      e.relation_type, e.weight, e.source, e.metadata, e.created_at \
                      FROM memory_relations e \
-                     WHERE e.user_id = ",
+                     JOIN memory_nodes src ON src.user_id = e.user_id AND src.id = e.src_node_id \
+                     JOIN memory_nodes dst ON dst.user_id = e.user_id AND dst.id = e.dst_node_id \
+                     WHERE src.partition_id = '' AND dst.partition_id = '' \
+                       AND src.access_status IN ('active', 'current') \
+                       AND dst.access_status IN ('active', 'current') \
+                       AND src.workspace_id = dst.workspace_id AND src.workspace_id = ",
                 );
+                qb.push_bind(&workspace_id);
+                qb.push(" AND e.user_id = ");
                 qb.push_bind(&user_id);
                 if !generation_id.trim().is_empty() {
                     qb.push(" AND e.generation_id = ");
                     qb.push_bind(&generation_id);
+                    qb.push(
+                        " AND (src.generation_id = e.generation_id OR \
+                              (src.generation_id = '' AND src.node_type = 'key_memory')) \
+                          AND (dst.generation_id = e.generation_id OR \
+                              (dst.generation_id = '' AND dst.node_type = 'key_memory'))",
+                    );
                 }
                 qb.push(" AND e.weight >= ");
                 qb.push_bind(min_weight);

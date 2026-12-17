@@ -1,0 +1,6 @@
+{
+  "visible_weight": 0.8,
+  "restricted_weight": 1.0,
+  "expected_contribution": 0.28,
+  "direct_scores": [0.0, 0.08, 0.15, 0.27, 0.4]
+}

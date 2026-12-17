@@ -1602,72 +1602,66 @@ impl MemoryRepository for InMemoryStore {
         .await
     }
 
-    async fn recall_relations(
-        &self,
-        mut query: RelationQuery,
-    ) -> DomainResult<Vec<MemoryRelation>> {
+    async fn recall_relations(&self, query: RelationQuery) -> DomainResult<Vec<MemoryRelation>> {
         validate_relation_mode(&query.mode)?;
-        let q = query.clone().normalized();
-        query = q.clone();
-        let allowed_types: HashSet<&str> = relation_types_for_mode(&q.mode).into_iter().collect();
+        let q = query.normalized();
+        let workspace = resolve_workspace(&q.user_id, &q.workspace_id);
+        let allowed_types = relation_types_for_mode(&q.mode);
 
-        // Snapshot matching nodes and relations for lock-free async BFS traversal.
-        let (valid_nodes, candidate_edges): (HashSet<String>, Vec<MemoryRelation>) = {
+        // Both endpoints must be readable before an edge can consume a traversal slot.
+        // This query has no private partition grant.
+        let candidate_edges: Vec<MemoryRelation> = {
             let guard = self.state.read();
-            let mut nodes: HashSet<String> = guard
+            let mut nodes: HashSet<&str> = guard
                 .visible_documents()
                 .filter(|d| {
                     d.user_id == q.user_id
-                        && matches_workspace_filter(&q.workspace_id, &q.user_id, &d.workspace_id)
+                        && matches_workspace_filter(&workspace, &q.user_id, &d.workspace_id)
+                        && d.partition_id.is_empty()
+                        && matches!(d.status.as_str(), "active" | "current")
                         && matches_doc_generation(&q.generation_id, d)
                 })
-                .map(|d| d.node_id.clone())
+                .map(|d| d.node_id.as_str())
                 .collect();
             for km in guard.key_memories.values() {
-                if km.user_id == q.user_id
-                    && matches_workspace_filter(&q.workspace_id, &q.user_id, &km.workspace_id)
-                {
-                    nodes.insert(km.node_id.clone());
+                if km.user_id == q.user_id && km.workspace_id == workspace {
+                    nodes.insert(&km.node_id);
                 }
             }
-            let edges: Vec<MemoryRelation> = guard
+            guard
                 .relations
                 .values()
                 .filter(|r| {
                     r.user_id == q.user_id
+                        && (r.workspace_id.is_empty() || r.workspace_id == workspace)
                         && (q.generation_id.is_empty() || r.generation_id == q.generation_id)
                         && r.weight >= q.min_weight
-                        && allowed_types.contains(r.relation_type.as_str())
-                        && (nodes.is_empty()
-                            || (nodes.contains(&r.src_node_id) && nodes.contains(&r.dst_node_id)))
+                        && allowed_types.contains(&r.relation_type.as_str())
+                        && nodes.contains(r.src_node_id.as_str())
+                        && nodes.contains(r.dst_node_id.as_str())
                 })
                 .cloned()
-                .collect();
-            (nodes, edges)
+                .collect()
         };
 
-        let _ = valid_nodes;
         let mode = q.mode.clone();
-        let workspace = resolve_workspace(&q.user_id, &q.workspace_id);
-        walk_relations(query, move |frontier| {
-            let edges = candidate_edges.clone();
-            let mode = mode.clone();
-            let ws = workspace.clone();
-            async move {
-                let mut matched = Vec::new();
-                for mut edge in edges {
-                    if frontier
+        walk_relations(q, move |frontier| {
+            let matched = candidate_edges
+                .iter()
+                .filter(|edge| {
+                    frontier
                         .iter()
-                        .any(|nid| edge.destination(nid, &mode).is_some())
-                    {
-                        if edge.workspace_id.is_empty() {
-                            edge.workspace_id = ws.clone();
-                        }
-                        matched.push(edge);
+                        .any(|id| edge.destination(id, &mode).is_some())
+                })
+                .cloned()
+                .map(|mut edge| {
+                    if edge.workspace_id.is_empty() {
+                        edge.workspace_id.clone_from(&workspace);
                     }
-                }
-                Ok(matched)
-            }
+                    edge
+                })
+                .collect();
+            std::future::ready(Ok(matched))
         })
         .await
     }

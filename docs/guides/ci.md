@@ -52,6 +52,8 @@ These cover conversation and usage transactions, source revisions, candidate
 approval, lexical and vector retrieval, and recovery after a lost delivery.
 The lexical cases check exact unit weights and confirm that restricted
 postings cannot change visible scores or displace a match at the result limit.
+The graph cases check both endpoints before the edge limit. A private or
+invalidated node must not displace a visible neighbor or enable a second hop.
 The Redis test simulates lease expiry by backdating a test job.
 
 Current coverage gates are **55% server** for the selected business packages and
