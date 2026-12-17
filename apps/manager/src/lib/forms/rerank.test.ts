@@ -1,5 +1,28 @@
 import { describe, expect, it } from 'vitest';
-import { parseRerankModel, rerankKeyOptional, suggestStage2RerankModel } from './rerank.ts';
+import { parseRerankModel, rerankCandidateErrors, rerankKeyOptional, suggestStage2RerankModel } from './rerank.ts';
+
+describe('rerank candidate limits', () => {
+  const settings = (multiplier: number, min: number, max: number) => rerankCandidateErrors({
+    rerank_candidate_multiplier: multiplier,
+    rerank_min_candidates: min,
+    rerank_max_candidates: max
+  });
+
+  it('accepts inclusive server limits and equal pool bounds', () => {
+    expect(settings(1, 1, 1)).toEqual({});
+    expect(settings(16, 200, 200)).toEqual({});
+  });
+
+  it('reports out-of-range fields, fractions and inverted bounds', () => {
+    for (const invalid of [0, 1.5, 201, NaN]) {
+      expect(Object.keys(settings(invalid, invalid, invalid))).toEqual([
+        'runtime.rerank_candidate_multiplier', 'runtime.rerank_min_candidates', 'runtime.rerank_max_candidates'
+      ]);
+    }
+    expect(Object.keys(settings(17, 30, 100))).toEqual(['runtime.rerank_candidate_multiplier']);
+    expect(Object.keys(settings(6, 100, 30))).toEqual(['runtime.rerank_max_candidates']);
+  });
+});
 
 describe('rerank model references', () => {
   it('preserves namespaces and tags after the canonical provider separator', () => {

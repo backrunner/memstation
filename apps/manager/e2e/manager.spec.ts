@@ -646,6 +646,18 @@ test('system runtime settings persist direct target overrides and can reset to d
   await page.getByLabel('Cache TTL').fill('333');
   await chooseBitsSelectOption(page, 'Rerank provider', 'Jina');
   await page.getByLabel('Rerank model').fill('jina-reranker-v2-base-multilingual');
+  await toggleSwitch(page, 'Two-stage cascade rerank');
+  await page.getByLabel('Stage-2 rerank model').fill('rerank-v3.5');
+  await page.getByLabel('Cascade top K').fill('12');
+  await page.getByLabel('Candidate multiplier').fill('17');
+  await page.getByLabel('Max rerank candidates').fill('201');
+  await page.getByRole('button', { name: 'Save System Settings' }).click();
+  await expect(page.getByText('Use an integer between 1 and 16.')).toBeVisible();
+  await expect(page.getByText('Use an integer between 1 and 200.')).toBeVisible();
+  await expect(page.getByLabel('Candidate multiplier')).toBeFocused();
+  await expect(page.getByLabel('Stage-2 rerank model')).toHaveValue('rerank-v3.5');
+  await page.getByLabel('Candidate multiplier').fill('16');
+  await page.getByLabel('Max rerank candidates').fill('200');
 
   await page.getByRole('button', { name: 'Save System Settings' }).click();
 
@@ -654,7 +666,11 @@ test('system runtime settings persist direct target overrides and can reset to d
   await page.reload();
   await expect(page.getByLabel('Provider timeout')).toHaveValue('75');
   await expect(page.getByLabel('Cache TTL')).toHaveValue('333');
-  await expect(page.getByLabel('Rerank model')).toHaveValue('jina-reranker-v2-base-multilingual');
+  await expect(page.getByLabel('Stage-1 rerank model')).toHaveValue('jina-reranker-v2-base-multilingual');
+  await expect(page.getByLabel('Stage-2 rerank model')).toHaveValue('rerank-v3.5');
+  await expect(page.getByLabel('Cascade top K')).toHaveValue('12');
+  await expect(page.getByLabel('Candidate multiplier')).toHaveValue('16');
+  await expect(page.getByLabel('Max rerank candidates')).toHaveValue('200');
 
   await page.getByRole('button', { name: 'Reset All Overrides' }).click();
   await page.getByRole('alertdialog', { name: 'Reset all runtime overrides?' }).getByRole('button', { name: 'Reset all overrides' }).click();
@@ -662,6 +678,10 @@ test('system runtime settings persist direct target overrides and can reset to d
   await expect(page.getByLabel('Provider timeout')).toHaveValue('60');
   await expect(page.getByLabel('Cache TTL')).toHaveValue('120');
   await expect(page.getByLabel('Rerank model')).toHaveValue('rerank-v3.5');
+  await expect(page.getByLabel('Stage-2 rerank model')).toHaveCount(0);
+  await expect(page.getByLabel('Candidate multiplier')).toHaveValue('6');
+  await expect(page.getByLabel('Min rerank candidates')).toHaveValue('30');
+  await expect(page.getByLabel('Max rerank candidates')).toHaveValue('100');
 });
 
 
@@ -2064,6 +2084,14 @@ test('mobile settings rerank provider preserves model namespaces and can disable
   await expect(page.getByLabel('Rerank blend weight',{exact:true})).toHaveCount(0);
   await chooseBitsSelectOption(page, 'Rerank provider', 'OpenRouter');
   await page.getByLabel('Rerank model').fill('vendor/model:tag');
+  const maxCandidates = page.getByLabel('Max rerank candidates');
+  const savedMax = await maxCandidates.inputValue();
+  await maxCandidates.fill('201');
+  await page.getByRole('button', { name: 'Save System Settings' }).click();
+  await expect(maxCandidates).toBeFocused();
+  await expect(maxCandidates).toHaveAttribute('aria-invalid', 'true');
+  await expect(page.getByLabel('Rerank model')).toHaveValue('vendor/model:tag');
+  await maxCandidates.fill(savedMax);
   await page.getByRole('button', { name: 'Save System Settings' }).click();
   await expect(page.getByText('System settings applied to the target.')).toBeVisible();
   await page.reload();

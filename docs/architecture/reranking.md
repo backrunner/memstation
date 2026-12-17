@@ -129,7 +129,13 @@ The `llama.cpp` launcher binds loopback and uses a 32768-token context (the mode
 
 ## Bounds and failures
 
-The default candidate multiplier is 6, minimum 30, maximum 100. A wider Stage-1 pool raises recall at no generation-token cost (and Stage-2 cascade still refines only top `K=20`), while each rerank scales linearly with Stage-1 candidate count. Change these in System settings or `MEMSTATION_RERANK_CANDIDATE_MULTIPLIER`, `MEMSTATION_RERANK_MIN_CANDIDATES`, `MEMSTATION_RERANK_MAX_CANDIDATES`.
+The default candidate multiplier is 6 with a pool of 30 to 100 candidates.
+System settings and the server accept integer multipliers from 1 to 16 and
+pool sizes satisfying `1 ≤ minimum ≤ maximum ≤ 200`. Configure these in
+System settings or with `MEMSTATION_RERANK_CANDIDATE_MULTIPLIER`,
+`MEMSTATION_RERANK_MIN_CANDIDATES` and `MEMSTATION_RERANK_MAX_CANDIDATES`.
+A wider pool can improve recall and increases Stage-1 scoring work. With
+cascade reranking enabled, Stage 2 refines up to 20 candidates by default.
 
 Calls use the existing provider timeout, retry and telemetry path. Unknown/duplicate indexes, missing fields, nonfinite/out-of-range scores and incomplete batches cannot partially modify ranking. Provider failures fall back to the original candidate scores. Cancellation of the caller remains cancellation. Engine diagnostics and trace attributes distinguish `disabled`, `skipped`, `applied`, and `degraded`; they contain fixed error codes, not upstream response bodies or credentials.
 

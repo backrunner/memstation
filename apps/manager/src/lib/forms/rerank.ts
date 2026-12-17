@@ -1,3 +1,26 @@
+import type { SystemRuntimeConfig } from '#lib/types.ts';
+import { isPositiveInteger } from './validation.ts';
+
+type CandidateSettings = Pick<SystemRuntimeConfig,
+  'rerank_candidate_multiplier' | 'rerank_min_candidates' | 'rerank_max_candidates'>;
+
+export function rerankCandidateErrors(settings: CandidateSettings): Record<string, string> {
+  const errors: Record<string, string> = {};
+  const { rerank_candidate_multiplier: multiplier, rerank_min_candidates: min, rerank_max_candidates: max } = settings;
+  if (!isPositiveInteger(multiplier) || multiplier > 16) {
+    errors['runtime.rerank_candidate_multiplier'] = 'Use an integer between 1 and 16.';
+  }
+  if (!isPositiveInteger(min) || min > 200) {
+    errors['runtime.rerank_min_candidates'] = 'Use an integer between 1 and 200.';
+  }
+  if (!isPositiveInteger(max) || max > 200) {
+    errors['runtime.rerank_max_candidates'] = 'Use an integer between 1 and 200.';
+  } else if (!errors['runtime.rerank_min_candidates'] && max < min) {
+    errors['runtime.rerank_max_candidates'] = 'Max candidates must be greater than or equal to min candidates.';
+  }
+  return errors;
+}
+
 export const rerankProviders = [
   { value: 'disabled', label: 'Disabled' },
   { value: 'mlx', label: 'Local MLX (Apple Silicon)' },

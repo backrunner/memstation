@@ -3,7 +3,7 @@
 <script lang="ts">
   import RerankModelField from '#lib/components/settings/RerankModelField.svelte';
   import Button from '#lib/components/ui/Button.svelte';
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
 
   import { fetchConfig, fetchHealth, saveConfig } from '#lib/api/client.ts';
   import ConfirmActionDialog from '#lib/components/ui/ConfirmActionDialog.svelte';
@@ -14,7 +14,7 @@
   import SwitchField from '#lib/components/ui/SwitchField.svelte';
   import TextInputField from '#lib/components/ui/TextInputField.svelte';
   import TextareaField from '#lib/components/ui/TextareaField.svelte';
-  import { parseRerankModel, suggestStage2RerankModel } from '#lib/forms/rerank.ts';
+  import { parseRerankModel, rerankCandidateErrors, suggestStage2RerankModel } from '#lib/forms/rerank.ts';
   import { isMimeType, isNonNegativeInteger, isNumberInRange, isOriginValue, isPositiveInteger, isPostgresURL, parseLineList } from '#lib/forms/validation.ts';
   import {
     buildSessionDraftKey,
@@ -109,6 +109,7 @@
   let corsAllowedOriginsText = '';
   let allowedMimeTypesText = '';
   let fieldErrors: Record<string, string> = {};
+  let settingsSheet: HTMLDivElement | undefined;
   let activeDraftKey = '';
   let draftReady = false;
   let hydratingDraft = false;
@@ -192,8 +193,8 @@
       rerank_stage2_model: '',
       rerank_cascade_top_k: 20,
       rerank_candidate_multiplier: 6,
-      rerank_min_candidates: 20,
-      rerank_max_candidates: 50,
+      rerank_min_candidates: 30,
+      rerank_max_candidates: 100,
       memory_relation_max_hops: 2,
       memory_relation_hop_decay_lambda: 0.35,
       memory_relation_hop_decay_exponent: 1.25,
@@ -310,8 +311,8 @@
       rerank_stage2_model: String(runtimeValue.rerank_stage2_model ?? ''),
       rerank_cascade_top_k: Number(runtimeValue.rerank_cascade_top_k ?? 20),
       rerank_candidate_multiplier: Number(runtimeValue.rerank_candidate_multiplier ?? 6),
-      rerank_min_candidates: Number(runtimeValue.rerank_min_candidates ?? 20),
-      rerank_max_candidates: Number(runtimeValue.rerank_max_candidates ?? 50),
+      rerank_min_candidates: Number(runtimeValue.rerank_min_candidates ?? 30),
+      rerank_max_candidates: Number(runtimeValue.rerank_max_candidates ?? 100),
       memory_relation_max_hops: Number(runtimeValue.memory_relation_max_hops ?? 2),
       memory_relation_hop_decay_lambda: Number(runtimeValue.memory_relation_hop_decay_lambda ?? 0.35),
       memory_relation_hop_decay_exponent: Number(runtimeValue.memory_relation_hop_decay_exponent ?? 1.25),
@@ -366,12 +367,11 @@
     fieldErrors = {};
   }
 
-  function runtimeFieldError(key: RuntimeKey): string {
-    return fieldErrors[`runtime.${key}`] ?? '';
-  }
-
-  function databaseFieldError(key: string): string {
-    return fieldErrors[`database.${key}`] ?? '';
+  async function showInvalidField(message: string): Promise<void> {
+    error = message;
+    success = '';
+    await tick();
+    settingsSheet?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
   }
 
   function valuesEqual(left: SystemRuntimeConfig[RuntimeKey], right: SystemRuntimeConfig[RuntimeKey]): boolean {
@@ -455,6 +455,7 @@
       draftReady = false;
       return;
     }
+    draftReady = false;
     loading = true;
     error = '';
     success = '';
@@ -523,18 +524,7 @@
     if (!isPositiveInteger(runtime.rerank_cascade_top_k) || Number(runtime.rerank_cascade_top_k) > 200) {
       nextErrors['runtime.rerank_cascade_top_k'] = 'Use an integer between 1 and 200.';
     }
-    if (!isPositiveInteger(runtime.rerank_candidate_multiplier)) {
-      nextErrors['runtime.rerank_candidate_multiplier'] = 'Use a positive integer.';
-    }
-    if (!isPositiveInteger(runtime.rerank_min_candidates)) {
-      nextErrors['runtime.rerank_min_candidates'] = 'Use a positive integer.';
-    }
-    if (!isPositiveInteger(runtime.rerank_max_candidates)) {
-      nextErrors['runtime.rerank_max_candidates'] = 'Use a positive integer.';
-    }
-    if (runtime.rerank_max_candidates < runtime.rerank_min_candidates) {
-      nextErrors['runtime.rerank_max_candidates'] = 'Max candidates must be greater than or equal to min candidates.';
-    }
+    Object.assign(nextErrors, rerankCandidateErrors(runtime));
     if (!isPositiveInteger(runtime.memory_relation_max_hops)) {
       nextErrors['runtime.memory_relation_max_hops'] = 'Use a positive integer.';
     }
@@ -571,9 +561,7 @@
 
     fieldErrors = nextErrors;
     if (Object.keys(nextErrors).length > 0) {
-      error = 'Please fix the highlighted runtime fields.';
-      success = '';
-      return;
+      return showInvalidField('Please fix the highlighted runtime fields.');
     }
     saving = true;
     error = '';
@@ -606,9 +594,7 @@
     fieldErrors = {};
     if (!isPostgresURL(databaseInput.trim())) {
       fieldErrors = { 'database.url': 'Database URL must use postgres:// or postgresql://.' };
-      error = 'Please fix the database connection URL.';
-      success = '';
-      return;
+      return showInvalidField('Please fix the database connection URL.');
     }
     databaseSaving = true;
     error = '';
@@ -824,7 +810,7 @@
     subtitle={systemStatusLine()}
   >
     <div slot="actions">
-      {#if $targetState.session.authenticated && !loading}
+      {#if $targetState.session.authenticated && draftReady && !loading}
         <div class="inline-group">
           <Button
             class="btn-secondary btn-sm"
@@ -848,18 +834,20 @@
 
   {#if !$targetState.session.authenticated}
     <div class="notice-card">Connect this target to inspect or modify system settings.</div>
-  {:else if error}
-    <div class="error-state">{error}</div>
   {:else if loading}
     <div class="notice-card">Loading system settings…</div>
+  {:else if !draftReady}
+    <div class="error-state" role="alert">{error}</div>
   {:else}
-    {#if success}
+    {#if error}
+      <div class="error-state" role="alert">{error}</div>
+    {:else if success}
       <div class="notice-card is-success">{success}</div>
     {/if}
 
     <div class="system-workspace">
       <SettingsNavigation items={sections} />
-      <div class="settings-sheet" data-scrolled="false" use:observeSheetMask>
+      <div class="settings-sheet" bind:this={settingsSheet} data-scrolled="false" use:observeSheetMask>
         <div class="settings-scroll-mask" aria-hidden="true"></div>
         <SettingsSection id="system-traffic" title="Traffic">
 <div class="form-grid two-up mobile-pairs">
@@ -867,26 +855,26 @@
               label="Gateway default provider"
               items={llmProviderItems}
               bind:value={runtime.default_provider}
-              error={runtimeFieldError('default_provider')}
+              error={fieldErrors['runtime.default_provider']}
             />
             <SelectField
               label="Internal default provider"
               items={llmProviderItems}
               bind:value={runtime.internal_default_provider}
-              error={runtimeFieldError('internal_default_provider')}
+              error={fieldErrors['runtime.internal_default_provider']}
             />
-            <TextInputField label="Conversation timeout (s)" bind:value={runtime.conversation_timeout_seconds} type="number" fieldClass="compact-field" min="0" error={runtimeFieldError('conversation_timeout_seconds')} />
-            <TextInputField label="Provider timeout (s)" bind:value={runtime.provider_timeout_seconds} type="number" fieldClass="compact-field" min="0" error={runtimeFieldError('provider_timeout_seconds')} />
-            <TextInputField label="Message threshold" bind:value={runtime.message_threshold} type="number" fieldClass="compact-field" min="0" error={runtimeFieldError('message_threshold')} />
-            <TextInputField label="Token threshold" bind:value={runtime.token_threshold} type="number" fieldClass="compact-field" min="0" error={runtimeFieldError('token_threshold')} />
+            <TextInputField label="Conversation timeout (s)" bind:value={runtime.conversation_timeout_seconds} type="number" fieldClass="compact-field" min="0" error={fieldErrors['runtime.conversation_timeout_seconds']} />
+            <TextInputField label="Provider timeout (s)" bind:value={runtime.provider_timeout_seconds} type="number" fieldClass="compact-field" min="0" error={fieldErrors['runtime.provider_timeout_seconds']} />
+            <TextInputField label="Message threshold" bind:value={runtime.message_threshold} type="number" fieldClass="compact-field" min="0" error={fieldErrors['runtime.message_threshold']} />
+            <TextInputField label="Token threshold" bind:value={runtime.token_threshold} type="number" fieldClass="compact-field" min="0" error={fieldErrors['runtime.token_threshold']} />
           </div>
         </SettingsSection>
         <SettingsSection id="system-recall" title="Recall">
 <div class="form-grid two-up mobile-pairs">
             <SelectField label="Vector store backend" items={vectorStoreItems} bind:value={runtime.vector_store_backend} />
-            <TextInputField label="Max context tokens" bind:value={runtime.max_context_tokens} type="number" fieldClass="compact-field" min="0" error={runtimeFieldError('max_context_tokens')} />
-            <TextInputField label="Max injection tokens" bind:value={runtime.max_injection_tokens} type="number" fieldClass="compact-field" min="0" error={runtimeFieldError('max_injection_tokens')} />
-            <TextInputField label="Cache TTL (s)" bind:value={runtime.cache_ttl_seconds} type="number" fieldClass="compact-field" min="0" error={runtimeFieldError('cache_ttl_seconds')} />
+            <TextInputField label="Max context tokens" bind:value={runtime.max_context_tokens} type="number" fieldClass="compact-field" min="0" error={fieldErrors['runtime.max_context_tokens']} />
+            <TextInputField label="Max injection tokens" bind:value={runtime.max_injection_tokens} type="number" fieldClass="compact-field" min="0" error={fieldErrors['runtime.max_injection_tokens']} />
+            <TextInputField label="Cache TTL (s)" bind:value={runtime.cache_ttl_seconds} type="number" fieldClass="compact-field" min="0" error={fieldErrors['runtime.cache_ttl_seconds']} />
           </div>
         </SettingsSection>
         <SettingsSection id="system-rerank" title="Rerank">
@@ -896,7 +884,7 @@
               {localRerank}
               providerLabel={twoStageRerank ? 'Stage-1 rerank provider' : 'Rerank provider'}
               modelLabel={twoStageRerank ? 'Stage-1 rerank model' : 'Rerank model'}
-              error={runtimeFieldError('rerank_model')}
+              error={fieldErrors['runtime.rerank_model']}
             />
             <SwitchField
               label="Two-stage cascade rerank"
@@ -913,7 +901,7 @@
                 modelLabel="Stage-2 rerank model"
                 allowDisable={false}
                 showLocalStatus={false}
-                error={runtimeFieldError('rerank_stage2_model')}
+                error={fieldErrors['runtime.rerank_stage2_model']}
               />
               <TextInputField
                 label="Cascade top K"
@@ -923,25 +911,25 @@
                 fieldClass="compact-field"
                 min="1"
                 max="200"
-                error={runtimeFieldError('rerank_cascade_top_k')}
+                error={fieldErrors['runtime.rerank_cascade_top_k']}
               />
             {/if}
-            <TextInputField label="Candidate multiplier" bind:value={runtime.rerank_candidate_multiplier} type="number" fieldClass="compact-field" min="1" max="16" error={runtimeFieldError('rerank_candidate_multiplier')} />
-            <TextInputField label="Min rerank candidates" bind:value={runtime.rerank_min_candidates} type="number" fieldClass="compact-field" min="1" error={runtimeFieldError('rerank_min_candidates')} />
-            <TextInputField label="Max rerank candidates" bind:value={runtime.rerank_max_candidates} type="number" fieldClass="compact-field" min="1" error={runtimeFieldError('rerank_max_candidates')} />
+            <TextInputField label="Candidate multiplier" bind:value={runtime.rerank_candidate_multiplier} type="number" fieldClass="compact-field" min="1" max="16" error={fieldErrors['runtime.rerank_candidate_multiplier']} />
+            <TextInputField label="Min rerank candidates" bind:value={runtime.rerank_min_candidates} type="number" fieldClass="compact-field" min="1" max="200" error={fieldErrors['runtime.rerank_min_candidates']} />
+            <TextInputField label="Max rerank candidates" bind:value={runtime.rerank_max_candidates} type="number" fieldClass="compact-field" min="1" max="200" error={fieldErrors['runtime.rerank_max_candidates']} />
           </div>
         </SettingsSection>
         <SettingsSection id="system-relations" title="Relations">
 <div class="form-grid two-up mobile-pairs">
-            <TextInputField label="Relation max hops" bind:value={runtime.memory_relation_max_hops} type="number" fieldClass="compact-field" min="1" max="4" error={runtimeFieldError('memory_relation_max_hops')} />
-            <TextInputField label="Hop decay lambda" bind:value={runtime.memory_relation_hop_decay_lambda} type="number" fieldClass="compact-field" min="0" max="2" step="0.05" error={runtimeFieldError('memory_relation_hop_decay_lambda')} />
-            <TextInputField label="Hop decay exponent" bind:value={runtime.memory_relation_hop_decay_exponent} type="number" fieldClass="compact-field" min="0.5" max="3" step="0.05" error={runtimeFieldError('memory_relation_hop_decay_exponent')} />
+            <TextInputField label="Relation max hops" bind:value={runtime.memory_relation_max_hops} type="number" fieldClass="compact-field" min="1" max="4" error={fieldErrors['runtime.memory_relation_max_hops']} />
+            <TextInputField label="Hop decay lambda" bind:value={runtime.memory_relation_hop_decay_lambda} type="number" fieldClass="compact-field" min="0" max="2" step="0.05" error={fieldErrors['runtime.memory_relation_hop_decay_lambda']} />
+            <TextInputField label="Hop decay exponent" bind:value={runtime.memory_relation_hop_decay_exponent} type="number" fieldClass="compact-field" min="0.5" max="3" step="0.05" error={fieldErrors['runtime.memory_relation_hop_decay_exponent']} />
           </div>
         </SettingsSection>
         <SettingsSection id="system-web" title="Web">
 <div class="form-grid two-up mobile-pairs">
-          <TextInputField label="Rate limit RPS" bind:value={runtime.rate_limit_rps} type="number" fieldClass="compact-field" min="0" error={runtimeFieldError('rate_limit_rps')} />
-          <TextInputField label="Rate limit burst" bind:value={runtime.rate_limit_burst} type="number" fieldClass="compact-field" min="0" error={runtimeFieldError('rate_limit_burst')} />
+          <TextInputField label="Rate limit RPS" bind:value={runtime.rate_limit_rps} type="number" fieldClass="compact-field" min="0" error={fieldErrors['runtime.rate_limit_rps']} />
+          <TextInputField label="Rate limit burst" bind:value={runtime.rate_limit_burst} type="number" fieldClass="compact-field" min="0" error={fieldErrors['runtime.rate_limit_burst']} />
           <SwitchField
             label="Cross-site admin cookie"
             bind:checked={runtime.session_cookie_cross_site}
@@ -951,7 +939,7 @@
             bind:value={corsAllowedOriginsText}
             rows={4}
             placeholder="Leave empty to reflect any incoming Origin&#10;https://manager.example.com"
-            error={runtimeFieldError('cors_allowed_origins')}
+            error={fieldErrors['runtime.cors_allowed_origins']}
             fieldClass="field-span-2"
           />
         </div>
@@ -965,9 +953,9 @@
               label="Blob storage backend"
               items={storageBackendItems}
               bind:value={runtime.multimodal_storage_backend}
-              error={runtimeFieldError('multimodal_storage_backend')}
+              error={fieldErrors['runtime.multimodal_storage_backend']}
             />
-            <TextInputField label="Local blob root" bind:value={runtime.multimodal_storage_local_root} error={runtimeFieldError('multimodal_storage_local_root')} />
+            <TextInputField label="Local blob root" bind:value={runtime.multimodal_storage_local_root} error={fieldErrors['runtime.multimodal_storage_local_root']} />
             <TextInputField label="Remote bucket" bind:value={runtime.multimodal_storage_bucket} placeholder="memstation-assets" />
           </div>
         </div>
@@ -985,7 +973,7 @@
         <div class="system-subsection">
           <span class="sidebar-label">Policies</span>
           <div class="form-grid two-up mobile-pairs">
-            <TextInputField label="Max asset bytes" bind:value={runtime.multimodal_max_asset_bytes} type="number" fieldClass="compact-field" min="0" error={runtimeFieldError('multimodal_max_asset_bytes')} />
+            <TextInputField label="Max asset bytes" bind:value={runtime.multimodal_max_asset_bytes} type="number" fieldClass="compact-field" min="0" error={fieldErrors['runtime.multimodal_max_asset_bytes']} />
             <SwitchField label="Audio transcription" bind:checked={runtime.multimodal_audio_transcription_enabled} />
             <SwitchField label="Video frame sampling" bind:checked={runtime.multimodal_video_frame_sampling_enabled} />
             <TextareaField
@@ -993,7 +981,7 @@
               bind:value={allowedMimeTypesText}
               rows={4}
               placeholder="image/png&#10;application/pdf&#10;audio/mpeg"
-              error={runtimeFieldError('multimodal_allowed_mime_types')}
+              error={fieldErrors['runtime.multimodal_allowed_mime_types']}
               fieldClass="field-span-2"
             />
           </div>
@@ -1014,7 +1002,7 @@
           label="Connection URI"
           bind:value={databaseInput}
           placeholder="postgres://user:password@127.0.0.1:5432/memstation?sslmode=disable"
-          error={databaseFieldError('url')}
+          error={fieldErrors['database.url']}
         />
         <div class="inline-group" style="justify-content: flex-end;">
           <Button
