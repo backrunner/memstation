@@ -1575,7 +1575,7 @@
     {
       "case_id": "retrieval.generation_active_scope",
       "user_id": "user-alpha",
-      "generation_id": "gen:current:user-alpha",
+      "generation_id": "gen-personal-985fe0bd5f5dcf6adb6a76c4fe00b683d87a685f4d5cca4a7170a1c5b01793ab-v1",
       "query": "Rollout owner for the release",
       "top_n": 5,
       "positives": [

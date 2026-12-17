@@ -6,6 +6,10 @@ Datasets
 - `testdata/repo_native_golden.json`: small repo-distributed golden dataset used by local smoke runs.
   It now includes multimodal text-proxy fixtures for image OCR/caption, PDF parsing, audio transcription, and tool-output-derived evidence metadata.
   It also includes generic agent-memory retrieval cases for `event`, `task`, `procedure`, `artifact`, `entity`, and `agent_action`.
+  Generation-scoped cases must retrieve their positives without exposing the other generation.
+  A document with no generation uses the initial generation of the user's personal workspace.
+  Unversioned Key Memory remains visible across generations. An explicit query generation
+  is used verbatim. Check the dataset digest before comparing smoke results.
 - `testdata/locomo_fixture.json`: tiny LOCOMO-shaped adapter fixture used only for parser smoke.
 - `testdata/longmemeval_fixture.json`: tiny LongMemEval-shaped adapter fixture used only for parser smoke.
 - [Lexical isolation cases](testdata/lexical_scope.json) require the same public top hit, term count and score before and after adding private matches. Check literal queries, partial words and unit alternatives in memory and on PostgreSQL. Granting the partition makes the additional hits searchable. Invalidating the sources must restore the original results even while the old postings exist.

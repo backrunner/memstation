@@ -1424,15 +1424,19 @@ pub struct DatasetDocument {
 }
 
 impl DatasetDocument {
-    fn to_domain(&self, reference_time: DateTime<Utc>) -> MemoryDocument {
-        let ws = personal_workspace_id(&self.user_id);
-        let gen_id = if !self.generation_id.trim().is_empty() {
+    fn generation_for(&self, workspace_id: &str) -> String {
+        if !self.generation_id.trim().is_empty() {
             self.generation_id.clone()
         } else if self.memory_type != MemoryType::KeyMemory {
-            MemoryGenerationService::current_generation_id(&ws)
+            MemoryGenerationService::current_generation_id(workspace_id)
         } else {
             String::new()
-        };
+        }
+    }
+
+    fn to_domain(&self, reference_time: DateTime<Utc>) -> MemoryDocument {
+        let ws = personal_workspace_id(&self.user_id);
+        let gen_id = self.generation_for(&ws);
         let created = self.created_at.unwrap_or(reference_time);
         let updated = self.updated_at.unwrap_or(created);
         let valid_from = self
@@ -1652,7 +1656,7 @@ impl BenchmarkDataset {
         if self.queries.is_empty() {
             bail!("dataset {:?} must contain at least one query", self.name);
         }
-        let mut doc_users: HashMap<&str, &str> = HashMap::with_capacity(self.documents.len());
+        let mut docs_by_id = HashMap::with_capacity(self.documents.len());
         let mut node_users: HashMap<&str, &str> = HashMap::with_capacity(self.documents.len());
         for doc in &self.documents {
             if doc.id.trim().is_empty() {
@@ -1679,7 +1683,7 @@ impl BenchmarkDataset {
                     doc.id
                 );
             }
-            if doc_users.insert(&doc.id, &doc.user_id).is_some() {
+            if docs_by_id.insert(doc.id.as_str(), doc).is_some() {
                 bail!(
                     "dataset {:?} document id {:?} is duplicated",
                     self.name,
@@ -1765,7 +1769,7 @@ impl BenchmarkDataset {
                         id
                     );
                 }
-                let Some(&owner) = doc_users.get(id.as_str()) else {
+                let Some(doc) = docs_by_id.get(id.as_str()) else {
                     bail!(
                         "dataset {:?} query {:?} references unknown positive {:?}",
                         self.name,
@@ -1773,7 +1777,7 @@ impl BenchmarkDataset {
                         id
                     );
                 };
-                if owner != q.user_id {
+                if doc.user_id != q.user_id {
                     bail!(
                         "dataset {:?} query {:?} positive {:?} belongs to another user",
                         self.name,
@@ -1781,9 +1785,24 @@ impl BenchmarkDataset {
                         id
                     );
                 }
+                // Validate the declared scope before indexing. Negative controls
+                // may deliberately belong to a different generation.
+                if !q.generation_id.trim().is_empty() {
+                    let generation = doc.generation_for(&personal_workspace_id(&doc.user_id));
+                    if generation != q.generation_id
+                        && !(generation.is_empty() && doc.memory_type == MemoryType::KeyMemory)
+                    {
+                        bail!(
+                            "dataset {:?} query {:?} positive {:?} is outside its generation",
+                            self.name,
+                            q.case_id,
+                            id
+                        );
+                    }
+                }
             }
             for (id, &rel) in &q.graded_relevance {
-                if !doc_users.contains_key(id.as_str()) || !rel.is_finite() || rel < 0.0 {
+                if !docs_by_id.contains_key(id.as_str()) || !rel.is_finite() || rel < 0.0 {
                     bail!(
                         "dataset {:?} query {:?} has invalid graded relevance for {:?}",
                         self.name,
@@ -1809,7 +1828,7 @@ impl BenchmarkDataset {
                         id
                     );
                 }
-                if !doc_users.contains_key(id.as_str()) {
+                if !docs_by_id.contains_key(id.as_str()) {
                     bail!(
                         "dataset {:?} query {:?} references unknown negative {:?}",
                         self.name,
@@ -1823,7 +1842,7 @@ impl BenchmarkDataset {
                 .iter()
                 .chain(q.relation_positive_ids.iter())
             {
-                if !doc_users.contains_key(id.as_str()) {
+                if !docs_by_id.contains_key(id.as_str()) {
                     bail!(
                         "dataset {:?} query {:?} references unknown document {:?}",
                         self.name,
@@ -9060,6 +9079,32 @@ mod tests {
         std::env::temp_dir().join(format!("memstation-eval-runner-{label}-{}", Uuid::new_v4()))
     }
 
+    #[test]
+    fn scoped_positives_must_be_reachable_in_the_requested_generation() {
+        let mut data: BenchmarkDataset = serde_json::from_value(json!({
+            "name":"scoped",
+            "documents":[{"id":"item","node_id":"node","type":"summary","user_id":"owner","content":"Book club"}],
+            "queries":[{"case_id":"lookup","user_id":"owner","query":"book","positives":["item"]}]
+        })).unwrap();
+        let workspace = personal_workspace_id("owner");
+        data.queries[0].generation_id = MemoryGenerationService::current_generation_id(&workspace);
+        data.validate().unwrap();
+        data.queries[0].generation_id = "separate".into();
+        assert!(
+            data.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("generation")
+        );
+        data.documents[0].generation_id = "separate".into();
+        data.validate().unwrap();
+        data.documents[0].memory_type = MemoryType::KeyMemory;
+        data.documents[0].generation_id = "different".into();
+        assert!(data.validate().is_err());
+        data.documents[0].generation_id.clear();
+        data.validate().unwrap();
+    }
+
     #[tokio::test]
     async fn eval_run_repo_native_golden_enforces_smoke_and_perf() {
         let out = temp_out("repo-native");
@@ -9088,6 +9133,24 @@ mod tests {
             .expect("repo_native_golden smoke expectations must pass");
         assert_eq!(report.dataset, "repo-native-golden");
         assert_eq!(report.variants.len(), 4);
+        let scoped = report
+            .variants
+            .iter()
+            .find(|v| matches!(v.variant, SearchVariant::Full))
+            .unwrap()
+            .cases
+            .iter()
+            .filter(|case| !case.generation_id.is_empty())
+            .collect::<Vec<_>>();
+        assert!(scoped.len() >= 2);
+        for case in scoped {
+            assert!(
+                case.metrics.missing_positive_ids.is_empty(),
+                "{}",
+                case.case_id
+            );
+            assert!(!case.metrics.negative_leak && !case.metrics.wrong_user_leak);
+        }
         assert!(report.performance.is_some());
         assert!(out.join("summary.json").exists());
         assert!(out.join("aggregate.json").exists());
