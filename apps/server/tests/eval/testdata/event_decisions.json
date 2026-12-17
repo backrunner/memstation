@@ -1,0 +1,10 @@
+[
+  [{"total":"58","state":"add"},        {"total":"18","state":"other_actor"}],
+  [{"total":"2","state":"add"},         {"total":"1","state":"cancelled"}],
+  [{"total":"37","link":"same"},       {"total":"74","state":"add"}],
+  [{"total":"6","state":"add"},         {"total":"4","state":"outside"}],
+  [{"total":"3","link":"replaces"},    {"total":"5","state":"add"}],
+  [{"total":"3","state":"add"},         {"total":"2","state":"maybe","inclusive":"3"}],
+  [{"total":"86","state":"planned"},    {"total":"74","state":"refund"}],
+  [{"total":"5","state":"add"},         {"total":"3","state":"other_unit"}]
+]

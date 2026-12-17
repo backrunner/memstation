@@ -1,0 +1,31 @@
+{
+  "unit": "USD",
+  "events": [
+    {
+      "who": "I",
+      "what": "bought reed pens",
+      "when": "?",
+      "state": "add",
+      "qty": "18.30",
+      "source": "C1",
+      "quote": "I paid 18.30 USD for reed pens."
+    },
+    {
+      "who": "shop",
+      "what": "refunded pens",
+      "when": "?",
+      "state": "refund",
+      "qty": "2.05",
+      "source": "C2",
+      "quote": "The shop refunded 2.05 USD for the reed pens.",
+      "links": [
+        {
+          "relation": "same",
+          "source": "C2",
+          "quote": "That 2.05 USD credit was the same refund."
+        }
+      ]
+    }
+  ],
+  "note": "The refund was already issued."
+}

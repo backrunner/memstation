@@ -1,0 +1,10 @@
+[
+  [{"total":"3","state":"add"},       {"total":"2","state":"outside"}],
+  [{"total":"122","state":"add"},     {"total":"62","state":"add"}],
+  [{"total":"1","state":"cancelled"}, {"total":"2","state":"add"}],
+  [{"total":"55.75","state":"planned"},{"total":"51.5","state":"refund"}],
+  [{"total":"2","state":"maybe","inclusive":"3"},{"total":"3","state":"add"}],
+  [{"total":"83","link":"part"},      {"total":"104","state":"add"}],
+  [{"total":"2","state":"add"},       {"total":"1.25","state":"outside"}],
+  [{"total":"75","link":"same"},      {"total":"150","state":"add"}]
+]

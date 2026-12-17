@@ -74,6 +74,17 @@ each comparison.
   Keep conflicts visible. A record of a cancellation, a possible refund or
   an inconsistent date can change the answer. These checks measure what
   reaches the reader. They do not grade the answer.
+- **Event decisions.** Pair each history above with its [offline checks](testdata/event_decisions.json)
+  in file order. Keep the checks out of every model input. For each pair, verify
+  the change of actor, status, identity, window, correction, conflicting date,
+  refund or unit. Check both the event decision and the computed amount, including
+  the conditional result when the dates disagree. Repeat with reversed display
+  order. A matching amount alone cannot establish that the right events were used.
+  Check [additional histories](testdata/event_eligibility.json) and their
+  [separate key](testdata/event_eligibility_checks.json) for a distinct handoff,
+  a pending credit, a partially overlapping month, an included subtotal and a
+  unit conversion. The question time for both suites is 2026-03-16T08:00:00+08:00.
+  Keep the two suites separate when comparing iterations.
 - **Reader.** When only guidance changes, freeze the full selected records, source
   mapping and input budget. Compare bytes outside the guidance slot and
   fingerprint both final prompts. Report coverage, answer quality, execution
@@ -153,6 +164,22 @@ temporary client keys on completion, and write private reports under `.artifacts
 They do not reset databases or Redis. Keep credentials in environment variables and
 keep external benchmark data and raw reports outside Git. Relative output paths are
 resolved from `apps/server`; prefer an absolute output directory.
+
+## Source-bound event reading
+
+`memstation eval event-read` prepares a single model call or checks its
+response offline. It never contacts a provider or writes memory. See the
+[input, response and audit contract](EVENT-READER.md). Keep each source
+map and raw response in a private evaluation directory. The model receives
+only the prepared messages, with the same selected evidence and user text
+as the plain reader.
+
+Run the source and arithmetic checks from the repository root.
+
+```sh
+cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-service --test event_decisions
+cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-cli event_read
+```
 
 ## Daily-chat multilingual suite
 

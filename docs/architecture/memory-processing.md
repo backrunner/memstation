@@ -409,6 +409,26 @@ gateway does not generate transactions or infer that every mention is a new
 event. New advice can draw on recorded preferences without claiming a prior
 recommendation.
 
+### Checking a cross-session calculation
+
+The [offline event reader](../../apps/server/tests/eval/README.md#source-bound-event-reading)
+uses the gateway's question classification and reporting calendar. Its
+caller supplies an already authorized, immutable context and the user-turn
+spans from that rendering. An embedded role name or conversation label
+inside a message cannot add a source. Report times stay attached to the
+original turns. The model supplies event dates independently.
+
+The model decides who acted, what happened, which reports describe one
+event, which quantities share a unit and which cases remain uncertain.
+Rust checks quoted spans and correction order, compares reported intervals
+with the question window, then calculates the selected amounts. A valid
+quote establishes its location. It cannot establish a person's involvement,
+prove that two accounts describe different events or detect every omission.
+
+These decisions belong to a single evaluation request. They never become
+stored facts, affect retrieval, grant access or change the gateway's client
+protocol.
+
 ## Local encoder service
 
 The pure-Rust `memstation-extractor` crate (running in-process or standalone via `memstation extractor`) implements the version-1 authenticated

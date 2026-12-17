@@ -5,6 +5,7 @@ mod admission;
 mod aggregate;
 mod calendar;
 pub mod engine;
+pub mod events;
 pub mod evidence;
 pub mod graph;
 mod measurements;

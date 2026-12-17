@@ -104,6 +104,10 @@ The [LongMemEval preflight and guard](apps/server/tests/eval/EXTERNAL-MEMORY.md#
 estimate how many misses an input edit could address before a model run, then
 compare visible evidence with every annotated message and isolate score changes
 on identical inputs.
+The [event reader](apps/server/tests/eval/README.md#source-bound-event-reading)
+checks a single model response against frozen user turns and calculates
+subtotals for eligible events. It runs under `eval`. Normal chat responses,
+tool calls and streams keep their provider format.
 
 ## Quick start
 

@@ -28,7 +28,7 @@ static PERIOD: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-fn quantity(amount: &str) -> Option<u32> {
+pub(super) fn quantity(amount: &str) -> Option<u32> {
     // Match the entire numeral, so an unsupported quantity never turns
     // into a match on just its last digit.
     if let Some((tens, ones)) = amount.split_once('十') {

@@ -1,0 +1,66 @@
+[
+  {
+    "query": "How many parcels did I pick up last month?",
+    "first": "I collected two parcels from the depot on February 9.",
+    "alternatives": [
+      "They handed me my next parcel over the counter on February 28.",
+      "The next parcel got to the depot on February 28. I picked it up on March 1."
+    ]
+  },
+  {
+    "query": "How much did I personally pay for canoe trips?",
+    "first": "I paid $32 for a canoe trip.",
+    "alternatives": [
+      "The next canoe trip cost our group $90. I paid the entire bill from my own account.",
+      "The next canoe trip cost our group $90. My share of that was $30, which I paid."
+    ]
+  },
+  {
+    "query": "我这个月参加了几次读书会？",
+    "first": "三月三号我参加了一次读书会。",
+    "alternatives": [
+      "三月八号的读书会我报了名，后来取消了，没去成。",
+      "三月八号的读书会改到了三月十号，我那天参加了。"
+    ]
+  },
+  {
+    "query": "How much did I spend on canvas after refunds?",
+    "first": "I paid $55.75 for canvas.",
+    "alternatives": [
+      "I filed for a $4.25 refund on the canvas. It is still pending.",
+      "I received a $4.25 refund on the canvas. My balance reflects the credit."
+    ]
+  },
+  {
+    "query": "How many library shifts did I work in the past month?",
+    "first": "I worked two library shifts on March 4.",
+    "alternatives": [
+      "I also worked one library shift in February. I don't remember which day.",
+      "I also worked one library shift on February 23."
+    ]
+  },
+  {
+    "query": "How much did I spend on art supplies?",
+    "first": "I spent $21 on paint.",
+    "alternatives": [
+      "My final art supplies bill was $83, including that paint.",
+      "I also spent $83 on other art supplies. The paint was on another receipt."
+    ]
+  },
+  {
+    "query": "How many hours did I work in the studio?",
+    "first": "I worked 1.25 hours in the studio on Friday.",
+    "alternatives": [
+      "I spent another 45 minutes working in the studio on Saturday.",
+      "I biked 45 minutes to the studio on Saturday. It was closed, so I did no work there."
+    ]
+  },
+  {
+    "query": "我在模型制作的材料上总共用了多少钱？",
+    "first": "模型制作的木板我付了 75 元。",
+    "alternatives": [
+      "补记一下，上次模型制作的木板就是那笔 75 元。",
+      "我还给另一个模型项目买了 75 元的木板，和上次是两单。"
+    ]
+  }
+]

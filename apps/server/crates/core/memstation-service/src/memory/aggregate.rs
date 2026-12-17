@@ -10,8 +10,9 @@ use regex::Regex;
 use super::calendar::{Window, reporting_window};
 use super::evidence::MEMORY_READING_GUIDANCE;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Operation {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
     Count,
     Sum,
     Compare,
@@ -168,7 +169,7 @@ pub(super) fn duration_subject(subject: &str) -> Option<String> {
     Some(topic(&DURATION.replace_all(subject, " ")))
 }
 
-fn operation(query: &str) -> Option<Operation> {
+pub(super) fn operation(query: &str) -> Option<Operation> {
     if ADVICE.is_match(query) || SNAPSHOT.is_match(query) || inventory(query) {
         return None;
     }

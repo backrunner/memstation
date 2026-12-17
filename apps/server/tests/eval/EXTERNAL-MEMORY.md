@@ -58,6 +58,16 @@ The summary command `cargo run --release -p memstation-cli --bin memstation -- e
 
 ## Check paired LongMemEval results
 
+For an [event reader](README.md#source-bound-event-reading) experiment,
+freeze the plain reader, the event instructions, the executable and the
+authorized source map before generation. Keep the user message and evidence
+identical. Record the new answer protocol and compare a separate plain-text
+arm with the same event policy. Charge the model's entire response even if
+validation fails. Send only the rendered answer to the unchanged judge.
+An invalid reading stays in the denominator as an execution error. Never
+issue a replacement call or judge an edited answer. Report prompt-sensitive
+changes and unchanged-input flips separately.
+
 Use `memstation eval longmemeval-guard` for an offline development comparison of text answers on at least 200 questions, balanced across the seven LongMemEval strata. Keep a previously strong anchor and the current code, each with a same-code repeat. Freeze the cohort, code, prompts, input modality, model digests, judge, budgets and controls before scoring the candidate. Keep the plan hash separately.
 
 For input edits with the same reader, model settings and judge, run an optional offline check after freezing the plan and before sending candidate requests.

@@ -1,0 +1,31 @@
+{
+  "question": "How much did I spend on reed pens after refunds?",
+  "date": "2026-03-16T08:00:00+08:00",
+  "context": "[2026-03-10T12:05:00+08:00] Tue C1\n1 user: I paid 18.30 USD for reed pens.\n\n[2026-03-14T18:20:00+08:00] Sat C2\n1 user: The shop refunded 2.05 USD for the reed pens.\n2 user: That 2.05 USD credit was the same refund.",
+  "sources": [
+    {
+      "source": "C1",
+      "position": 1,
+      "role": "user",
+      "at": "2026-03-10T12:05:00+08:00",
+      "start": 43,
+      "end": 74
+    },
+    {
+      "source": "C2",
+      "position": 1,
+      "role": "user",
+      "at": "2026-03-14T18:20:00+08:00",
+      "start": 119,
+      "end": 164
+    },
+    {
+      "source": "C2",
+      "position": 2,
+      "role": "user",
+      "at": "2026-03-14T18:20:00+08:00",
+      "start": 173,
+      "end": 214
+    }
+  ]
+}
