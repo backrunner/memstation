@@ -6,6 +6,8 @@ MemStation retains PostgreSQL, `MemoryNode`, `MemoryRelation` and the `VectorSto
 
 Online retrieval defaults to two hops, 24 edges per node, 256 total edges, 128 candidate nodes and a 150 ms graph-fetch budget. The SQL repository applies directional adjacency limits before returning rows. Direct seeds are sorted and capped by the node budget first; the same budget then separately limits the neighbours expansion may add, so a full seed set cannot block expansion. A graph timeout retains direct retrieval and marks returned records with `metadata.graph_timeout`; parent request cancellation still cancels the request.
 
+The workspace search has no private partition grant. Before applying edge limits, both stores check that the source and destination are readable in the requested workspace and generation. An unversioned Key Memory can participate across generations. A private or invalidated endpoint cannot act as a bridge, appear in a related record or consume a slot. The same scope applies to conversation companions before reranking. Before returning results, the service checks the live visibility of every node on a winning path, including intermediates outside the final result set. Stored metadata cannot supply a recall path.
+
 Deployment settings (prefix `MEMSTATION_MEMORY_RELATION_`):
 
 | Suffix | Default | Maximum |
@@ -18,6 +20,8 @@ Deployment settings (prefix `MEMSTATION_MEMORY_RELATION_`):
 Invalid or nonpositive budgets fall back to safe defaults. Existing hop configuration remains available. The time budget covers graph fetching and traversal, not the embedding provider or the complete request.
 
 Search accepts `relation_mode`: `neighborhood` (default), `evidence`, `dependencies`, `dependents`, `conflicts`, or `entity_mentions`. Dependency and causal relations preserve their direction. Conflict mode can recall contradictory evidence; ordinary neighborhood expansion does not promote contradictions, replacements or superseded facts. Edge confidence and a bounded-neighborhood degree penalty affect graph contribution. The strongest path wins, preventing repeated derivations from accumulating artificial corroboration. `metadata.recall_path` exposes the seed, traversed nodes, relation IDs/types and contribution. Ranking continues through the existing importance and time-decay scorer.
+
+A path competes at its full contribution against the direct match and entity signal. Increasing a direct match cannot weaken the same path. A hop propagates its starting scores and provenance together. If a path improves another seed, only the following hop can propagate that improvement. A genuine reranker score, including zero, still controls final relevance when available.
 
 ## Historical facts
 

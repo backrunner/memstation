@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::memorygen::MemoryGenerationService;
 use crate::ports::RecallWatermarkReader;
 
-use super::engine::{DebugSearchResult, MemoryEngine};
+use super::engine::{DebugSearchResult, MemoryEngine, in_workspace_scope};
 use super::scoring::SearchVariant;
 
 const KEY_MEMORY_CACHE_PREFIX: &str = "keymem:";
@@ -93,10 +93,7 @@ impl MemoryService {
         let (search_res, wm_res) = tokio::join!(self.engine.search(input.clone()), wm_fut);
         let mut result = search_res?;
         let returned_count = result.memories.len() as i32;
-        let historical = input.as_of.is_some() || input.known_at.is_some();
-
-        self.filter_live_search(&input.user_id, &mut result, historical)
-            .await?;
+        self.filter_live_search(&input, &mut result).await?;
 
         let query_id = if !input.query_id.trim().is_empty() {
             input.query_id.clone()
@@ -158,38 +155,36 @@ impl MemoryService {
             .engine
             .search_with_variant(input.clone(), variant)
             .await?;
-        let historical = input.as_of.is_some() || input.known_at.is_some();
-        self.filter_live_search(&input.user_id, &mut debug.result, historical)
-            .await?;
+        self.filter_live_search(&input, &mut debug.result).await?;
         Ok(debug)
     }
 
     async fn filter_live_search(
         &self,
-        user_id: &str,
+        input: &SearchInput,
         result: &mut SearchResult,
-        historical: bool,
     ) -> DomainResult<()> {
         if result.memories.is_empty() {
             return Ok(());
         }
 
+        let historical = input.as_of.is_some() || input.known_at.is_some();
+        let workspace = effective_ws(&input.user_id, &input.workspace_id);
         let mut ids_by_gen: HashMap<String, HashSet<String>> = HashMap::new();
         for doc in &result.memories {
+            let ids = ids_by_gen.entry(doc.generation_id.clone()).or_default();
             if !doc.node_id.is_empty() {
-                ids_by_gen
-                    .entry(doc.generation_id.clone())
-                    .or_default()
-                    .insert(doc.node_id.clone());
+                ids.insert(doc.node_id.clone());
             }
-            for rel in &doc.related {
-                if !rel.node_id.is_empty() {
-                    ids_by_gen
-                        .entry(doc.generation_id.clone())
-                        .or_default()
-                        .insert(rel.node_id.clone());
-                }
-            }
+            ids.extend(
+                doc.related
+                    .iter()
+                    .map(|r| &r.node_id)
+                    .filter(|id| !id.is_empty())
+                    .cloned(),
+            );
+            // A two-hop result can depend on sources absent from the final top-k.
+            ids.extend(recall_path_nodes(doc).map(str::to_owned));
         }
 
         let mut live: HashMap<String, MemoryDocument> = HashMap::new();
@@ -197,10 +192,12 @@ impl MemoryService {
             let ids: Vec<String> = id_set.into_iter().collect();
             let fetched = self
                 .repo
-                .list_documents_by_node_ids(user_id, &gen_id, &ids)
+                .list_documents_by_node_ids(&input.user_id, &gen_id, &ids)
                 .await?;
             for doc in fetched {
-                live.insert(doc.node_id.clone(), doc);
+                if in_workspace_scope(&doc, &input.user_id, &workspace) {
+                    live.insert(doc.node_id.clone(), doc);
+                }
             }
         }
 
@@ -209,6 +206,9 @@ impl MemoryService {
             let Some(current) = live.get(&doc.node_id) else {
                 continue;
             };
+            if recall_path_nodes(&doc).any(|id| !live.contains_key(id)) {
+                continue;
+            }
             // Current reads reject nodes whose body or revision mutated while reranking ran.
             if !historical && (doc.content != current.content || doc.revision != current.revision) {
                 continue;
@@ -518,6 +518,16 @@ impl MemoryService {
         }
         Ok(MemoryGenerationService::current_generation_id(&ws))
     }
+}
+
+fn recall_path_nodes(doc: &MemoryDocument) -> impl Iterator<Item = &str> {
+    doc.metadata
+        .get("recall_path")
+        .and_then(|path| path.get("node_ids"))
+        .and_then(|ids| ids.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str())
 }
 
 fn effective_ws(user_id: &str, workspace_id: &str) -> String {

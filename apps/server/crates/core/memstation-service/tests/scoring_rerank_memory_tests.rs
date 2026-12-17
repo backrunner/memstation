@@ -687,6 +687,270 @@ impl Embedder for StaticTestEmbedder {
     }
 }
 
+#[tokio::test]
+async fn graph_evidence_preserves_the_stronger_signal_when_a_neighbor_is_also_a_seed() {
+    #[derive(serde::Deserialize)]
+    struct Case {
+        visible_weight: f64,
+        expected_contribution: f64,
+        direct_scores: Vec<f32>,
+    }
+    let case: Case = serde_json::from_str(include_str!(
+        "../../../../tests/eval/testdata/graph_evidence.json"
+    ))
+    .unwrap();
+    let workspace = personal_workspace_id("observer");
+    let input = SearchInput {
+        workspace_id: workspace.clone(),
+        user_id: "observer".into(),
+        generation_id: "field".into(),
+        query: "azimuth".into(),
+        top_n: 5,
+        ..Default::default()
+    };
+    let store = Arc::new(InMemoryStore::new());
+    let vectors = Arc::new(InMemoryVectorStore::new());
+    let engine = MemoryEngine::new(
+        store.clone(),
+        Some(vectors.clone()),
+        Some(Arc::new(StaticTestEmbedder)),
+    );
+    for id in ["north", "south"] {
+        store
+            .store_document(MemoryDocument {
+                id: id.into(),
+                node_id: id.into(),
+                workspace_id: workspace.clone(),
+                user_id: input.user_id.clone(),
+                generation_id: input.generation_id.clone(),
+                memory_type: MemoryType::Fact,
+                content: format!("Report from {id}"),
+                importance: 1.0,
+                decay_factor: 1.0,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    store
+        .link_documents(MemoryRelation {
+            id: "field-report".into(),
+            user_id: input.user_id.clone(),
+            workspace_id: workspace.clone(),
+            generation_id: input.generation_id.clone(),
+            src_node_id: "north".into(),
+            dst_node_id: "south".into(),
+            relation_type: "derived_from".into(),
+            weight: case.visible_weight,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // The embedder returns [0, 1]. Vary only the cosine of the second document.
+    for direct in case.direct_scores {
+        for (id, cosine) in [("north", 1.0), ("south", direct)] {
+            vectors
+                .upsert_embedding(VectorUpsert {
+                    embedding_id: format!("vector-{id}"),
+                    workspace_id: workspace.clone(),
+                    user_id: input.user_id.clone(),
+                    generation_id: input.generation_id.clone(),
+                    node_id: id.into(),
+                    node_type: MemoryType::Fact,
+                    embedding_model: "test-embed".into(),
+                    embedding_version: 1,
+                    vector: vec![(1.0 - cosine * cosine).sqrt(), cosine],
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        let direct = f64::from(direct);
+        let control = engine
+            .search_with_variant(input.clone(), SearchVariant::FullNoRelations)
+            .await
+            .unwrap();
+        let control_score = control
+            .components
+            .get("south")
+            .map_or(0.0, |c| c.semantic_score);
+        assert!(
+            (control_score - direct).abs() < 1e-6,
+            "{control_score} != {direct}"
+        );
+        let full = engine
+            .search_with_variant(input.clone(), SearchVariant::Full)
+            .await
+            .unwrap();
+        let c = &full.components["south"];
+        let expected = case.expected_contribution.max(direct);
+        assert!(
+            (c.semantic_score - expected).abs() < 1e-6,
+            "{direct}: {c:?}"
+        );
+        let doc = full
+            .result
+            .memories
+            .iter()
+            .find(|doc| doc.id == "south")
+            .unwrap();
+        if direct < case.expected_contribution {
+            assert!((c.relation_expansion - case.expected_contribution).abs() < 1e-6);
+            let path = &doc.metadata["recall_path"];
+            assert_eq!(path["node_ids"], json!(["north", "south"]));
+            assert_eq!(path["contribution"], json!(c.relation_expansion));
+        } else {
+            assert_eq!(c.relation_expansion, 0.0);
+            assert!(!doc.metadata.contains_key("recall_path"));
+        }
+    }
+}
+
+#[test]
+fn graph_evidence_uses_the_exact_path_and_score_from_each_hop() {
+    use memstation_service::memory::expand_relation_paths;
+    let base = HashMap::from([("a".into(), 1.0), ("b".into(), 0.1)]);
+    let edges = [("a", "b"), ("b", "c")].map(|(src, dst)| MemoryRelation {
+        id: format!("{src}-{dst}"),
+        src_node_id: src.into(),
+        dst_node_id: dst.into(),
+        relation_type: "derived_from".into(),
+        weight: 1.0,
+        ..Default::default()
+    });
+    let mut cfg = RelationRecallConfig {
+        max_hops: 1,
+        ..Default::default()
+    };
+    let one = expand_relation_paths(&base, &edges, &cfg);
+    assert_eq!(one.paths["c"].node_ids, ["b", "c"]);
+    assert_eq!(one.paths["c"].relation_ids, ["b-c"]);
+    assert!((one.scores["c"] - 0.035).abs() < 1e-9);
+    assert_eq!(one.paths["b"].node_ids, ["a", "b"]);
+    assert!(!one.paths.contains_key("a"));
+
+    cfg.max_hops = 2;
+    let two = expand_relation_paths(&base, &edges, &cfg);
+    let path = &two.paths["c"];
+    assert_eq!(path.node_ids, ["a", "b", "c"]);
+    assert_eq!(path.relation_ids, ["a-b", "b-c"]);
+    assert!((path.contribution - 0.35 * 0.35 * cfg.hop_penalty(1)).abs() < 1e-9);
+    assert_eq!(two.scores["c"], path.contribution);
+    assert!(!two.paths.contains_key("a"));
+}
+
+#[tokio::test]
+async fn graph_evidence_rechecks_the_whole_path_after_reranking() {
+    struct RestrictSeed {
+        store: Arc<InMemoryStore>,
+        seed: MemoryDocument,
+    }
+
+    #[async_trait]
+    impl Reranker for RestrictSeed {
+        async fn rerank(&self, input: RerankInput) -> DomainResult<Vec<RerankResult>> {
+            let ids = input
+                .documents
+                .iter()
+                .map(|d| d.id.as_str())
+                .collect::<HashSet<_>>();
+            assert_eq!(ids, HashSet::from(["seed", "bridge", "leaf", "stable"]));
+            let mut seed = self.seed.clone();
+            seed.partition_id = "restricted".into();
+            self.store.store_document(seed).await?;
+            Ok(input
+                .documents
+                .iter()
+                .enumerate()
+                .map(|(index, d)| RerankResult {
+                    document_id: d.id.clone(),
+                    index,
+                    score: 0.9,
+                })
+                .collect())
+        }
+    }
+
+    let store = Arc::new(InMemoryStore::new());
+    let ws = personal_workspace_id("walker");
+    let fact = |id: &str, content: &str| MemoryDocument {
+        id: id.into(),
+        node_id: id.into(),
+        workspace_id: ws.clone(),
+        user_id: "walker".into(),
+        generation_id: "field".into(),
+        memory_type: MemoryType::Fact,
+        content: content.into(),
+        ..Default::default()
+    };
+    let mut seed = fact("seed", "azimuth");
+    seed.conversation_id = "survey".into();
+    let mut hidden = fact("hidden", "private notes");
+    hidden.conversation_id = "survey".into();
+    hidden.partition_id = "restricted".into();
+    let mut stable = fact("stable", "azimuth");
+    // Persisted metadata cannot assert a new path for a direct match.
+    stable
+        .metadata
+        .insert("recall_path".into(), json!({"node_ids":["hidden"]}));
+    for doc in [
+        seed.clone(),
+        hidden,
+        stable,
+        fact("bridge", "map"),
+        fact("leaf", "ridge"),
+    ] {
+        store.store_document(doc).await.unwrap();
+    }
+    for (src, dst) in [("seed", "stable"), ("seed", "bridge"), ("bridge", "leaf")] {
+        store
+            .link_documents(MemoryRelation {
+                user_id: "walker".into(),
+                workspace_id: ws.clone(),
+                generation_id: "field".into(),
+                src_node_id: src.into(),
+                dst_node_id: dst.into(),
+                relation_type: "derived_from".into(),
+                weight: 1.0,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    let engine = Arc::new(
+        MemoryEngine::new(store.clone(), None, None).with_reranker(Arc::new(RestrictSeed {
+            store: store.clone(),
+            seed,
+        })),
+    );
+    engine.set_rerank_config(RerankConfig {
+        model: "mlx:test-reranker".into(),
+        ..Default::default()
+    });
+    let result = MemoryService::new(engine, store)
+        .search(SearchInput {
+            user_id: "walker".into(),
+            workspace_id: ws,
+            generation_id: "field".into(),
+            query: "azimuth".into(),
+            include_conversation: true,
+            top_n: 5,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        result
+            .memories
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect::<Vec<_>>(),
+        ["stable"]
+    );
+    assert!(result.memories[0].related.is_empty());
+    assert!(!result.memories[0].metadata.contains_key("recall_path"));
+}
+
 struct StaticWatermarkReader;
 
 #[async_trait]

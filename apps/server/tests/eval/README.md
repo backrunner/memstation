@@ -12,6 +12,7 @@ Datasets
   is used verbatim. Check the dataset digest before comparing smoke results.
 - `testdata/locomo_fixture.json`: tiny LOCOMO-shaped adapter fixture used only for parser smoke.
 - `testdata/longmemeval_fixture.json`: tiny LongMemEval-shaped adapter fixture used only for parser smoke.
+- [Graph evidence cases](testdata/graph_evidence.json) check that a stronger private edge cannot displace a visible edge under a one-edge limit in either store. For a fixed visible path, increasing the direct signal must never lower relevance. Verify the winning contribution, the hop limit and the no-relations control independently.
 - [Lexical isolation cases](testdata/lexical_scope.json) require the same public top hit, term count and score before and after adding private matches. Check literal queries, partial words and unit alternatives in memory and on PostgreSQL. Granting the partition makes the additional hits searchable. Invalidating the sources must restore the original results even while the old postings exist.
 - [Aggregate evidence cases](testdata/aggregate_evidence.json) exercise English and Chinese payment questions, including omitted categories, quoted prices and ambiguous follow-ups. Each case specifies required and excluded zero-based turn positions for optional excerpts. Verify both the quoted text and selected source nodes. Repeated positions in one conversation cannot establish independent support for an omitted category.
 - [Event reconciliation cases](testdata/event_reconciliation.json) check the final gateway guidance for repeated events, quantities, contributions, group comparisons and reporting windows. The query date is March 1, 2024 at 00:10 UTC+13. Coexisting dates must not force an arbitrary cutoff. Counts of possessions use the general instructions. An ongoing activity in a verified opening can supply context without establishing a new transaction.
@@ -28,7 +29,8 @@ Run these checks from the repository root without a provider or external dataset
 ```sh
 cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-service --lib memory::
 cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-service --test injection_user_turns
-cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-store --test measurement_lookup
+cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-service --test scoring_rerank_memory_tests graph_evidence
+cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-store --test measurement_lookup --test graph_scope
 ```
 
 The [storage checks](../../../../docs/guides/ci.md#storage-contracts) also run

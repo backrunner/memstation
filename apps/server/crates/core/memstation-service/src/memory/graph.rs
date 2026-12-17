@@ -138,10 +138,11 @@ pub fn expand_relation_paths(
     let mut paths: HashMap<String, RecallPath> = HashMap::new();
     let mut graph: HashMap<String, Vec<&MemoryRelation>> = HashMap::new();
 
+    let mut frontier = HashMap::with_capacity(base.len());
     let mut max_seed = 0.0_f64;
     for (id, &v) in base {
         max_seed = max_seed.max(v);
-        paths.insert(
+        frontier.insert(
             id.clone(),
             RecallPath {
                 seed_node_id: id.clone(),
@@ -184,101 +185,83 @@ pub fn expand_relation_paths(
         }
     }
 
-    let mut frontier = base.clone();
-    let mut discovered = 0usize;
+    for edges in graph.values_mut() {
+        edges.sort_by(|a, b| {
+            let sa = a.weight * a.confidence();
+            let sb = b.weight * b.confidence();
+            sb.total_cmp(&sa).then_with(|| {
+                (&a.id, &a.src_node_id, &a.dst_node_id).cmp(&(
+                    &b.id,
+                    &b.src_node_id,
+                    &b.dst_node_id,
+                ))
+            })
+        });
+    }
 
+    let mut discovered = 0usize;
     for hop in 0..cfg.max_hops {
         if frontier.is_empty() {
             break;
         }
-        let mut next: HashMap<String, f64> = HashMap::new();
-        let mut ids: Vec<String> = frontier.keys().cloned().collect();
-        ids.sort_by(|a, b| {
-            let sa = frontier.get(a).copied().unwrap_or(0.0);
-            let sb = frontier.get(b).copied().unwrap_or(0.0);
-            sb.total_cmp(&sa).then_with(|| a.cmp(b))
+        // The score and its provenance travel together. A stronger path to an
+        // existing seed can only be propagated in the following hop.
+        let mut next = HashMap::new();
+        let mut current: Vec<_> = frontier.into_iter().collect();
+        current.sort_by(|(a, pa), (b, pb)| {
+            pb.contribution
+                .total_cmp(&pa.contribution)
+                .then_with(|| a.cmp(b))
         });
-
-        for id in ids {
-            let frontier_score = frontier.get(&id).copied().unwrap_or(0.0);
+        let hop_penalty = cfg.hop_penalty(hop);
+        for (id, path) in current {
             let Some(edges) = graph.get(&id) else {
                 continue;
             };
-            let mut sorted_edges = edges.clone();
-            sorted_edges.sort_by(|a, b| {
-                let sa = a.weight * a.confidence();
-                let sb = b.weight * b.confidence();
-                sb.total_cmp(&sa).then_with(|| {
-                    (
-                        a.id.as_str(),
-                        a.src_node_id.as_str(),
-                        a.dst_node_id.as_str(),
-                    )
-                        .cmp(&(
-                            b.id.as_str(),
-                            b.src_node_id.as_str(),
-                            b.dst_node_id.as_str(),
-                        ))
-                })
-            });
-
-            let hub_penalty = 1.0 / ((sorted_edges.len() as f64 / 8.0).max(1.0)).sqrt();
-            let edge_cap = sorted_edges.len().min(cfg.max_edges_per_node);
-
-            for r in &sorted_edges[..edge_cap] {
+            let hub_penalty = 1.0 / ((edges.len() as f64 / 8.0).max(1.0)).sqrt();
+            for r in edges.iter().take(cfg.max_edges_per_node) {
                 let Some(dst) = r.destination(&id, &cfg.mode) else {
                     continue;
                 };
-                if let Some(cur_path) = paths.get(&id)
-                    && cur_path.node_ids.iter().any(|n| n == dst)
-                {
+                if path.node_ids.iter().any(|n| n == dst) {
                     continue;
                 }
                 let mut factor = relation_boost_factor(&r.relation_type);
                 if cfg.mode == "conflicts" && r.relation_type == MEMORY_RELATION_CONTRADICTS {
                     factor = 0.35;
                 }
-                let mut score = frontier_score
+                let mut score = path.contribution
                     * factor
                     * r.weight
                     * r.confidence()
-                    * cfg.hop_penalty(hop)
+                    * hop_penalty
                     * hub_penalty;
-                let is_direct = base.contains_key(dst);
-                if !is_direct {
+                if !base.contains_key(dst) {
                     score = score.min(max_seed * 0.95);
                 }
-                let existing_score = scores.get(dst).copied().unwrap_or(0.0);
-                if score <= existing_score {
-                    continue;
-                }
-                if !scores.contains_key(dst) {
-                    if discovered >= cfg.max_nodes {
+                if let Some(&existing) = scores.get(dst) {
+                    if score <= existing {
+                        continue;
+                    }
+                } else {
+                    if score <= 0.0 || discovered >= cfg.max_nodes {
                         continue;
                     }
                     discovered += 1;
                 }
+                let mut winning = path.clone();
+                winning.node_ids.push(dst.to_string());
+                winning.relation_ids.push(r.id.clone());
+                winning.relation_types.push(r.relation_type.clone());
+                winning.contribution = score;
                 scores.insert(dst.to_string(), score);
-
-                if let Some(base_path) = paths.get(&id).cloned() {
-                    let mut p = base_path;
-                    p.node_ids.push(dst.to_string());
-                    p.relation_ids.push(r.id.clone());
-                    p.relation_types.push(r.relation_type.clone());
-                    p.contribution = score;
-                    paths.insert(dst.to_string(), p);
+                if hop + 1 < cfg.max_hops {
+                    next.insert(dst.to_string(), winning.clone());
                 }
-
-                if !is_direct {
-                    next.insert(dst.to_string(), score);
-                }
+                paths.insert(dst.to_string(), winning);
             }
         }
         frontier = next;
-    }
-
-    for id in base.keys() {
-        paths.remove(id);
     }
     ExpandedRelations {
         scores,

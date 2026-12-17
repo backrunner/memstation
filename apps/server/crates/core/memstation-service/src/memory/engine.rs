@@ -498,8 +498,7 @@ impl MemoryEngine {
             }
         }
 
-        let mut score_map = seed_scores.clone();
-        let mut relation_scores = seed_scores.clone();
+        let mut score_map;
         let mut related_map = HashMap::new();
         let mut paths = HashMap::new();
         let mut graph_degraded = false;
@@ -538,10 +537,11 @@ impl MemoryEngine {
                 }
             };
             let expanded = expand_relation_paths(&seed_scores, &relations, &rel_cfg);
-            relation_scores = expanded.scores;
+            score_map = expanded.scores;
             related_map = expanded.related;
             paths = expanded.paths;
-            score_map = relation_scores.clone();
+        } else {
+            score_map = seed_scores.clone();
         }
 
         timings.graph_millis = phase.elapsed().as_secs_f64() * 1000.0;
@@ -552,6 +552,7 @@ impl MemoryEngine {
             .repo
             .list_documents_by_node_ids(&input.user_id, &input.generation_id, &candidate_node_ids)
             .await?;
+        docs.retain(|doc| in_workspace_scope(doc, &input.user_id, &input.workspace_id));
 
         let mut conversation_boosts = HashMap::new();
         if input.include_conversation {
@@ -620,9 +621,9 @@ impl MemoryEngine {
             if sem_map_val == 0.0 {
                 continue;
             }
-            let base_seed = seed_scores.get(&doc.node_id).copied().unwrap_or(0.0);
-            let rel_exp =
-                (relation_scores.get(&doc.node_id).copied().unwrap_or(0.0) - base_seed).max(0.0);
+            // Hybrid scoring takes the maximum of independent signals. A
+            // winning path contributes its full score, even for a direct hit.
+            let rel_exp = paths.get(&doc.node_id).map_or(0.0, |p| p.contribution);
             let sup_boost = supersession_boosts
                 .get(&doc.node_id)
                 .copied()
@@ -670,6 +671,8 @@ impl MemoryEngine {
             if !rerank_eligible(&doc.node_id, &rerank_ranks, &rerank_diag) {
                 continue;
             }
+            // Only paths from this traversal may be used for live revalidation.
+            doc.metadata.remove("recall_path");
             if let Some(path) = paths.get(&doc.node_id)
                 && let Ok(val) = serde_json::to_value(path)
             {
@@ -1007,7 +1010,10 @@ impl MemoryEngine {
             200
         };
 
-        let result = self.repo.search(repo_input).await?;
+        let mut result = self.repo.search(repo_input).await?;
+        result
+            .memories
+            .retain(|doc| in_workspace_scope(doc, &input.user_id, &input.workspace_id));
         let mut base_scores: HashMap<String, f64> = HashMap::with_capacity(result.memories.len());
         for doc in &result.memories {
             base_scores.insert(doc.node_id.clone(), doc.score);
@@ -1080,6 +1086,7 @@ impl MemoryEngine {
         let mut components_by_id = HashMap::new();
         for candidate in candidates {
             let mut doc = candidate.document;
+            doc.metadata.remove("recall_path");
             if !rerank_eligible(&doc.node_id, &rerank_ranks, &rerank_diag) {
                 continue;
             }
@@ -1225,6 +1232,7 @@ impl MemoryEngine {
         let mut components = HashMap::new();
         for candidate in candidates {
             let mut d = candidate.document;
+            d.metadata.remove("recall_path");
             if !rerank_eligible(&d.node_id, &rerank_ranks, &rerank_diag) {
                 continue;
             }
@@ -1338,6 +1346,7 @@ impl MemoryEngine {
             for companion in companions {
                 if companion.node_id.is_empty()
                     || companion.conversation_id != conv_id
+                    || !in_workspace_scope(&companion, &input.user_id, &input.workspace_id)
                     || expanded_scores.contains_key(&companion.node_id)
                 {
                     continue;
@@ -1876,14 +1885,16 @@ fn vector_allowed_types(input: &SearchInput) -> Vec<MemoryType> {
     allowed
 }
 
+/// SearchInput carries a workspace audience and no grant for a private partition.
+pub(super) fn in_workspace_scope(doc: &MemoryDocument, user_id: &str, workspace_id: &str) -> bool {
+    doc.user_id == user_id
+        && doc.workspace_id == workspace_id
+        && doc.partition_id.is_empty()
+        && matches!(doc.status.as_str(), "" | "active" | "current")
+}
+
 fn matches_search_document(doc: &MemoryDocument, input: &SearchInput) -> bool {
-    if !input.user_id.is_empty() && doc.user_id != input.user_id {
-        return false;
-    }
-    if !doc.workspace_id.is_empty()
-        && !input.workspace_id.is_empty()
-        && doc.workspace_id != input.workspace_id
-    {
+    if !in_workspace_scope(doc, &input.user_id, &input.workspace_id) {
         return false;
     }
     if !input.memory_types.is_empty() && !input.memory_types.contains(&doc.memory_type) {
