@@ -15,10 +15,9 @@ use uuid::Uuid;
 
 use crate::graph_walk::walk_relations;
 use crate::lexical::{
-    BM25_B, BM25_K1, SearchIndexPayload, SearchIndexScope, build_fact_lineage,
+    BM25_B, BM25_K1, SearchIndexPayload, SearchIndexScope, bm25_lookup_terms, build_fact_lineage,
     build_key_memory_search_payload, build_search_index_payload, canonical_fact_lineage_group_id,
-    ensure_fact_lineage_metadata, extract_query_term_weights, extract_query_terms,
-    revision_seq_from_metadata,
+    ensure_fact_lineage_metadata, extract_query_terms, revision_seq_from_metadata,
 };
 use crate::models::{EntityNameMatch, KeyMemoryQuery, LexicalSearchInput, MemoryKeywordRecord};
 use crate::postgres::{
@@ -1252,7 +1251,7 @@ impl MemoryRepository for PostgresStore {
         &self,
         input: LexicalSearchInput,
     ) -> DomainResult<Vec<KeywordMatch>> {
-        let qterms = extract_query_term_weights(&input.query);
+        let qterms = bm25_lookup_terms(&input.query);
         if qterms.is_empty() {
             return Ok(Vec::new());
         }
@@ -1275,136 +1274,18 @@ impl MemoryRepository for PostgresStore {
             .map(|t| t.as_str().to_string())
             .collect();
 
-        // Inverted BM25 query over `memory_search_postings` + `memory_search_docs`.
-        // Starts from Index-Only B-tree seeks on `idx_memory_search_postings_lookup` and computes
-        // true corpus IDF & document-length normalization without scanning the 6 underlying tables.
-        let has_facet_filter = !categories.is_empty() || !topics.is_empty();
-        let candidate_cap = (limit * 8).max(250);
-
-        let mut qb: QueryBuilder<Postgres> =
-            QueryBuilder::new("WITH qterms(term, qweight) AS (VALUES ");
-        {
-            let mut sep = qb.separated(", ");
-            for (term, weight) in &qterms {
-                sep.push("(");
-                sep.push_bind_unseparated(term.clone());
-                sep.push_unseparated("::TEXT, ");
-                sep.push_bind_unseparated(*weight);
-                sep.push_unseparated("::DOUBLE PRECISION)");
-            }
-        }
-        qb.push(
-            "), corpus AS MATERIALIZED ( \
-             SELECT GREATEST(COUNT(*), 1)::DOUBLE PRECISION AS total_docs, \
-                    GREATEST(COALESCE(AVG(d.doc_len), 1.0), 1.0)::DOUBLE PRECISION AS avg_dl \
-             FROM memory_search_docs d WHERE d.user_id = ",
-        );
-        qb.push_bind(&input.user_id);
-        qb.push(" AND d.workspace_id = ");
-        qb.push_bind(&ws);
-        if !input.partition_id.trim().is_empty() {
-            qb.push(" AND (d.partition_id = ");
-            qb.push_bind(&input.partition_id);
-            qb.push(" OR d.partition_id = '')");
-        } else {
-            qb.push(" AND d.partition_id = ''");
-        }
-        if !input.generation_id.trim().is_empty() {
-            qb.push(" AND (d.generation_id = ");
-            qb.push_bind(&input.generation_id);
-            qb.push(" OR (d.generation_id = '' AND d.node_type = 'key_memory'))");
-        }
-        if !allowed_type_strs.is_empty() {
-            qb.push(" AND d.node_type = ANY(");
-            qb.push_bind(&allowed_type_strs);
-            qb.push(")");
-        }
-        if !categories.is_empty() {
-            qb.push(" AND LOWER(d.category) = ANY(");
-            qb.push_bind(&categories);
-            qb.push(")");
-        }
-        if !topics.is_empty() {
-            qb.push(" AND d.topics && ");
-            qb.push_bind(&topics);
-        }
-
-        if !has_facet_filter {
-            // Fast two-stage path: index-only postings seek + top-K approximate candidate cap
-            // before fetching `doc_len` & `access_status` from `memory_search_docs` / `memory_nodes`.
+        // Use the same active, authorized documents for corpus statistics,
+        // term frequencies and ranking. Restricting only the final hits
+        // lets a hidden posting change IDF or displace a visible result.
+        let restrict_docs = |qb: &mut QueryBuilder<Postgres>| {
             qb.push(
-                "), raw_postings AS MATERIALIZED ( \
-                 SELECT p.term, p.node_id, p.tf, p.field_boost, qt.qweight \
-                 FROM qterms qt \
-                 JOIN memory_search_postings p ON p.term = qt.term \
-                 WHERE p.user_id = ",
+                " JOIN memory_nodes n ON n.user_id = d.user_id AND n.id = d.node_id \
+                   AND n.workspace_id = d.workspace_id AND n.partition_id = d.partition_id \
+                 WHERE n.access_status = 'active' AND d.user_id = ",
             );
             qb.push_bind(&input.user_id);
-            qb.push(" AND p.workspace_id = ");
+            qb.push(" AND d.workspace_id = ");
             qb.push_bind(&ws);
-            if !input.generation_id.trim().is_empty() {
-                qb.push(" AND (p.generation_id = ");
-                qb.push_bind(&input.generation_id);
-                qb.push(" OR (p.generation_id = '' AND p.node_type = 'key_memory'))");
-            }
-            if !allowed_type_strs.is_empty() {
-                qb.push(" AND p.node_type = ANY(");
-                qb.push_bind(&allowed_type_strs);
-                qb.push(")");
-            }
-            qb.push(
-                "), term_df AS ( \
-                 SELECT qt.term, qt.qweight, COUNT(DISTINCT rp.node_id)::DOUBLE PRECISION AS df \
-                 FROM qterms qt \
-                 LEFT JOIN raw_postings rp ON rp.term = qt.term \
-                 GROUP BY qt.term, qt.qweight \
-                 ), term_idf AS MATERIALIZED ( \
-                 SELECT td.term, \
-                        CASE WHEN td.df <= 0 THEN \
-                          0.5 * GREATEST(0.05, LN(((GREATEST(c.total_docs, 1.0) - 0.5) / 1.5) + 1.0)) * td.qweight \
-                        ELSE \
-                          GREATEST(0.05, LN(((c.total_docs - td.df + 0.5) / (td.df + 0.5)) + 1.0)) * td.qweight \
-                        END AS idf \
-                 FROM term_df td CROSS JOIN corpus c \
-                 ), query_mass AS MATERIALIZED ( \
-                 SELECT GREATEST(COALESCE(SUM(idf), 1.0), 0.05) AS total_idf FROM term_idf \
-                 ), top_candidates AS MATERIALIZED ( \
-                 SELECT rp.node_id, \
-                        COUNT(DISTINCT rp.term)::BIGINT AS matched_terms, \
-                        SUM(ti.idf) AS matched_idf, \
-                        SUM(ti.idf * (rp.tf::DOUBLE PRECISION / (rp.tf::DOUBLE PRECISION + ",
-            );
-            qb.push_bind(BM25_K1);
-            qb.push(
-                ")) * rp.field_boost) AS approx_bm25 \
-                 FROM raw_postings rp \
-                 JOIN term_idf ti ON ti.term = rp.term \
-                 GROUP BY rp.node_id \
-                 ORDER BY approx_bm25 DESC, matched_idf DESC, rp.node_id ASC \
-                 LIMIT ",
-            );
-            qb.push_bind(candidate_cap);
-            qb.push(
-                "), scored AS MATERIALIZED ( \
-                 SELECT tc.node_id, tc.matched_terms, tc.matched_idf, \
-                        SUM( \
-                          ti.idf * ((rp.tf::DOUBLE PRECISION * (",
-            );
-            qb.push_bind(BM25_K1 + 1.0);
-            qb.push(")) / (rp.tf::DOUBLE PRECISION + ");
-            qb.push_bind(BM25_K1);
-            qb.push(" * (");
-            qb.push_bind(1.0 - BM25_B);
-            qb.push(" + ");
-            qb.push_bind(BM25_B);
-            qb.push(
-                " * (d.doc_len::DOUBLE PRECISION / c.avg_dl)))) * rp.field_boost \
-                        ) AS raw_bm25 \
-                 FROM top_candidates tc \
-                 JOIN memory_search_docs d ON d.user_id = ",
-            );
-            qb.push_bind(&input.user_id);
-            qb.push(" AND d.node_id = tc.node_id");
             if !input.partition_id.trim().is_empty() {
                 qb.push(" AND (d.partition_id = ");
                 qb.push_bind(&input.partition_id);
@@ -1412,53 +1293,13 @@ impl MemoryRepository for PostgresStore {
             } else {
                 qb.push(" AND d.partition_id = ''");
             }
-            qb.push(
-                " JOIN memory_nodes n ON n.user_id = d.user_id AND n.id = d.node_id AND n.access_status = 'active' \
-                  JOIN raw_postings rp ON rp.node_id = tc.node_id \
-                  JOIN term_idf ti ON ti.term = rp.term \
-                  CROSS JOIN corpus c \
-                  GROUP BY tc.node_id, tc.matched_terms, tc.matched_idf \
-                 ) SELECT s.node_id, \
-                          LEAST(0.99, GREATEST(0.0, \
-                            0.80 * (s.raw_bm25 / (s.raw_bm25 + GREATEST(2.8 * SQRT(qm.total_idf), 8.0))) \
-                            + 0.20 * LEAST(1.0, s.matched_idf / GREATEST(qm.total_idf, 8.0)) \
-                          )) AS score, \
-                          s.matched_terms \
-                   FROM scored s CROSS JOIN query_mass qm \
-                   WHERE s.matched_terms > 0 \
-                   ORDER BY score DESC, s.matched_terms DESC, s.node_id ASC LIMIT ",
-            );
-            qb.push_bind(limit);
-        } else {
-            // Facet-filtered path: apply category/topic pushdown directly on `memory_search_docs`
-            // so rare facet matches are never pruned before scoring.
-            qb.push(
-                "), matched_postings AS MATERIALIZED ( \
-                 SELECT p.term, p.node_id, p.tf, p.field_boost, d.doc_len, qt.qweight \
-                 FROM memory_search_postings p \
-                 JOIN qterms qt ON qt.term = p.term \
-                 JOIN memory_search_docs d ON d.user_id = p.user_id AND d.node_id = p.node_id \
-                 JOIN memory_nodes n ON n.user_id = d.user_id AND n.id = d.node_id \
-                 WHERE p.user_id = ",
-            );
-            qb.push_bind(&input.user_id);
-            qb.push(" AND p.workspace_id = ");
-            qb.push_bind(&ws);
-            qb.push(" AND n.access_status = 'active'");
             if !input.generation_id.trim().is_empty() {
-                qb.push(" AND (p.generation_id = ");
+                qb.push(" AND (d.generation_id = ");
                 qb.push_bind(&input.generation_id);
-                qb.push(" OR (p.generation_id = '' AND p.node_type = 'key_memory'))");
-            }
-            if !input.partition_id.trim().is_empty() {
-                qb.push(" AND (d.partition_id = ");
-                qb.push_bind(&input.partition_id);
-                qb.push(" OR d.partition_id = '')");
-            } else {
-                qb.push(" AND d.partition_id = ''");
+                qb.push(" OR (d.generation_id = '' AND d.node_type = 'key_memory'))");
             }
             if !allowed_type_strs.is_empty() {
-                qb.push(" AND p.node_type = ANY(");
+                qb.push(" AND d.node_type = ANY(");
                 qb.push_bind(&allowed_type_strs);
                 qb.push(")");
             }
@@ -1471,79 +1312,125 @@ impl MemoryRepository for PostgresStore {
                 qb.push(" AND d.topics && ");
                 qb.push_bind(&topics);
             }
+        };
 
-            qb.push(
-                "), term_df AS ( \
-                 SELECT qt.term, qt.qweight, COUNT(DISTINCT mp.node_id)::DOUBLE PRECISION AS df \
-                 FROM qterms qt \
-                 LEFT JOIN matched_postings mp ON mp.term = qt.term \
-                 GROUP BY qt.term, qt.qweight \
-                 ), term_idf AS MATERIALIZED ( \
-                 SELECT td.term, \
-                        CASE WHEN td.df <= 0 THEN \
-                          0.5 * GREATEST(0.05, LN(((GREATEST(c.total_docs, 1.0) - 0.5) / 1.5) + 1.0)) * td.qweight \
-                        ELSE \
-                          GREATEST(0.05, LN(((c.total_docs - td.df + 0.5) / (td.df + 0.5)) + 1.0)) * td.qweight \
-                        END AS idf \
-                 FROM term_df td CROSS JOIN corpus c \
-                 ), query_mass AS MATERIALIZED ( \
-                 SELECT GREATEST(COALESCE(SUM(idf), 1.0), 0.05) AS total_idf FROM term_idf \
-                 ), scored AS MATERIALIZED ( \
-                 SELECT mp.node_id, \
-                        COUNT(DISTINCT mp.term)::BIGINT AS matched_terms, \
-                        SUM( \
-                          ti.idf * ((mp.tf::DOUBLE PRECISION * (",
-            );
-            qb.push_bind(BM25_K1 + 1.0);
-            qb.push(")) / (mp.tf::DOUBLE PRECISION + ");
-            qb.push_bind(BM25_K1);
-            qb.push(" * (");
-            qb.push_bind(1.0 - BM25_B);
-            qb.push(" + ");
-            qb.push_bind(BM25_B);
-            qb.push(
-                " * (mp.doc_len::DOUBLE PRECISION / c.avg_dl)))) * mp.field_boost \
-                        ) AS raw_bm25, \
-                        SUM(ti.idf) AS matched_idf \
-                 FROM matched_postings mp \
-                 JOIN term_idf ti ON ti.term = mp.term \
-                 CROSS JOIN corpus c \
-                 GROUP BY mp.node_id \
-                 ) SELECT s.node_id, \
-                          LEAST(0.99, GREATEST(0.0, \
-                            0.80 * (s.raw_bm25 / (s.raw_bm25 + GREATEST(2.8 * SQRT(qm.total_idf), 8.0))) \
-                            + 0.20 * LEAST(1.0, s.matched_idf / GREATEST(qm.total_idf, 8.0)) \
-                          )) AS score, \
-                          s.matched_terms \
-                   FROM scored s CROSS JOIN query_mass qm \
-                   WHERE s.matched_terms > 0 \
-                   ORDER BY score DESC, s.matched_terms DESC, s.node_id ASC LIMIT ",
-            );
-            qb.push_bind(limit);
+        let mut qb: QueryBuilder<Postgres> =
+            QueryBuilder::new("WITH qterms(term, qweight, alternative) AS (VALUES ");
+        {
+            let mut sep = qb.separated(", ");
+            for q in &qterms {
+                sep.push("(");
+                sep.push_bind_unseparated(q.text.clone());
+                sep.push_unseparated("::TEXT, ");
+                sep.push_bind_unseparated(q.weight);
+                sep.push_unseparated(if q.alternative {
+                    "::DOUBLE PRECISION, TRUE)"
+                } else {
+                    "::DOUBLE PRECISION, FALSE)"
+                });
+            }
         }
 
-        let rows = qb
+        qb.push(
+            "), visible_docs AS MATERIALIZED ( \
+             SELECT d.node_id, d.doc_len \
+             FROM memory_search_docs d",
+        );
+        restrict_docs(&mut qb);
+
+        qb.push(
+            "), corpus AS ( \
+             SELECT GREATEST(COUNT(*), 1)::DOUBLE PRECISION AS total_docs, \
+                    GREATEST(COALESCE(AVG(doc_len), 1.0), 1.0)::DOUBLE PRECISION AS avg_dl \
+             FROM visible_docs \
+             ), matched_postings AS MATERIALIZED ( \
+             SELECT p.term, p.node_id, p.tf, p.field_boost, d.doc_len \
+             FROM memory_search_postings p \
+             JOIN visible_docs d ON d.node_id = p.node_id \
+             WHERE p.user_id = ",
+        );
+        // Expose the full lookup key to the planner. qterms is deduplicated
+        // and still accounts for unmatched literals when computing IDF.
+        qb.push_bind(&input.user_id);
+        qb.push(" AND p.workspace_id = ").push_bind(&ws);
+        if !input.generation_id.trim().is_empty() {
+            // Only Key Memory may span generations via the empty key.
+            qb.push(" AND p.generation_id IN (");
+            qb.push_bind(&input.generation_id);
+            qb.push(", '') AND (p.generation_id <> '' OR p.node_type = 'key_memory')");
+        }
+        let terms: Vec<_> = qterms.iter().map(|q| q.text.as_str()).collect();
+        qb.push(" AND p.term = ANY(").push_bind(&terms).push(")");
+        if !allowed_type_strs.is_empty() {
+            qb.push(" AND p.node_type = ANY(");
+            qb.push_bind(&allowed_type_strs);
+            qb.push(")");
+        }
+
+        // Sum in a fixed order so identical features reach the node-ID
+        // tiebreaker regardless of the order in which postings arrived.
+        qb.push(
+            "), term_df AS ( \
+             SELECT qt.term, qt.qweight, COUNT(DISTINCT mp.node_id)::DOUBLE PRECISION AS df \
+             FROM qterms qt \
+             LEFT JOIN matched_postings mp ON mp.term = qt.term \
+             GROUP BY qt.term, qt.qweight, qt.alternative \
+             HAVING NOT qt.alternative OR COUNT(mp.node_id) > 0 \
+             ), term_idf AS MATERIALIZED ( \
+             SELECT td.term, \
+                    CASE WHEN td.df <= 0 THEN \
+                      0.5 * GREATEST(0.05, LN(((GREATEST(c.total_docs, 1.0) - 0.5) / 1.5) + 1.0)) * td.qweight \
+                    ELSE \
+                      GREATEST(0.05, LN(((c.total_docs - td.df + 0.5) / (td.df + 0.5)) + 1.0)) * td.qweight \
+                    END AS idf \
+             FROM term_df td CROSS JOIN corpus c \
+             ), query_mass AS MATERIALIZED ( \
+             SELECT GREATEST(COALESCE(SUM(idf ORDER BY term), 1.0), 0.05) AS total_idf FROM term_idf \
+             ), scored AS MATERIALIZED ( \
+             SELECT mp.node_id, \
+                    COUNT(DISTINCT mp.term)::BIGINT AS matched_terms, \
+                    SUM( \
+                      ti.idf * ((mp.tf::DOUBLE PRECISION * (",
+        );
+        qb.push_bind(BM25_K1 + 1.0);
+        qb.push(")) / (mp.tf::DOUBLE PRECISION + ");
+        qb.push_bind(BM25_K1);
+        qb.push(" * (");
+        qb.push_bind(1.0 - BM25_B);
+        qb.push(" + ");
+        qb.push_bind(BM25_B);
+        qb.push(
+            " * (mp.doc_len::DOUBLE PRECISION / c.avg_dl)))) * mp.field_boost \
+                      ORDER BY mp.term) AS raw_bm25, \
+                    SUM(ti.idf ORDER BY mp.term) AS matched_idf \
+             FROM matched_postings mp \
+             JOIN term_idf ti ON ti.term = mp.term \
+             CROSS JOIN corpus c \
+             GROUP BY mp.node_id \
+             ) SELECT s.node_id, \
+                      LEAST(0.99, GREATEST(0.0, \
+                        0.80 * (s.raw_bm25 / (s.raw_bm25 + GREATEST(2.8 * SQRT(qm.total_idf), 8.0))) \
+                        + 0.20 * LEAST(1.0, s.matched_idf / GREATEST(qm.total_idf, 8.0)) \
+                      )) AS score, \
+                      s.matched_terms \
+               FROM scored s CROSS JOIN query_mass qm \
+               WHERE s.matched_terms > 0 \
+               ORDER BY score DESC, s.matched_terms DESC, s.node_id ASC LIMIT ",
+        );
+        qb.push_bind(limit);
+
+        let mut rows = qb
             .build()
             .fetch_all(&self.pool)
             .await
             .map_err(|e| map_sqlx_err("search_keyword_matches bm25", e))?;
-
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let matched: i64 = get_col(&r, "matched_terms")?;
-            out.push(KeywordMatch {
-                node_id: get_col(&r, "node_id")?,
-                score: get_col(&r, "score")?,
-                matched_terms: matched.max(0) as usize,
-            });
-        }
 
         // Indexed pg_trgm word-similarity fallback ONLY when exact tokenized postings produced
         // zero hits (e.g., partial code token or typo tolerance). Uses `<%` which leverages the
         // `gin_trgm_ops` index on `LOWER(memory_search_docs.search_text)` and handles short
         // queries against longer structured documents without whole-document Jaccard dilution.
         let needle = input.query.trim().to_lowercase();
-        if out.is_empty() && needle.chars().count() >= 3 {
+        if rows.is_empty() && needle.chars().nth(2).is_some() {
             let mut fuzzy_tokens: Vec<String> = needle
                 .split(|c: char| !c.is_alphanumeric() && c != '_')
                 .filter(|t| t.chars().count() >= 3)
@@ -1573,55 +1460,29 @@ impl MemoryRepository for PostgresStore {
                          )) AS score, \
                          COUNT(DISTINCT ft.tok)::BIGINT AS matched_terms \
                   FROM fterms ft \
-                  JOIN memory_search_docs d ON ft.tok <% LOWER(d.search_text) \
-                  JOIN memory_nodes n ON n.user_id = d.user_id AND n.id = d.node_id \
-                  WHERE d.user_id = ",
+                  JOIN memory_search_docs d ON ft.tok <% LOWER(d.search_text)",
             );
-            fqb.push_bind(&input.user_id);
-            fqb.push(" AND d.workspace_id = ");
-            fqb.push_bind(&ws);
-            fqb.push(" AND n.access_status = 'active'");
-            if !input.partition_id.trim().is_empty() {
-                fqb.push(" AND (d.partition_id = ");
-                fqb.push_bind(&input.partition_id);
-                fqb.push(" OR d.partition_id = '')");
-            } else {
-                fqb.push(" AND d.partition_id = ''");
-            }
-            if !input.generation_id.trim().is_empty() {
-                fqb.push(" AND (d.generation_id = ");
-                fqb.push_bind(&input.generation_id);
-                fqb.push(" OR (d.generation_id = '' AND d.node_type = 'key_memory'))");
-            }
-            if !allowed_type_strs.is_empty() {
-                fqb.push(" AND d.node_type = ANY(");
-                fqb.push_bind(&allowed_type_strs);
-                fqb.push(")");
-            }
-            if !categories.is_empty() {
-                fqb.push(" AND LOWER(d.category) = ANY(");
-                fqb.push_bind(&categories);
-                fqb.push(")");
-            }
-            if !topics.is_empty() {
-                fqb.push(" AND d.topics && ");
-                fqb.push_bind(&topics);
-            }
+            restrict_docs(&mut fqb);
             fqb.push(
                 " GROUP BY d.node_id ORDER BY score DESC, matched_terms DESC, d.node_id ASC LIMIT ",
             );
             fqb.push_bind(limit);
 
-            if let Ok(fallback_rows) = fqb.build().fetch_all(&self.pool).await {
-                for r in fallback_rows {
-                    let matched: i64 = get_col(&r, "matched_terms")?;
-                    out.push(KeywordMatch {
-                        node_id: get_col(&r, "node_id")?,
-                        score: get_col(&r, "score")?,
-                        matched_terms: matched.max(1) as usize,
-                    });
-                }
-            }
+            rows = fqb
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| map_sqlx_err("search_keyword_matches pg_trgm", e))?;
+        }
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let matched: i64 = get_col(&r, "matched_terms")?;
+            out.push(KeywordMatch {
+                node_id: get_col(&r, "node_id")?,
+                score: get_col(&r, "score")?,
+                matched_terms: matched.max(0) as usize,
+            });
         }
 
         Ok(out)

@@ -137,6 +137,30 @@ System settings or with `MEMSTATION_RERANK_CANDIDATE_MULTIPLIER`,
 A wider pool can improve recall and increases Stage-1 scoring work. With
 cascade reranking enabled, Stage 2 refines up to 20 candidates by default.
 
+For quantitative queries, the inverted index can also seek common English
+spellings, symbols and Chinese names for the same unit of distance, mass,
+volume or time. For example, a question in kilometers can find a recorded
+distance in km or 公里. A unit contributes at most half a query term's
+weight across its alternative spellings. The whole query adds at most
+12 terms. Alternatives with no visible posting do not affect normalization.
+The in-memory and PostgreSQL indexes use the same vocabulary, weights and scope.
+
+PostgreSQL computes corpus size, average length and term frequencies over
+the same active documents. Workspace, partition, generation, type and facet
+filters apply before scoring or limiting results. This prevents private or
+invalidated postings from changing visible scores or crowding out matches.
+The partial-word fallback uses the same access checks.
+
+The postings query sums per-term contributions in a fixed order so rounding
+preserves ties between documents with identical term weights, frequencies
+and length. The final order uses score, matched term count and node ID.
+
+This lookup uses existing word and CJK postings. It does not convert
+quantities, split arbitrary product codes, or use single-character symbols
+as alternatives. A compact expression such as `20km` may be indexed only
+as a single word. Embeddings, literal overlap tests, historical filters and
+the source text sent to the reader retain their original inputs.
+
 Calls use the existing provider timeout, retry and telemetry path. Unknown/duplicate indexes, missing fields, nonfinite/out-of-range scores and incomplete batches cannot partially modify ranking. Provider failures fall back to the original candidate scores. Cancellation of the caller remains cancellation. Engine diagnostics and trace attributes distinguish `disabled`, `skipped`, `applied`, and `degraded`; they contain fixed error codes, not upstream response bodies or credentials.
 
 ## Scoring

@@ -8,10 +8,13 @@ Datasets
   It also includes generic agent-memory retrieval cases for `event`, `task`, `procedure`, `artifact`, `entity`, and `agent_action`.
 - `testdata/locomo_fixture.json`: tiny LOCOMO-shaped adapter fixture used only for parser smoke.
 - `testdata/longmemeval_fixture.json`: tiny LongMemEval-shaped adapter fixture used only for parser smoke.
+- [Lexical isolation cases](testdata/lexical_scope.json) require the same public top hit, term count and score before and after adding private matches. Check literal queries, partial words and unit alternatives in memory and on PostgreSQL. Granting the partition makes the additional hits searchable. Invalidating the sources must restore the original results even while the old postings exist.
 - `testdata/daily_chat/daily_chat_dev_v1.json`: repo-native multilingual daily-chat suite (development split). See [Daily-chat multilingual suite](#daily-chat-multilingual-suite).
 - Raw LOCOMO data is not committed to this repository.
 - Raw LongMemEval data is not committed to this repository.
 - Raw MemoryArena data is not committed to this repository. The [external memory guide](EXTERNAL-MEMORY.md) describes paired LongMemEval-S and sequential MemoryArena math/physics evaluations, fixed input selection, model budgets, error denominators and protocol limits.
+
+Run `cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-store --test measurement_lookup` for in-memory isolation checks. The [storage checks](../../../../docs/guides/ci.md#storage-contracts) also run the PostgreSQL cases.
 
 LOCOMO policy
 - MemStation uses a `LOCOMO-first` benchmark method, but the raw upstream dataset stays external.

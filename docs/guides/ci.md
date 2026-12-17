@@ -50,6 +50,8 @@ uses the second database to check simultaneous startup and idempotent reruns.
 The storage script explicitly runs the ignored PostgreSQL and Redis tests.
 These cover conversation and usage transactions, source revisions, candidate
 approval, lexical and vector retrieval, and recovery after a lost delivery.
+The lexical cases check exact unit weights and confirm that restricted
+postings cannot change visible scores or displace a match at the result limit.
 The Redis test simulates lease expiry by backdating a test job.
 
 Current coverage gates are **55% server** for the selected business packages and

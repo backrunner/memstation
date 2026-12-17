@@ -1,0 +1,7 @@
+{
+  "visible": "Summit trail field report after walking 17 kilometers",
+  "other": "Valley trail field report after cycling 8 miles",
+  "restricted": "summit summit summit 9 kilometers summit 9 km",
+  "queries": ["summit", "How many kilometers?", "summi"],
+  "restricted_copies": 256
+}

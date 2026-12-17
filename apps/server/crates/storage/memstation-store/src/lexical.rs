@@ -7,6 +7,8 @@ use memstation_domain::{
 };
 use serde_json::Value;
 
+mod measurements;
+
 /// Scope shared by the search document and all postings derived from it.
 pub(crate) struct SearchIndexScope<'a> {
     pub user_id: &'a str,
@@ -380,7 +382,7 @@ fn split_camel_case(s: &str) -> Vec<String> {
     parts
 }
 
-/// Extract deduplicated normalized query terms `(term, weight)` for BM25 lookup.
+/// Extract deduplicated normalized terms and literal weights.
 pub fn extract_query_term_weights(query: &str) -> Vec<(String, f64)> {
     let mut order = Vec::new();
     let mut weights: HashMap<String, f64> = HashMap::new();
@@ -403,7 +405,30 @@ pub fn extract_query_term_weights(query: &str) -> Vec<(String, f64)> {
         .collect()
 }
 
-/// Extract deduplicated normalized search terms from a query.
+pub(crate) struct LookupTerm {
+    pub text: String,
+    pub weight: f64,
+    pub alternative: bool,
+}
+
+/// Only inverted-index lookups seek equivalent spellings. An absent
+/// alternative must not dilute a literal match in the IDF denominator.
+pub(crate) fn bm25_lookup_terms(query: &str) -> Vec<LookupTerm> {
+    let mut terms = extract_query_term_weights(query);
+    let literal = terms.len();
+    measurements::extend(query, &mut terms);
+    terms
+        .into_iter()
+        .enumerate()
+        .map(|(i, (text, weight))| LookupTerm {
+            text,
+            weight,
+            alternative: i >= literal,
+        })
+        .collect()
+}
+
+/// Extract only the literal normalized terms from a query.
 pub fn extract_query_terms(query: &str) -> Vec<String> {
     extract_query_term_weights(query)
         .into_iter()

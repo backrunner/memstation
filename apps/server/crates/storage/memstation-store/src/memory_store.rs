@@ -23,10 +23,9 @@ use uuid::Uuid;
 
 use crate::graph_walk::walk_relations;
 use crate::lexical::{
-    BM25_B, BM25_K1, SearchIndexScope, bm25_query_term_idf, build_fact_lineage,
+    BM25_B, BM25_K1, SearchIndexScope, bm25_lookup_terms, bm25_query_term_idf, build_fact_lineage,
     build_key_memory_search_payload, build_search_index_payload, canonical_fact_lineage_group_id,
-    ensure_fact_lineage_metadata, extract_query_term_weights, extract_query_terms,
-    normalize_bm25_score,
+    ensure_fact_lineage_metadata, extract_query_terms, normalize_bm25_score,
 };
 use crate::models::{
     APIKeyRecord, ActorRecord, BlobObject, ConversationFinalizeInput, ConversationStateUpdate,
@@ -263,7 +262,7 @@ impl InMemorySearchIndex {
     }
 
     fn search(&self, input: &LexicalSearchInput) -> Vec<KeywordMatch> {
-        let qterms = extract_query_term_weights(&input.query);
+        let qterms = bm25_lookup_terms(&input.query);
         if qterms.is_empty() {
             return Vec::new();
         }
@@ -308,7 +307,8 @@ impl InMemorySearchIndex {
             Vec::with_capacity(qterms.len());
         let mut query_idf_mass = 0.0_f64;
 
-        for (term, qweight) in &qterms {
+        for q in &qterms {
+            let term = &q.text;
             let mut hits: Vec<TermHit<'_>> = Vec::new();
             let mut seen_nodes: HashSet<&str> = HashSet::new();
             for gen_id in &search_gens {
@@ -335,7 +335,10 @@ impl InMemorySearchIndex {
                 }
             }
             let df = hits.len();
-            let idf = bm25_query_term_idf(total_docs, df) * qweight;
+            if df == 0 && q.alternative {
+                continue;
+            }
+            let idf = bm25_query_term_idf(total_docs, df) * q.weight;
             query_idf_mass += idf;
             per_term_hits.push((term.as_str(), idf, hits));
         }
