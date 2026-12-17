@@ -1,12 +1,20 @@
 //! Memory retrieval engine, scoring policy, bounded graph recall, cascade reranking,
 //! evidence packing, and live-revalidated `MemoryService`.
 
+mod admission;
+mod aggregate;
+mod calendar;
 pub mod engine;
 pub mod evidence;
 pub mod graph;
+mod measurements;
+mod receipts;
 pub mod reranking;
+mod salience;
 pub mod scoring;
 pub mod service;
+mod source_turns;
+mod timeline;
 mod user_turns;
 
 pub use engine::{DebugSearchResult, MemoryEngine, SearchTimings, SeedAdmissionDiagnostics};

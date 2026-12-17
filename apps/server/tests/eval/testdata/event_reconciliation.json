@@ -1,0 +1,174 @@
+[
+  {
+    "query": "How old was I when I first visited the orchard?",
+    "includes": ["Verify speakers, roles and premises"],
+    "excludes": ["Count distinct requested units", "Sum comparable items once"],
+    "general": true
+  },
+  {
+    "query": "How many orchard tools do we keep in the shed?",
+    "includes": ["Verify speakers, roles and premises"],
+    "excludes": ["Count distinct requested units", "Sum comparable items once"],
+    "general": true
+  },
+  {
+    "query": "How many orchard tools do I still own?",
+    "includes": ["Verify speakers, roles and premises"],
+    "excludes": ["Count distinct requested units", "Sum comparable items once"],
+    "general": true
+  },
+  {
+    "query": "How many orchard notebooks do we still have?",
+    "includes": ["Verify speakers, roles and premises"],
+    "excludes": ["Count distinct requested units", "Sum comparable items once"],
+    "general": true
+  },
+  {
+    "query": "How many years younger am I than the orchard owner?",
+    "includes": ["Verify speakers, roles and premises"],
+    "excludes": ["Count distinct requested units", "Sum comparable items once"],
+    "general": true
+  },
+  {
+    "query": "在 orchard 工作那年我几岁？",
+    "includes": ["Verify speakers, roles and premises"],
+    "excludes": ["Count distinct requested units", "Sum comparable items once"],
+    "general": true
+  },
+  {
+    "query": "上个月 orchard 的实际总费用是多少？",
+    "includes": ["Sum comparable items once"],
+    "excludes": ["Count distinct requested units"]
+  },
+  {
+    "query": "How many days did it take to organize my orchard tools?",
+    "includes": ["Verify speakers, roles and premises"],
+    "excludes": ["Sum comparable items once", "Count distinct requested units"],
+    "general": true
+  },
+  {
+    "query": "How many orchard tools do I own?",
+    "includes": ["Verify speakers, roles and premises"],
+    "excludes": ["Sum comparable items once", "Count distinct requested units"],
+    "general": true
+  },
+  {
+    "query": "我有多少件 orchard 用具？",
+    "includes": ["Verify speakers, roles and premises"],
+    "excludes": ["Sum comparable items once", "Count distinct requested units"],
+    "general": true
+  },
+  {
+    "query": "What is the average age of the orchard trees?",
+    "includes": ["Verify speakers, roles and premises"],
+    "excludes": ["Sum comparable items once", "Count distinct requested units"],
+    "general": true
+  },
+  {
+    "query": "How much later do the gates at the orchard open in winter?",
+    "includes": [
+      "Verify speakers, roles and premises"
+    ],
+    "excludes": [
+      "Sum comparable items once"
+    ],
+    "general": true
+  },
+  {
+    "query": "How often does our orchard receive deliveries?",
+    "includes": [
+      "Verify speakers, roles and premises"
+    ],
+    "excludes": [
+      "Count distinct requested units"
+    ],
+    "general": true
+  },
+  {
+    "query": "我通常每周去 orchard 几次？",
+    "includes": [
+      "Verify speakers, roles and premises"
+    ],
+    "excludes": [
+      "Count distinct requested units"
+    ],
+    "general": true
+  },
+  {
+    "query": "How many orchard crates did I ship on the last two full weeks?",
+    "includes": [
+      "Count distinct requested units",
+      "multiple units per event",
+      "Calendar 2024-02-12..2024-02-25 inclusive"
+    ]
+  },
+  {
+    "query": "过去七天（含今天）我去 orchard 几次？",
+    "includes": [
+      "Similar events can recur",
+      "Calendar 2024-02-24..2024-03-01 inclusive"
+    ]
+  },
+  {
+    "query": "Which orchard had the highest total yield in the past month?",
+    "includes": [
+      "Compare subtotals per group",
+      "before ranking",
+      "Approx. 2024-02-01..2024-03-01"
+    ]
+  },
+  {
+    "query": "我个人上个自然月为 orchard 果苗合计出资多少元？",
+    "includes": [
+      "only personal contributions",
+      "Calendar 2024-02-01..2024-02-29 inclusive"
+    ]
+  },
+  {
+    "query": "What was the total cost for the entire group at the orchard?",
+    "includes": [
+      "Include all contributors",
+      "included shares"
+    ],
+    "excludes": [
+      "only personal contributions"
+    ]
+  },
+  {
+    "query": "退款后 orchard 的净支出一共多少元？",
+    "includes": [
+      "Deduct actual refunds once",
+      "overlapping subtotals"
+    ]
+  },
+  {
+    "query": "How much was my personal share of orchard repairs after refunds?",
+    "includes": [
+      "only personal contributions",
+      "Deduct actual refunds"
+    ]
+  },
+  {
+    "query": "我和大家到 orchard 的支出合計是多少元？",
+    "includes": [
+      "Equal amounts can recur",
+      "show both"
+    ],
+    "excludes": [
+      "only personal contributions",
+      "Include all contributors"
+    ]
+  },
+  {
+    "query": "How much was the orchard total before refunds last week compared to the previous calendar month?",
+    "includes": [
+      "show both",
+      "Resolve dates per report"
+    ],
+    "excludes": [
+      "Deduct actual refunds",
+      "Calendar ",
+      "Approx. "
+    ]
+  }
+]

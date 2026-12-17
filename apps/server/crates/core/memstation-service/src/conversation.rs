@@ -341,6 +341,20 @@ pub(crate) struct UserTurnSpan {
     pub end: usize,
 }
 
+/// Both sides of a split record the same boundary. The byte count excludes
+/// the newline separating the repeated messages from the first new one.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct SegmentOverlap {
+    pub first: i32,
+    pub last: i32,
+    pub next: i32,
+    pub bytes: usize,
+}
+
+pub(crate) fn segment_id(conversation_id: &str, index: i32) -> String {
+    format!("seg:{conversation_id}:{index}")
+}
+
 /// Splits a conversation's messages into deterministic overlapping segments for source indexing.
 pub fn build_conversation_segments(
     conv: &ConversationRecord,
@@ -366,7 +380,10 @@ pub fn build_conversation_segments(
     }
 
     let now = Utc::now();
-    let mut segments = Vec::new();
+    let mut segments: Vec<ConversationSegment> = Vec::new();
+    // An actor identifier belongs to the source system. Retain only a
+    // conversation-local ordinal, shared across overlapping segments.
+    let mut speakers = HashMap::new();
     let mut i = 0usize;
     while i < lines.len() {
         let start_idx = i.saturating_sub(if i > 0 { overlap_messages } else { 0 });
@@ -379,17 +396,41 @@ pub fn build_conversation_segments(
 
         let mut buf = String::new();
         let mut user_turns = Vec::new();
+        let mut prefix = None;
+        let mut message_times = serde_json::Map::new();
+        let mut message_speakers = serde_json::Map::new();
         let mut end_idx = start_idx;
         while end_idx < lines.len() {
             let (sequence, line, is_user) = &lines[end_idx];
             if !buf.is_empty() && buf.len() + 1 + line.len() > max_chars && end_idx > i {
                 break;
             }
+            if end_idx == i && overlap_count > 0 {
+                prefix = Some(json!(SegmentOverlap {
+                    first: overlap_from_seq,
+                    last: lines[i - 1].0,
+                    next: *sequence,
+                    bytes: buf.len(),
+                }));
+            }
             if !buf.is_empty() {
                 buf.push('\n');
             }
             let start = buf.len();
             buf.push_str(line);
+            // Keep the sender's offset. Converting it to UTC before interpreting
+            // "yesterday" can change the calendar date around midnight.
+            if let Some(source) = &conv.messages[*sequence as usize - 1].source {
+                if let Ok(time) = DateTime::parse_from_rfc3339(source.occurred_at.trim()) {
+                    message_times.insert(sequence.to_string(), Value::String(time.to_rfc3339()));
+                }
+                let actor = source.speaker_actor_id.trim();
+                if !actor.is_empty() {
+                    let next = speakers.len() + 1;
+                    let n = *speakers.entry(actor).or_insert(next);
+                    message_speakers.insert(sequence.to_string(), json!(n));
+                }
+            }
             if *is_user {
                 user_turns.push(UserTurnSpan {
                     sequence: *sequence,
@@ -408,15 +449,34 @@ pub fn build_conversation_segments(
         let end_seq = lines[end_idx - 1].0;
         let content_hash = hex::encode(Sha256::digest(buf.as_bytes()));
         let mut metadata = HashMap::new();
+        if let (Some(boundary), Some(previous)) = (prefix, segments.last_mut()) {
+            previous
+                .metadata
+                .insert("overlap_suffix".into(), boundary.clone());
+            metadata.insert("overlap_prefix".into(), boundary);
+        }
         metadata.insert("start_sequence".into(), Value::Number(start_seq.into()));
         metadata.insert("end_sequence".into(), Value::Number(end_seq.into()));
         metadata.insert("source_turn".into(), Value::Bool(start_seq == end_seq));
+        // Indexing and re-indexing can happen well after the conversation.
+        if conv.created_at.timestamp() != 0 {
+            metadata.insert(
+                "session_started_at".into(),
+                json!(conv.created_at.to_rfc3339()),
+            );
+        }
+        if !message_times.is_empty() {
+            metadata.insert("message_times".into(), Value::Object(message_times));
+        }
+        if !message_speakers.is_empty() {
+            metadata.insert("message_speakers".into(), Value::Object(message_speakers));
+        }
         if !user_turns.is_empty() {
             metadata.insert("user_turn_spans".into(), json!(user_turns));
         }
 
         segments.push(ConversationSegment {
-            id: format!("seg:{}:{seg_index}", conv.conversation_id),
+            id: segment_id(&conv.conversation_id, seg_index),
             generation_id: generation_id.to_string(),
             user_id: conv.user_id.clone(),
             conversation_id: conv.conversation_id.clone(),

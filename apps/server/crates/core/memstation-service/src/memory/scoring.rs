@@ -77,11 +77,17 @@ pub struct ScoreComponents {
     pub relation_expansion: f64,
     pub supersession_boost: f64,
     pub conversation_boost: f64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub source_turn_score: f64,
     pub semantic_score: f64,
     pub importance_weight: f64,
     pub time_decay: f64,
     pub freshness_penalty: f64,
     pub effective_score: f64,
+}
+
+fn is_zero(x: &f64) -> bool {
+    *x == 0.0
 }
 
 /// Combines direct dense vector and lexical BM25 signals into a bounded `[0.0, 1.0]` score.
@@ -194,6 +200,7 @@ pub fn score_document_at(
         relation_expansion: relation,
         supersession_boost: supersession,
         conversation_boost: conversation,
+        source_turn_score: 0.0,
         semantic_score,
         importance_weight,
         time_decay: decay,

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use memstation_domain::{
     ContentBlock, ContentBlockType, DomainError, DomainResult, EmbeddingInput,
     EntityRecallDiagnostics, FactLineage, InjectionResult, KeywordMatch,
@@ -27,8 +27,7 @@ use crate::ports::{Embedder, QueryEntityExtractor, Reranker, SourceContextReader
 
 use super::evidence::{
     EvidenceConfig, EvidenceOptions, EvidencePacket, build_evidence_system_prompt,
-    build_injection_system_prompt, injection_eligible, measure_evidence_coverage,
-    merge_injection_memories, pack_evidence, pack_injection_memories,
+    injection_eligible, measure_evidence_coverage, merge_injection_memories, pack_evidence,
 };
 use super::graph::{RelationRecallConfig, apply_entity_seeds, expand_relation_paths};
 use super::reranking::{
@@ -38,7 +37,12 @@ use super::scoring::{
     ScoreComponents, SearchVariant, balance_seed_channels, combine_direct_signal,
     fuse_channel_ranks_rrf, score_document_at,
 };
-use super::user_turns::supplement_injection;
+use super::source_turns::{apply_turn_support, turn_support};
+use super::timeline::{SourceKey, source_key};
+
+mod openings;
+
+const MAX_RANKED_POOL: usize = 128;
 
 // Keep the bounded, already-ranked pool available to the evidence packer.
 // Move the tail instead of cloning potentially long source segments.
@@ -46,7 +50,7 @@ fn split_ranked_pool(
     mut ranked: Vec<MemoryDocument>,
     top_n: usize,
 ) -> (Vec<MemoryDocument>, Vec<MemoryDocument>) {
-    ranked.truncate(128);
+    ranked.truncate(MAX_RANKED_POOL);
     let primary = ranked[..ranked.len().min(top_n)].to_vec();
     (primary, ranked)
 }
@@ -215,9 +219,23 @@ impl MemoryEngine {
         clock.map(|f| f()).unwrap_or_else(Utc::now)
     }
 
-    fn candidate_recall_limit(&self, top_n: usize) -> usize {
+    fn candidate_recall_limit(&self, input: &SearchInput) -> usize {
+        let top_n = input.top_n;
         let prefetch = top_n.min(50).saturating_mul(4);
-        prefetch.max(self.rerank_config().candidate_limit(top_n))
+        let config = self.rerank_config().normalized();
+        // A segment match can come from either speaker. Take a wider window
+        // from the existing lexical and vector requests so that matching
+        // source turns can compete even after long replies are omitted.
+        // Downstream graph, reranking and result limits remain independent.
+        let segments = input.include_segments
+            && !input.query.trim().is_empty()
+            && (input.memory_types.is_empty() || input.memory_types.contains(&MemoryType::Segment));
+        let window = if segments {
+            top_n.saturating_mul(2)
+        } else {
+            top_n
+        };
+        prefetch.max(config.candidate_limit(window))
     }
 
     fn prewarm_rerank_query(&self, query: &str) {
@@ -305,7 +323,7 @@ impl MemoryEngine {
         self.prewarm_rerank_query(&query);
 
         let flags = variant.flags();
-        let recall_limit = self.candidate_recall_limit(input.top_n);
+        let recall_limit = self.candidate_recall_limit(&input);
         let repo_types = repo_search_types(&input);
         let vec_types = vector_allowed_types(&input);
 
@@ -636,6 +654,7 @@ impl MemoryEngine {
         timings.hydration_millis = phase.elapsed().as_secs_f64() * 1000.0;
         let phase = Instant::now();
 
+        let support = turn_support(&input.query, &candidates, variant);
         let rerank_cfg = self.rerank_config();
         let (rerank_scores, rerank_ranks, rerank_diag) =
             rerank_candidates(self.reranker.as_deref(), &rerank_cfg, &input, &candidates).await;
@@ -667,7 +686,7 @@ impl MemoryEngine {
 
             let rerank_score = rerank_scores.get(&doc.node_id).copied().unwrap_or(0.0);
             let rerank_applied = rerank_ranks.contains_key(&doc.node_id);
-            let comp = score_document_at(
+            let mut comp = score_document_at(
                 &doc,
                 candidate.base_semantic_score,
                 candidate.keyword_score,
@@ -680,6 +699,7 @@ impl MemoryEngine {
                 now,
                 variant,
             );
+            apply_turn_support(&mut comp, support.get(&doc.node_id));
 
             if let Some(names) = entities.matched.get(&doc.node_id)
                 && !names.is_empty()
@@ -982,7 +1002,7 @@ impl MemoryEngine {
         repo_input.memory_types = repo_search_types(input);
         repo_input.min_score = 0.0;
         repo_input.top_n = if repo_input.top_n > 0 {
-            self.candidate_recall_limit(repo_input.top_n)
+            self.candidate_recall_limit(&repo_input)
         } else {
             200
         };
@@ -1051,6 +1071,7 @@ impl MemoryEngine {
             });
         }
 
+        let support = turn_support(&input.query, &candidates, variant);
         let rerank_cfg = self.rerank_config();
         let (rerank_scores, rerank_ranks, rerank_diag) =
             rerank_candidates(self.reranker.as_deref(), &rerank_cfg, input, &candidates).await;
@@ -1064,7 +1085,7 @@ impl MemoryEngine {
             }
             let rerank_score = rerank_scores.get(&doc.node_id).copied().unwrap_or(0.0);
             let rerank_applied = rerank_ranks.contains_key(&doc.node_id);
-            let comp = score_document_at(
+            let mut comp = score_document_at(
                 &doc,
                 candidate.base_semantic_score,
                 0.0,
@@ -1077,6 +1098,7 @@ impl MemoryEngine {
                 now,
                 variant,
             );
+            apply_turn_support(&mut comp, support.get(&doc.node_id));
             if let Some(lineage) = supersession_lineage.get(&doc.node_id) {
                 apply_lineage_metadata(&mut doc, lineage);
             }
@@ -1439,6 +1461,28 @@ impl MemoryEngine {
         docs: &[MemoryDocument],
         opts: &EvidenceOptions,
     ) -> DomainResult<EvidencePacket> {
+        self.prepare_with_sources(input, docs, opts)
+            .await
+            .map(|(packet, _)| packet)
+    }
+
+    /// Retain the already-authorized source turns while growing a packet.
+    /// Different context budgets must not cause another hydration request.
+    pub(super) async fn prepare_with_sources(
+        &self,
+        input: &SearchInput,
+        docs: &[MemoryDocument],
+        opts: &EvidenceOptions,
+    ) -> DomainResult<(EvidencePacket, Vec<MemoryDocument>)> {
+        if docs.iter().any(|doc| {
+            input.user_id.trim().is_empty()
+                || input.workspace_id.trim().is_empty()
+                || doc.user_id != input.user_id
+                || doc.workspace_id != input.workspace_id
+                || (!input.generation_id.is_empty() && doc.generation_id != input.generation_id)
+        }) {
+            return Err(DomainError::AccessDenied);
+        }
         let mut packet = EvidencePacket::default();
         let mut source_docs: Vec<MemoryDocument> = Vec::new();
 
@@ -1448,33 +1492,51 @@ impl MemoryEngine {
             } else {
                 opts.max_anchors
             };
-            let mut conv_seqs: HashMap<String, Vec<i32>> = HashMap::new();
+            // Preserve first anchor rank when several conversations compete
+            // for the same space. A hash map's iteration order is randomized.
+            let mut conv_seqs: Vec<(SourceKey<'_>, Vec<i32>)> = Vec::new();
             let mut anchor_count = 0usize;
 
             for doc in docs {
-                if anchor_count >= max_anchors || doc.conversation_id.is_empty() {
+                if anchor_count >= max_anchors {
                     break;
+                }
+                if doc.conversation_id.is_empty() {
+                    continue;
                 }
                 let seqs = source_anchor_sequences(doc);
                 if seqs.is_empty() {
                     continue;
                 }
                 anchor_count += 1;
-                conv_seqs
-                    .entry(doc.conversation_id.clone())
-                    .or_default()
-                    .extend(seqs);
+                let source = source_key(doc);
+                if let Some((_, group)) = conv_seqs.iter_mut().find(|(key, _)| *key == source) {
+                    group.extend(seqs);
+                } else {
+                    conv_seqs.push((source, seqs));
+                }
             }
             packet.diagnostics.anchors = anchor_count;
 
-            for (conv_id, mut seqs) in conv_seqs {
+            // A reader addresses a conversation by user, workspace and
+            // conversation ID. Skip ambiguous revisions instead of guessing
+            // which source owns an otherwise identical sequence number.
+            for (source, mut seqs) in conv_seqs {
+                let conv_id = source.conversation;
+                if docs
+                    .iter()
+                    .any(|doc| doc.conversation_id == conv_id && source_key(doc) != source)
+                {
+                    packet.diagnostics.unavailable += 1;
+                    continue;
+                }
                 seqs.sort_unstable();
                 seqs.dedup();
                 match reader
                     .read_turns(
                         &input.user_id,
                         &input.workspace_id,
-                        &conv_id,
+                        conv_id,
                         &seqs,
                         opts.neighbor_turns,
                     )
@@ -1482,13 +1544,35 @@ impl MemoryEngine {
                 {
                     Ok(turns) => {
                         for turn in turns {
+                            if turn.conversation_id != conv_id
+                                || turn.sequence_num < 0
+                                || turn
+                                    .metadata
+                                    .get("source_conversation_revision")
+                                    .is_some_and(|raw| {
+                                        source.revision.is_some_and(|rev| raw.as_i64() != Some(rev))
+                                    })
+                                || !seqs.iter().any(|seq| {
+                                    seq.abs_diff(turn.sequence_num) as usize <= opts.neighbor_turns
+                                })
+                            {
+                                packet.diagnostics.unavailable += 1;
+                                continue;
+                            }
+                            let anchor = seqs.binary_search(&turn.sequence_num).is_ok();
                             let mut meta = turn.metadata;
+                            if let Some(revision) = source.revision {
+                                meta.insert("source_conversation_revision".into(), json!(revision));
+                            }
                             meta.insert("source_context".into(), Value::Bool(true));
-                            meta.insert("source_anchor".into(), Value::Bool(turn.is_anchor));
+                            meta.insert("source_anchor".into(), Value::Bool(anchor));
                             meta.insert("start_sequence".into(), json!(turn.sequence_num));
                             meta.insert("end_sequence".into(), json!(turn.sequence_num));
                             if !turn.speaker.is_empty() {
                                 meta.insert("speaker".into(), Value::String(turn.speaker));
+                            }
+                            if !turn.role.is_empty() {
+                                meta.insert("role".into(), Value::String(turn.role));
                             }
                             source_docs.push(MemoryDocument {
                                 id: format!("turn:{}:{}", turn.conversation_id, turn.sequence_num),
@@ -1498,6 +1582,8 @@ impl MemoryEngine {
                                 ),
                                 user_id: input.user_id.clone(),
                                 workspace_id: input.workspace_id.clone(),
+                                generation_id: source.generation.into(),
+                                partition_id: source.partition.into(),
                                 conversation_id: turn.conversation_id,
                                 memory_type: MemoryType::Segment,
                                 content: turn.text,
@@ -1546,7 +1632,7 @@ impl MemoryEngine {
                 .source_ids
                 .insert(format!("memory-{}", i + 1), doc.id.clone());
         }
-        Ok(packet)
+        Ok((packet, source_docs))
     }
 
     /// Runs memory retrieval and injects `[Memory Context]` system prompt and/or memory tools
@@ -1559,7 +1645,8 @@ impl MemoryEngine {
             return Ok((req, InjectionResult::default()));
         }
 
-        let query = last_user_message(&req.messages);
+        let (query, recorded) = last_user_message(&req.messages);
+        let question_date = recorded.unwrap_or_else(|| self.now().date_naive());
         let ws = if req.workspace_id.trim().is_empty() && !req.user_id.trim().is_empty() {
             personal_workspace_id(&req.user_id)
         } else {
@@ -1596,70 +1683,20 @@ impl MemoryEngine {
         let key_result = key_res?;
         let general_result = general_debug.result;
 
-        let eligible: Vec<MemoryDocument> =
-            merge_injection_memories(&general_result.memories, &key_result.memories)
-                .into_iter()
-                .filter(injection_eligible)
-                .collect();
-
-        let token_budget = if req.max_injection_tokens > 0 {
-            req.max_injection_tokens as usize
-        } else {
-            2048
-        };
-
-        let ev_cfg = self.evidence_config();
-        let base_opts = EvidenceOptions {
-            max_bytes: token_budget.min(64_000) * 4,
-            max_estimated_tokens: token_budget,
-            ..Default::default()
-        };
-        let (mut injected_memories, mut system_prompt) = if ev_cfg.enabled {
-            let scope_input = SearchInput {
-                user_id: req.user_id.clone(),
-                workspace_id: ws.clone(),
-                ..Default::default()
-            };
-            let baseline = self
-                .prepare_evidence(&scope_input, &eligible, &base_opts)
-                .await?;
-            let mut pool = baseline.memories.clone();
-            let mut seen: HashSet<String> =
-                baseline.memories.iter().map(|d| d.id.clone()).collect();
-            let required_ids: Vec<String> =
-                baseline.memories.iter().map(|d| d.id.clone()).collect();
-            for cand in general_debug.candidates.iter().take(50) {
-                if injection_eligible(cand) && seen.insert(cand.id.clone()) {
-                    pool.push(cand.clone());
-                }
-            }
-            let full_opts = EvidenceOptions {
-                required_ids,
-                neighbor_turns: ev_cfg.neighbor_turns,
-                ..base_opts
-            };
-            let packet = self
-                .prepare_evidence(&scope_input, &pool, &full_opts)
-                .await?;
-            (packet.memories, packet.text)
-        } else {
-            let packed = pack_injection_memories(&eligible, token_budget);
-            let prompt = build_injection_system_prompt(&packed);
-            (packed, prompt)
-        };
-
-        if req.inject_context {
-            if system_prompt.is_empty() {
-                system_prompt = build_evidence_system_prompt(&[]);
-            }
-            supplement_injection(
+        let eligible = merge_injection_memories(&general_result.memories, &key_result.memories)
+            .into_iter()
+            .filter(injection_eligible)
+            .collect();
+        let (injected_memories, system_prompt) = self
+            .pack_injection(
                 &general_input,
-                &general_debug.candidates,
-                &mut injected_memories,
-                &mut system_prompt,
-                &base_opts,
-            );
-        }
+                question_date,
+                general_debug.candidates,
+                eligible,
+                req.max_injection_tokens,
+                req.inject_context,
+            )
+            .await?;
 
         let result = SearchResult {
             total: injected_memories.len(),
@@ -1796,16 +1833,21 @@ fn append_memory_tools(tools: &mut Vec<ToolDefinition>, tool_write_enabled: bool
     }
 }
 
-fn last_user_message(messages: &[UnifiedMessage]) -> String {
+fn last_user_message(messages: &[UnifiedMessage]) -> (String, Option<NaiveDate>) {
     for msg in messages.iter().rev() {
         if msg.role == MessageRole::User {
             let text = msg.effective_text();
             if !text.is_empty() {
-                return text;
+                let recorded = msg
+                    .source
+                    .as_ref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s.occurred_at.trim()).ok())
+                    .map(|date| date.date_naive());
+                return (text, recorded);
             }
         }
     }
-    String::new()
+    (String::new(), None)
 }
 
 fn repo_search_types(input: &SearchInput) -> Vec<MemoryType> {
@@ -1953,25 +1995,55 @@ fn conversation_companion_factor(memory_type: &MemoryType) -> f64 {
 
 fn source_anchor_sequences(doc: &MemoryDocument) -> Vec<i32> {
     let mut out = Vec::new();
-    if let Some(start) = doc.metadata.get("start_sequence").and_then(Value::as_i64)
-        && start >= 0
-    {
-        out.push(start as i32);
-        if let Some(end) = doc.metadata.get("end_sequence").and_then(Value::as_i64)
+    let sequence = |v: &Value| i32::try_from(v.as_u64()?).ok();
+    if let Some(start) = doc.metadata.get("start_sequence").and_then(sequence) {
+        out.push(start);
+        if let Some(end) = doc.metadata.get("end_sequence").and_then(sequence)
             && end > start
         {
-            out.push(end as i32);
+            out.push(end);
         }
     }
     if let Some(Value::Array(quotes)) = doc.metadata.get("source_quotes") {
         for q in quotes {
-            if let Some(seq) = q.get("sequence_num").and_then(Value::as_i64)
-                && seq >= 0
-            {
-                out.push(seq as i32);
+            if let Some(seq) = q.get("sequence_num").and_then(sequence) {
+                out.push(seq);
+                if out.len() == 32 {
+                    break;
+                }
             }
         }
     }
-    out.truncate(32);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use memstation_domain::MessageSource;
+
+    #[test]
+    fn the_clock_and_text_come_from_the_same_user_message() {
+        let message = |role, text: &str, time: &str| UnifiedMessage {
+            role,
+            text: text.to_owned(),
+            source: Some(MessageSource {
+                occurred_at: time.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut messages = vec![
+            message(MessageRole::User, "old", "2025-12-30T23:50:00Z"),
+            message(MessageRole::User, "new", " 2026-01-01T00:05:00+09:00 "),
+            message(MessageRole::Assistant, "ignored", "2026-01-02T00:00:00Z"),
+            message(MessageRole::User, "  ", "2026-01-03T00:00:00Z"),
+        ];
+        assert_eq!(
+            last_user_message(&messages),
+            ("new".into(), NaiveDate::from_ymd_opt(2026, 1, 1))
+        );
+        messages.push(message(MessageRole::User, "untimed", "invalid"));
+        assert_eq!(last_user_message(&messages), ("untimed".into(), None));
+    }
 }

@@ -1,0 +1,66 @@
+[
+  {
+    "query": "How much did I personally pay for the weather station?",
+    "first": "I paid $18 for the weather station mounting bracket.",
+    "alternatives": [
+      "I paid $40 for the weather station sensor. It was my entire contribution for the sensor.",
+      "Our club paid $40 for the weather station sensor. I coordinated the purchase and paid none of that bill."
+    ]
+  },
+  {
+    "query": "How many lighthouse tours did I take this month?",
+    "first": "I took a lighthouse tour on March 1.",
+    "alternatives": [
+      "The March 12 lighthouse tour went ahead. I was on it.",
+      "The March 12 lighthouse tour was cancelled. I never went."
+    ]
+  },
+  {
+    "query": "How much did I spend on kiln rentals?",
+    "first": "I paid $37 for the Monday kiln rental.",
+    "alternatives": [
+      "The $37 kiln rental I mentioned was that same Monday booking.",
+      "I paid another $37 for a separate kiln rental on Tuesday."
+    ]
+  },
+  {
+    "query": "How many seed trays did I collect last month?",
+    "first": "I collected four seed trays in February.",
+    "alternatives": [
+      "The two additional seed trays I collected were handed over on February 28.",
+      "The two additional seed trays I collected were handed over on March 1."
+    ]
+  },
+  {
+    "query": "How many hours did I spend on trail maintenance?",
+    "first": "I spent two hours on trail maintenance on Wednesday.",
+    "alternatives": [
+      "My corrected trail maintenance time for Wednesday was three hours. That replaces my original figure.",
+      "On Thursday, I spent another three hours on trail maintenance. Wednesday's figure was right."
+    ]
+  },
+  {
+    "query": "How many printmaking sessions did I attend?",
+    "first": "I attended two printmaking sessions last week.",
+    "alternatives": [
+      "I just attended another printmaking session today, March 14.",
+      "I just attended another printmaking session today, March 24."
+    ]
+  },
+  {
+    "query": "折扣和退款后，我在木工材料上一共花了多少钱？",
+    "first": "我买木工材料实际付了 86 元，已经扣掉了折扣。",
+    "alternatives": [
+      "木工材料商店说可以退 12 元，我还没申请。",
+      "木工材料商店退了 12 元，已经到账。"
+    ]
+  },
+  {
+    "query": "How many cartons of tiles did I buy?",
+    "first": "I bought three cartons of tiles for the kitchen.",
+    "alternatives": [
+      "For the porch, I bought two cartons of tiles. Each carton contains twelve tiles.",
+      "For the porch, I bought two individual tiles. I did not buy another carton of tiles."
+    ]
+  }
+]

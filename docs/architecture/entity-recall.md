@@ -78,10 +78,12 @@ coalescing is claimed.
 `entity_score` is a retrieval relevance signal, not confidence in a fact. A name
 match starts at `0.65 / sqrt(1 + log(occurrences))`; larger posting lists, edge
 weights and edge confidence can reduce a linked record's contribution. Repeated
-mentions never accumulate as independent corroboration. The strongest keyword,
-vector, entity or graph signal is used before importance/time/staleness factors
-under `hybrid_v2`. A validated reranker remains authoritative for final relevance
-under `relevance_v1`; entity evidence does not get added again after reranking.
+mentions never accumulate as independent corroboration. Under `hybrid_v2`,
+direct lexical and vector relevance competes with entity, graph and
+[source turn relevance](reranking.md#scoring) before the importance, time
+and staleness factors apply. Speaker text can support a directly recalled turn
+without establishing actor identity. Under `relevance_v1`, a validated reranker
+supplies the final relevance.
 
 REST and gRPC search results expose `entity_recall` with `status`, `cache_hit`,
 `query_entities`, `matched_nodes`, and `latency_ms`. GraphQL exposes `entityRecall`.

@@ -137,6 +137,14 @@ System settings or with `MEMSTATION_RERANK_CANDIDATE_MULTIPLIER`,
 A wider pool can improve recall and increases Stage-1 scoring work. With
 cascade reranking enabled, Stage 2 refines up to 20 candidates by default.
 
+For nonempty queries that include conversation segments, the lexical and dense
+requests use the configured candidate formula with twice the requested result
+count. The independent prefetch floor remains `4 × min(top_n, 50)`. At the
+default gateway limit of eight, each request can collect 96 candidates. A
+Key Memory-only lookup uses the ordinary window. Graph expansion, model
+admission and final result limits remain separate. The additional candidates
+can increase retrieval work without adding another retrieval request.
+
 For quantitative queries, the inverted index can also seek common English
 spellings, symbols and Chinese names for the same unit of distance, mass,
 volume or time. For example, a question in kilometers can find a recorded
@@ -175,10 +183,27 @@ Historical validity, explicit time filters and authorization still run before ra
 Without a configured model, or when inference fails validation, bounded hybrid
 relevance combines dense and BM25 lexical agreement (`primary + (1 - primary) * secondary * 0.50`
 when both channels fire, preserving single-channel scores when only one fires) then takes
-`clamp(max(direct, entity, graph), 0, 1)` with the same bounded secondary factors. Invalid batches apply atomically: they never partly overwrite
-scores. Components identify `relevance_v1` or `hybrid_v2` according to the signal
-actually used. These are diagnostic labels, not configurable alternate policies.
+`clamp(max(direct, entity, graph, source_turn_score), 0, 1)` with the same bounded
+secondary factors. Invalid batches preserve the first-stage scores.
+Components identify `relevance_v1` or `hybrid_v2` according to the signal
+actually used.
 Clear the model reference to disable reranking. Removed settings are rejected.
+
+For an attributed single source turn with positive direct relevance `d`, a
+speaker name mentioned in the query contributes `s = 0.25` when entity
+signals are active. This text match has no effect on identity or permissions.
+With relation signals active, either immediate neighbor can supply context.
+For each neighbor let `n` be its direct score and `m` the smaller of its
+dense and lexical scores. The adjacent contribution `a` is the maximum of
+`0.25 × n × (n + m) / 2` across eligible neighbors. Missing signals contribute
+zero. Debug components report `source_turn_score = d + d × (1 - d) × (s + a)`
+only when it improves hybrid relevance.
+
+Both turns must already be authorized positive matches in the same user,
+workspace, partition, generation, conversation and positive source revision.
+Superseded records and ambiguous positions are excluded. The calculation
+uses original direct scores for one hop. It performs no additional reads
+and leaves validated model scores, including zero, unchanged.
 
 ## Candidate selection and evaluation
 

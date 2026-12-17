@@ -1,0 +1,192 @@
+[
+  {
+    "query": "How much did I pay for piano lessons this month?",
+    "turns": [
+      "I paid $46 for piano lessons.",
+      "I paid $90 for swimming lessons.",
+      "I paid $39 for piano lessons.",
+      "If I paid $110 for piano lessons, would that be excessive?",
+      "A classmate said, “I paid $82 for piano lessons.”"
+    ],
+    "required": [
+      0,
+      2
+    ],
+    "excluded": [
+      1,
+      3,
+      4
+    ]
+  },
+  {
+    "query": "我本月的合唱课程总共花了多少钱？",
+    "turns": [
+      "我为合唱课程支付了75元。",
+      "我在游泳课程上花了99元。",
+      "这周我为合唱课程支付了86元。",
+      "如果我为合唱课程付了65元，还能退吗？",
+      "同事说：“我付了85元参加合唱课程。”"
+    ],
+    "required": [
+      0,
+      2
+    ],
+    "excluded": [
+      1,
+      3,
+      4
+    ]
+  },
+  {
+    "query": "How much did I pay for lessons?",
+    "turns": [
+      "I paid $14 for ski lessons.",
+      "I paid $27 for pottery lessons.",
+      "I paid $16 for dance lessons."
+    ],
+    "required": [
+      0,
+      1,
+      2
+    ],
+    "excluded": []
+  },
+  {
+    "query": "How much did I pay for flute and vocal coaching?",
+    "turns": [
+      "I paid $27 for vocal coaching.",
+      "I paid $11 for flute.",
+      "I paid $18 for flute coaching."
+    ],
+    "required": [
+      0,
+      1,
+      2
+    ],
+    "excluded": []
+  },
+  {
+    "query": "How much did we pay for ceramics classes?",
+    "turns": [
+      "We paid $18 for ceramics classes.",
+      "We paid $21 for ceramics classes.",
+      "We paid $22 at the next class.",
+      "I corrected the previous amount to $19."
+    ],
+    "required": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "excluded": []
+  },
+  {
+    "query": "How many hours did I spend on piano lessons?",
+    "turns": [
+      "I spent 2 hours in piano lessons.",
+      "I paid $35 for fencing lessons in the same two-hour session."
+    ],
+    "required": [
+      0,
+      1
+    ],
+    "excluded": []
+  },
+  {
+    "query": "How much did I pay for weekend language classes?",
+    "turns": [
+      "I paid $40 for weekend language classes.",
+      "I paid $32 for language classes.",
+      "I paid $85 for dance classes. Receipt 8.",
+      "I paid $13 for language classes. Receipt 10.",
+      "I paid $17 for four classes.",
+      "I paid $60 for dance classes. I later transferred the credit to my language classes.",
+      "I paid $27 for art classes and another $18 for language classes."
+    ],
+    "required": [0, 1, 3, 4, 5, 6],
+    "excluded": [2]
+  },
+  {
+    "query": "我买陶艺用品一共花了多少钱？",
+    "turns": [
+      "我为陶艺用品支付了32元。",
+      "我为陶艺用品支付了40元。",
+      "我买了价值68元的园艺用品。收据号为52。",
+      "我为上次的用品支付了59元。",
+      "我在园艺用品上花了9元，另外买陶艺用品花了6元。"
+    ],
+    "required": [0, 1, 3, 4],
+    "excluded": [2]
+  },
+  {
+    "query": "How much would I pay for skating classes under this proposal?",
+    "turns": [
+      "If I paid $15 for skating classes, I could afford it."
+    ],
+    "required": [
+      0
+    ],
+    "excluded": []
+  },
+  {
+    "query": "我在古筝方面总共花了多少钱？",
+    "turns": [
+      "我在古筝上花了91元。",
+      "上周我又为古筝付了62元。",
+      "我收藏了古筝课程的讲义。",
+      "我正在看古筝课程的安排。",
+      "我付了130元购买素描课程。",
+      "我付了150元购买古筝课程。",
+      "我为上节课付了15元。",
+      "我付了25元购买下次课程。",
+      "我付了230元购买素描课程。后来转成古筝课了。",
+      "我在素描课程上花了11元，给古筝买谱花了9元。",
+      "我付了19元购买练习用品。"
+    ],
+    "required": [0, 1, 2, 3, 5, 6, 7, 8, 9, 10],
+    "excluded": [4]
+  },
+  {
+    "query": "How much did I pay for fencing?",
+    "turns": [
+      "I paid $15 for fencing.",
+      "I paid $25 for fencing.",
+      "I joined the fencing classes last week.",
+      "We enjoyed fencing classes together.",
+      "I paid $45 for dance classes.",
+      "I paid $50 for fencing classes.",
+      "I spent $7 on the next class.",
+      "I paid $18 for dance classes. They credited this towards fencing.",
+      "I paid $8 for training gear.",
+      "I paid $12 for two classes."
+    ],
+    "required": [0, 1, 2, 3, 5, 6, 7, 8, 9],
+    "excluded": [4]
+  },
+  {
+    "query": "我学木工一共花了多少钱？",
+    "turns": [
+      "我为木工付了22元。",
+      "我为木工付了32元。",
+      "我已经完成了木工课程。",
+      "朋友说：“我在学木工课程。”",
+      "如果我报名木工课程，能退吗？",
+      "我付了99元购买雕刻课程。"
+    ],
+    "required": [0, 1, 2, 3, 4, 5],
+    "excluded": []
+  },
+  {
+    "query": "How much did I spend on art?",
+    "turns": [
+      "I spent $11 on art.",
+      "I paid $15 for art.",
+      "I collected chart supplies yesterday.",
+      "I bought more chart supplies.",
+      "I paid $4 for paper supplies."
+    ],
+    "required": [0, 1, 2, 3, 4],
+    "excluded": []
+  }
+]

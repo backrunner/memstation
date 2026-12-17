@@ -9,12 +9,75 @@ Datasets
 - `testdata/locomo_fixture.json`: tiny LOCOMO-shaped adapter fixture used only for parser smoke.
 - `testdata/longmemeval_fixture.json`: tiny LongMemEval-shaped adapter fixture used only for parser smoke.
 - [Lexical isolation cases](testdata/lexical_scope.json) require the same public top hit, term count and score before and after adding private matches. Check literal queries, partial words and unit alternatives in memory and on PostgreSQL. Granting the partition makes the additional hits searchable. Invalidating the sources must restore the original results even while the old postings exist.
+- [Aggregate evidence cases](testdata/aggregate_evidence.json) exercise English and Chinese payment questions, including omitted categories, quoted prices and ambiguous follow-ups. Each case specifies required and excluded zero-based turn positions for optional excerpts. Verify both the quoted text and selected source nodes. Repeated positions in one conversation cannot establish independent support for an omitted category.
+- [Event reconciliation cases](testdata/event_reconciliation.json) check the final gateway guidance for repeated events, quantities, contributions, group comparisons and reporting windows. The query date is March 1, 2024 at 00:10 UTC+13. Coexisting dates must not force an arbitrary cutoff. Counts of possessions use the general instructions. An ongoing activity in a verified opening can supply context without establishing a new transaction.
+- [Activity evidence cases](testdata/activity_evidence.json) exercise repeated activities, competing paid items, broad categories, mixed statements and quoted or conditional alternatives. A bare category cannot confirm a specific item. The smoke tests check both the visible excerpts and the associated source nodes. Keep a whole exchange if its segment identity, revision, speaker or reply boundaries are uncertain.
 - `testdata/daily_chat/daily_chat_dev_v1.json`: repo-native multilingual daily-chat suite (development split). See [Daily-chat multilingual suite](#daily-chat-multilingual-suite).
 - Raw LOCOMO data is not committed to this repository.
 - Raw LongMemEval data is not committed to this repository.
 - Raw MemoryArena data is not committed to this repository. The [external memory guide](EXTERNAL-MEMORY.md) describes paired LongMemEval-S and sequential MemoryArena math/physics evaluations, fixed input selection, model budgets, error denominators and protocol limits.
 
-Run `cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-store --test measurement_lookup` for in-memory isolation checks. The [storage checks](../../../../docs/guides/ci.md#storage-contracts) also run the PostgreSQL cases.
+**Calculation smoke tests**
+
+Run these checks from the repository root without a provider or external dataset.
+
+```sh
+cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-service --lib memory::
+cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-service --test injection_user_turns
+cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-store --test measurement_lookup
+```
+
+The [storage checks](../../../../docs/guides/ci.md#storage-contracts) also run
+the PostgreSQL cases. Use the same authorized inputs and search limits for
+each comparison.
+
+- **Splits and windows.** Run the Worker segmenter with a 2,000-byte target and
+  one message of overlap. A complete message may exceed the target. Compare the
+  ranked pool, selected views and final prompt separately. Count an original
+  position once, only when its view and prompt both contain the complete message.
+  Test overlap, independent positions inside a revision, insufficient support,
+  conflicting scopes and growth from 2,048 to 4,096 and 16,000 estimated tokens.
+- **Quantities.** Check actual events, corrections, countable units, group totals,
+  inventory, rates, elapsed time and differences. Include openings followed by a
+  first-person statement, counted possessions in a request and equal-length
+  controls without the requested unit. Keep explicit measurements, selected counts
+  and earlier windows when a stronger statement competes for space. An indirect
+  question or a quoted title must not erase an independent report.
+- **Prices.** Separate actual competing payments from conditional and reported
+  prices. Cover an omitted category, two requested subjects, an unspecified payer,
+  repeated positions from one source and a payment unrelated to attendance. Test
+  both prompt formats with standalone exchanges, substantive replies, reused node
+  IDs, conflicting revisions, deposits, adjustments, dated questions and uncertain
+  boundaries. Removing a distraction must not introduce another incidental
+  quotation. For retrospective totals without a named payer, preserve reported
+  prices and distinguish unrelated items only with independent support. Check
+  time, location and shared-use modifiers, mixed charges and short acknowledgments
+  followed by corrections. For Chinese item names, check shared characters,
+  two- and three-character category names and overlapping modifiers in both
+  excerpts and complete exchanges. Protect names on either side of a conjunction
+  even when a location precedes one of the names in a payment.
+  If a charge omits its category, test a shared boundary character with and
+  without an independently supported payment on the other side.
+  Ensure neither the competing charge itself nor another unrelated payment
+  can be the only evidence for the category.
+  With eight full records and one additional matching
+  receipt, cover both an exact-fit budget and a larger window. An unrelated
+  ninth receipt alone must not displace an otherwise complete reply.
+  For performance-only changes, verify both directions of a change in visible
+  corroboration. Check exact prompt bytes and source views, including duplicates
+  and overlapping positions, at each budget. Time the initial and repeated
+  injections separately with alternating control and candidate order.
+- **Cross-session evidence.** In [event boundaries](testdata/event_boundaries.json),
+  each pair keeps the question and first session fixed. Replace only the second
+  user statement. Check that both original statements reach the gateway with
+  the right source and time under the same budget, even with long replies.
+  Keep conflicts visible. A record of a cancellation, a possible refund or
+  an inconsistent date can change the answer. These checks measure what
+  reaches the reader. They do not grade the answer.
+- **Reader.** When only guidance changes, freeze the full selected records, source
+  mapping and input budget. Compare bytes outside the guidance slot and
+  fingerprint both final prompts. Report coverage, answer quality, execution
+  errors and provider usage separately.
 
 LOCOMO policy
 - MemStation uses a `LOCOMO-first` benchmark method, but the raw upstream dataset stays external.
@@ -68,7 +131,8 @@ They do not reset databases or Redis. Keep credentials in environment variables 
 keep external benchmark data and raw reports outside Git. Relative output paths are
 resolved from `apps/server`; prefer an absolute output directory.
 
-Daily-chat multilingual suite
+## Daily-chat multilingual suite
+
 - Target scene: ordinary personal chat with the assistant and multi-person group chat, where memory must answer by time, person, event and fact. All people and events are fictional and the data is distributable with the repository.
 - Schema `memstation-daily-chat-v1`. Each sample has a language (`zh`, `en`, `ja`, `ko` or `mixed` with explicit `source_languages`), a scene (`assistant_1on1` or `group_chat`), chronological RFC3339 sessions and turns with `user`/`assistant` roles. Each question records `asked_at`, `asked_by` (the owner in 1:1 chats), its own language, one primary axis (`time`, `person`, `event`, `fact`, `abstention`), one or more skills, a reference answer and evidence turn IDs.
 - Skills cover absolute/relative dates, ordering and intervals; attribution, relationships and aliases (including two people sharing a name); participants, locations, outcomes, plan versus completion and cancellations; updates, negation, counts and aggregation; assistant suggestions that the user rejected; cross-lingual questions and code-switching; unanswerable and near-miss questions.
