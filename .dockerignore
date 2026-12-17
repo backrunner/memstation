@@ -1,10 +1,10 @@
 .git
 # Local plans and validation archives are not build inputs.
-.agents
-.artifacts
-.env
-.env.*
-!.env.example
+**/.agents
+**/.artifacts
+**/.env
+**/.env.*
+!**/.env.example
 **/node_modules
 **/.pnpm-store
 **/.turbo
@@ -14,6 +14,7 @@
 **/coverage
 **/test-results
 **/playwright-report
+**/output/playwright
 **/.DS_Store
 **/__pycache__
 **/*.py[cod]
