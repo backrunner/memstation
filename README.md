@@ -100,6 +100,10 @@ Benchmark runs remain outside default CI; passing a development cohort does not
 establish accuracy on unseen conversations.
 [Reader-only replay and empty-memory diagnostics](apps/server/tests/eval/README.md#reader-only-frozen-evidence-comparison)
 keep prompt changes separate from retrieval improvements and preserve original grades.
+The [LongMemEval preflight and guard](apps/server/tests/eval/EXTERNAL-MEMORY.md#check-paired-longmemeval-results)
+estimate how many misses an input edit could address before a model run, then
+compare visible evidence with every annotated message and isolate score changes
+on identical inputs.
 
 ## Quick start
 

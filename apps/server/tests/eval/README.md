@@ -79,6 +79,28 @@ each comparison.
   fingerprint both final prompts. Report coverage, answer quality, execution
   errors and provider usage separately.
 
+**DeepSeek 1214 reader profile**
+
+For paired reader and judge evaluations through an Ollama endpoint, configure
+the roles explicitly before freezing the plan. Keep endpoint settings and
+credentials in the private environment.
+
+```sh
+export ANSWERER_MODEL='deepseek-v4.1-flash:1214-cloud'
+export JUDGE_MODEL="$ANSWERER_MODEL"
+export LONGMEMEVAL_QA_JUDGE_MODEL="$JUDGE_MODEL"
+export ANSWERER_TEMPERATURE=0 JUDGE_TEMPERATURE=0
+export ANSWERER_REASONING_EFFORT=low JUDGE_REASONING_EFFORT=low
+export ANSWERER_MAX_OUTPUT_TOKENS=4096 JUDGE_MAX_OUTPUT_TOKENS=4096
+```
+
+Verify the installed digest, remote identity `deepseek-v4.1-flash:1214`,
+sampling, output caps and retry policy for the chosen runner. The standalone
+LongMemEval QA script has its own endpoint and judge settings. Record any
+protocol differences. This is remote inference with a same-model judge.
+Separate it from independent grading and from model-free retrieval replays.
+Deployment model selection remains configurable.
+
 LOCOMO policy
 - MemStation uses a `LOCOMO-first` benchmark method, but the raw upstream dataset stays external.
 - As of 2026-03-15, the upstream LOCOMO dataset is distributed under `CC BY-NC 4.0`.
@@ -90,6 +112,7 @@ LongMemEval policy
 - MemStation supports both evidence retrieval/ranking benchmarking and the official-style QA auto-eval prompt flow.
 - For retrieval parity with the official repo, abstention questions are skipped because they do not have positive evidence locations.
 - QA auto-eval keeps abstention questions and judges `question_id + hypothesis` files against the raw LongMemEval reference data.
+- For [paired LongMemEval checks](EXTERNAL-MEMORY.md#check-paired-longmemeval-results), freeze all marked messages and the complete reader input digests for both controls and the candidate. Use `longmemeval-preflight` to estimate the scope of a reader edit before spending tokens. After the full run, inspect persistent misses by evidence coverage and count flips on identical inputs separately. Keep annotations out of reader requests.
 - Embedding-model leaderboards such as MTEB, BEIR, and MIRACL are optional provider bake-off inputs only. They are not MemStation long-memory release gates.
 
 Commands

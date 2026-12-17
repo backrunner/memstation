@@ -45,6 +45,8 @@ pub enum EvalCommand {
     QaEval(EvalQaEvalArgs),
     /// Guard candidate LOCOMO reports against baseline regressions and denominator/protocol drift.
     LocomoGuard(EvalLocomoGuardArgs),
+    /// Estimate the best possible paired improvement from changed inputs, offline.
+    LongmemevalPreflight(longmemeval_guard::PlanArgs),
     /// Check paired LongMemEval answers and visible evidence against two frozen controls.
     LongmemevalGuard(longmemeval_guard::GuardArgs),
     /// Run end-to-end LOCOMO or daily-chat ingestion, retrieval, answering, judging, or rescoring.
@@ -205,6 +207,7 @@ pub async fn run_eval(cmd: EvalCommand) -> Result<()> {
             let _ = run_locomo_guard(&args)?;
             Ok(())
         }
+        EvalCommand::LongmemevalPreflight(args) => longmemeval_guard::inspect(&args),
         EvalCommand::LongmemevalGuard(args) => longmemeval_guard::run(&args),
         EvalCommand::LocomoPipeline(args) => {
             let _ = run_locomo_pipeline(&args).await?;
@@ -340,6 +343,11 @@ fn write_private_json(path: &Path, value: &Value, exclusive: bool) -> Result<()>
     rendered.push('\n');
     let mut opts = OpenOptions::new();
     opts.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
     if exclusive {
         opts.create_new(true);
     } else {
@@ -353,7 +361,7 @@ fn write_private_json(path: &Path, value: &Value, exclusive: bool) -> Result<()>
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
 }

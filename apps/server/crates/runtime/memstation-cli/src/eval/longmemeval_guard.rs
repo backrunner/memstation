@@ -2,7 +2,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write,
     path::PathBuf,
 };
 
@@ -10,20 +9,26 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::sha256_hex;
+use super::{sha256_hex, write_private_json};
 use crate::eval_runner::{binomial_upper_tail, exact_mcnemar_p};
 
 #[derive(Debug, Clone, clap::Args)]
-pub struct GuardArgs {
+pub struct PlanArgs {
     #[arg(long)]
     plan: PathBuf,
     #[arg(long)]
     plan_sha256: String,
-    #[arg(long)]
-    report: PathBuf,
-    /// Write a new verdict even when the quality check fails.
+    /// Create a new result file. Existing results are never overwritten.
     #[arg(long)]
     out: PathBuf,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct GuardArgs {
+    #[command(flatten)]
+    files: PlanArgs,
+    #[arg(long)]
+    report: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -58,12 +63,19 @@ struct Control {
     // Defined by the frozen reference ranking, never by the candidate's hits.
     tail: bool,
     prompt_sha256: String,
+    anchor_prompt_sha256: String,
+    current_prompt_sha256: String,
+    // The complete annotation set is independent of retrieval depth and all runs.
+    #[serde(deserialize_with = "evidence_ids")]
+    required: BTreeSet<String>,
     anchor: Outcome,
     anchor_repeat: Outcome,
     current: Outcome,
     current_repeat: Outcome,
     // Union of marked messages visible in either control on each surface.
+    #[serde(deserialize_with = "evidence_ids")]
     main: BTreeSet<String>,
+    #[serde(deserialize_with = "evidence_ids")]
     gateway: BTreeSet<String>,
 }
 
@@ -75,7 +87,9 @@ struct Row {
     outcome: Outcome,
     calls: u64,
     tokens: u64,
+    #[serde(deserialize_with = "evidence_ids")]
     main: BTreeSet<String>,
+    #[serde(deserialize_with = "evidence_ids")]
     gateway: BTreeSet<String>,
 }
 
@@ -150,6 +164,101 @@ impl Group {
     }
 }
 
+fn evidence_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeSet<String>, D::Error> {
+    let mut ids = BTreeSet::new();
+    for id in Vec::<String>::deserialize(d)? {
+        if id.is_empty() || id.trim() != id || !ids.insert(id) {
+            return Err(serde::de::Error::custom("invalid or duplicate evidence ID"));
+        }
+    }
+    Ok(ids)
+}
+
+// Completeness is measured against all labeled positions, including positions
+// missed by every arm. The control union only measures regressions.
+#[derive(Default, Serialize)]
+struct Answers {
+    correct: usize,
+    wrong: usize,
+    errors: usize,
+    persistent_misses: Vec<String>,
+}
+
+#[derive(Default, Serialize)]
+struct Coverage {
+    unmarked: Answers,
+    missing: Answers,
+    partial: Answers,
+    complete: Answers,
+}
+
+impl Coverage {
+    fn record(&mut self, required: usize, seen: usize, row: &Row, persistent: bool) {
+        let bucket = if required == 0 {
+            &mut self.unmarked
+        } else if seen == 0 {
+            &mut self.missing
+        } else if seen < required {
+            &mut self.partial
+        } else {
+            &mut self.complete
+        };
+        match row.outcome {
+            Outcome::Correct => bucket.correct += 1,
+            Outcome::Wrong => bucket.wrong += 1,
+            Outcome::Error => bucket.errors += 1,
+        }
+        if persistent {
+            bucket.persistent_misses.push(row.id.clone());
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
+struct PromptGroup {
+    n: usize,
+    #[serde(flatten)]
+    comparison: Comparison,
+}
+
+#[derive(Default, Serialize)]
+struct PromptSplit {
+    unchanged: PromptGroup,
+    changed: PromptGroup,
+}
+
+impl PromptSplit {
+    fn record(&mut self, input: &str, outcome: Outcome, repeat: Outcome, row: &Row) {
+        let group = if input == row.prompt_sha256 {
+            &mut self.unchanged
+        } else {
+            &mut self.changed
+        };
+        group.n += 1;
+        group.comparison.record(outcome, repeat, row.outcome);
+    }
+}
+
+#[derive(Default, Serialize)]
+struct Diagnostics {
+    main: Coverage,
+    gateway: Coverage,
+    vs_anchor: PromptSplit,
+    vs_current: PromptSplit,
+}
+
+impl Diagnostics {
+    fn record(&mut self, c: &Control, r: &Row, persistent: bool) {
+        let n = c.required.len();
+        self.main.record(n, r.main.len(), r, persistent);
+        self.gateway.record(n, r.gateway.len(), r, persistent);
+        self.vs_anchor
+            .record(&c.anchor_prompt_sha256, c.anchor, c.anchor_repeat, r);
+        self.vs_current
+            .record(&c.current_prompt_sha256, c.current, c.current_repeat, r);
+    }
+}
+
 const GROUPS: [&str; 7] = [
     "abstention",
     "knowledge-update",
@@ -167,37 +276,115 @@ fn is_digest(value: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-fn evaluate(plan: &Plan, report: &Report) -> Result<Value> {
-    use Outcome::{Correct, Error};
+fn validate_plan(plan: &Plan) -> Result<()> {
     let n = plan.controls.len();
-    ensure!(n >= 200 && report.rows.len() == n, "incomplete cohort");
+    ensure!(n >= 200, "incomplete cohort");
     ensure!(
-        is_digest(&plan.protocol_sha256) && plan.protocol_sha256 == report.protocol_sha256,
-        "protocol fingerprint mismatch"
+        is_digest(&plan.protocol_sha256),
+        "invalid protocol fingerprint"
     );
     let mut ids = BTreeSet::new();
+    let mut sizes = BTreeMap::new();
+    for c in &plan.controls {
+        ensure!(
+            is_digest(&c.id) && ids.insert(&c.id),
+            "invalid or duplicate case"
+        );
+        ensure!(
+            is_digest(&c.prompt_sha256)
+                && is_digest(&c.current_prompt_sha256)
+                && is_digest(&c.anchor_prompt_sha256),
+            "invalid prompt digest for {}",
+            c.id
+        );
+        ensure!(GROUPS.contains(&c.group.as_str()), "unknown group");
+        *sizes.entry(&c.group).or_insert(0usize) += 1;
+        ensure!(
+            !c.tail || c.group != "abstention",
+            "abstention has no marked evidence"
+        );
+        ensure!(
+            c.required.is_empty() == (c.group == "abstention")
+                && c.main.is_subset(&c.required)
+                && c.gateway.is_subset(&c.required),
+            "invalid control evidence labels for {}",
+            c.id
+        );
+    }
+    ensure!(
+        sizes.len() == GROUPS.len() && sizes.values().all(|count| count * GROUPS.len() == n),
+        "expected seven balanced groups"
+    );
+    Ok(())
+}
+
+// A bound on flips the edit itself could explain if unchanged prompts
+// reproduce their original outcomes. Never feed these counts to a reader.
+fn preflight(plan: &Plan) -> Result<Value> {
+    validate_plan(plan)?;
+    let errors = plan
+        .controls
+        .iter()
+        .filter(|c| {
+            [c.anchor, c.anchor_repeat, c.current, c.current_repeat].contains(&Outcome::Error)
+        })
+        .count();
+    let bound = |control: fn(&Control) -> (&str, Outcome, Outcome)| {
+        let (mut changed, mut changed_wrong, mut unchanged_wrong) = (0usize, 0usize, 0usize);
+        let mut repeat = Pair::default();
+        for c in &plan.controls {
+            let (input, original, rerun) = control(c);
+            repeat.record(original, rerun);
+            if c.prompt_sha256 != input {
+                changed += 1;
+                changed_wrong += usize::from(original == Outcome::Wrong);
+            } else {
+                unchanged_wrong += usize::from(original == Outcome::Wrong);
+            }
+        }
+        json!({
+            "changed":changed, "changed_wrong":changed_wrong, "unchanged_wrong":unchanged_wrong,
+            "repeat":repeat,
+            "best_case_p":(errors == 0).then(|| exact_mcnemar_p(changed_wrong, 0)),
+        })
+    };
+    Ok(json!({
+        "n":plan.controls.len(), "protocol_sha256":plan.protocol_sha256, "control_error_cases":errors,
+        "vs_anchor":bound(|c| (&c.anchor_prompt_sha256,c.anchor,c.anchor_repeat)),
+        "vs_current":bound(|c| (&c.current_prompt_sha256,c.current,c.current_repeat)),
+    }))
+}
+
+fn evaluate(plan: &Plan, report: &Report) -> Result<Value> {
+    use Outcome::{Correct, Error};
+    validate_plan(plan)?;
+    let n = plan.controls.len();
+    ensure!(report.rows.len() == n, "incomplete cohort");
+    ensure!(
+        plan.protocol_sha256 == report.protocol_sha256,
+        "protocol fingerprint mismatch"
+    );
     let mut groups = BTreeMap::<_, Group>::new();
     let (mut tail, mut non_tail) = (Group::default(), Group::default());
     let (mut anchor, mut current) = (Comparison::default(), Comparison::default());
     let (mut calls, mut tokens) = (0u64, 0u64);
+    let mut overall = Diagnostics::default();
+    let mut diagnostics = BTreeMap::<&str, Diagnostics>::new();
     let mut issues = Vec::new();
     let mut changes = Vec::new();
     let mut stable = 0;
-    // Both journals must follow the frozen order. A zip alone cannot detect duplicates.
+    // The plan already has unique identifiers. Require the identical sequence.
     for (c, r) in plan.controls.iter().zip(&report.rows) {
+        ensure!(c.id == r.id, "unpaired case");
         ensure!(
-            is_digest(&c.id) && ids.insert(&c.id) && c.id == r.id,
-            "invalid or unpaired case"
-        );
-        ensure!(
-            is_digest(&c.prompt_sha256) && c.prompt_sha256 == r.prompt_sha256,
+            c.prompt_sha256 == r.prompt_sha256,
             "prompt drift for {}",
             c.id
         );
-        ensure!(GROUPS.contains(&c.group.as_str()), "unknown group");
         ensure!(
-            !c.tail || c.group != "abstention",
-            "abstention has no marked evidence"
+            r.main.is_subset(&c.required) && r.gateway.is_subset(&c.required),
+            "invalid evidence labels for {}",
+            c.id
         );
         groups.entry(&c.group).or_default().record(c, r.outcome);
         if c.tail {
@@ -221,6 +408,13 @@ fn evaluate(plan: &Plan, report: &Report) -> Result<Value> {
         let stable_loss = consistent && r.outcome != Correct;
         let control_error = prior.contains(&Error);
         let candidate_error = r.outcome == Error || r.calls != 2 || r.tokens == 0;
+        let persistent =
+            prior == [Outcome::Wrong; 4] && r.outcome == Outcome::Wrong && !candidate_error;
+        overall.record(c, r, persistent);
+        diagnostics
+            .entry(&c.group)
+            .or_default()
+            .record(c, r, persistent);
         // Keep flips separate from gate failures. A repeat can disagree even
         // when the candidate matches the original run.
         if prior.iter().any(|&before| before != r.outcome) {
@@ -238,10 +432,6 @@ fn evaluate(plan: &Plan, report: &Report) -> Result<Value> {
             );
         }
     }
-    ensure!(
-        groups.len() == GROUPS.len() && groups.values().all(|g| g.n * GROUPS.len() == n),
-        "expected seven balanced groups"
-    );
     let mut reasons = Vec::new();
     if calls > plan.max_calls || tokens > plan.max_tokens {
         reasons.push("candidate exceeded budget".to_owned());
@@ -260,30 +450,40 @@ fn evaluate(plan: &Plan, report: &Report) -> Result<Value> {
     Ok(
         json!({"passed": reasons.is_empty(), "reasons":reasons, "n":n, "correct":correct,
         "groups":groups, "tail":tail, "non_tail":non_tail,
+        "diagnostics":{"all":overall,"groups":diagnostics},
         "stable":stable, "issues":issues, "changes":changes, "anchor":a, "current":b,
         "calls":calls, "tokens":tokens, "protocol_sha256":plan.protocol_sha256}),
     )
 }
 
-pub(super) fn run(args: &GuardArgs) -> Result<()> {
+fn load_plan(args: &PlanArgs) -> Result<Plan> {
     let plan = fs::read(&args.plan)?;
     ensure!(
         sha256_hex(&plan) == args.plan_sha256,
         "plan fingerprint mismatch"
     );
+    Ok(serde_json::from_slice(&plan)?)
+}
+
+fn write_result(args: &PlanArgs, result: &mut Value) -> Result<()> {
+    result["plan_sha256"] = json!(args.plan_sha256);
+    write_private_json(&args.out, result, true)
+}
+
+pub(super) fn inspect(args: &PlanArgs) -> Result<()> {
+    write_result(args, &mut preflight(&load_plan(args)?)?)
+}
+
+pub(super) fn run(args: &GuardArgs) -> Result<()> {
+    let plan = load_plan(&args.files)?;
     let report = fs::read(&args.report)?;
-    let mut verdict = evaluate(
-        &serde_json::from_slice(&plan)?,
-        &serde_json::from_slice(&report)?,
-    )?;
-    verdict["plan_sha256"] = json!(args.plan_sha256);
+    let mut verdict = evaluate(&plan, &serde_json::from_slice(&report)?)?;
     verdict["report_sha256"] = json!(sha256_hex(&report));
-    let mut out = fs::File::create_new(&args.out)?;
-    writeln!(out, "{}", serde_json::to_string_pretty(&verdict)?)?;
+    write_result(&args.files, &mut verdict)?;
     ensure!(
         verdict["passed"] == true,
         "LongMemEval guard failed. See {}",
-        args.out.display()
+        args.files.out.display()
     );
     Ok(())
 }
@@ -293,6 +493,30 @@ mod tests {
     use super::*;
     use Outcome::{Correct, Error, Wrong};
 
+    #[test]
+    fn keep_diagnostics_private_and_never_replace_a_verdict() {
+        let args = PlanArgs {
+            plan: PathBuf::from("frozen.json"),
+            plan_sha256: sha256_hex(b"frozen"),
+            out: std::env::temp_dir().join(format!("longmemeval-{}.json", uuid::Uuid::new_v4())),
+        };
+        let mut result = json!({"passed":false});
+        write_result(&args, &mut result).unwrap();
+        assert!(write_result(&args, &mut json!({"passed":true})).is_err());
+        let saved: Value = serde_json::from_slice(&fs::read(&args.out).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            json!({"plan_sha256":args.plan_sha256,"passed":false})
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&args.out).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        fs::remove_file(args.out).unwrap();
+    }
+
     fn cohort() -> (Plan, Report) {
         let protocol_sha256 = sha256_hex(b"frozen");
         let mut controls = Vec::new();
@@ -301,13 +525,21 @@ mod tests {
             let id = sha256_hex(format!("input-{i}").as_bytes());
             let prompt_sha256 = sha256_hex(format!("prompt-{i}").as_bytes());
             let base = if i < 14 { Wrong } else { Correct };
-            let main = BTreeSet::from(["first".into()]);
-            let gateway = BTreeSet::from(["second".into()]);
+            let required = if GROUPS[i % 7] == "abstention" {
+                BTreeSet::new()
+            } else {
+                BTreeSet::from(["first".into(), "second".into()])
+            };
+            let main = required.iter().take(1).cloned().collect::<BTreeSet<_>>();
+            let gateway = required.clone();
             controls.push(Control {
                 id: id.clone(),
                 group: GROUPS[i % 7].into(),
                 tail: false,
                 prompt_sha256: prompt_sha256.clone(),
+                anchor_prompt_sha256: sha256_hex(format!("anchor-{i}").as_bytes()),
+                current_prompt_sha256: sha256_hex(format!("current-{i}").as_bytes()),
+                required,
                 anchor: base,
                 anchor_repeat: base,
                 current: base,
@@ -412,6 +644,7 @@ mod tests {
         let missing = json!({
             "id": "case", "group": "knowledge-update", "prompt_sha256": "prompt",
             "anchor": "wrong", "anchor_repeat": "wrong", "current": "correct",
+            "anchor_prompt_sha256": "digest", "current_prompt_sha256": "digest", "required": ["m"],
             "current_repeat": "correct", "main": [], "gateway": []
         });
         assert!(serde_json::from_value::<Control>(missing).is_err());
@@ -443,12 +676,12 @@ mod tests {
     #[test]
     fn equal_evidence_counts_cannot_mask_swapped_messages() {
         let (p, mut r) = cohort();
-        r.rows[1].main = BTreeSet::from(["replacement".into()]);
+        r.rows[1].main = BTreeSet::from(["second".into()]);
         r.rows[2].gateway.clear();
         let v = evaluate(&p, &r).unwrap();
         assert_eq!(v["passed"], false);
         assert_eq!(v["issues"][0]["lost_main"], 1);
-        assert_eq!(v["issues"][1]["lost_gateway"], 1);
+        assert_eq!(v["issues"][1]["lost_gateway"], 2);
     }
 
     #[test]
@@ -466,6 +699,145 @@ mod tests {
         let (p, mut r) = cohort();
         r.rows[0].tokens += 1;
         assert_eq!(evaluate(&p, &r).unwrap()["passed"], false);
+    }
+
+    #[test]
+    fn repeated_miss_with_all_marks_is_not_a_lost_source() {
+        let (p, mut r) = cohort();
+        r.rows[2].outcome = Wrong;
+        let v = evaluate(&p, &r).unwrap();
+        assert!(v["issues"].as_array().unwrap().is_empty());
+        assert!(
+            !v["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["id"] == r.rows[2].id)
+        );
+        let group = &v["diagnostics"]["groups"]["multi-session"];
+        assert_eq!(group["gateway"]["complete"]["wrong"], 1);
+        assert_eq!(
+            group["gateway"]["complete"]["persistent_misses"],
+            json!([r.rows[2].id])
+        );
+        assert_eq!(group["main"]["partial"]["wrong"], 1);
+        assert_eq!(group["main"]["complete"]["wrong"], 0);
+        assert_eq!(
+            v["diagnostics"]["all"]["gateway"]["unmarked"]["correct"],
+            30
+        );
+    }
+
+    #[test]
+    fn separate_unchanged_input_noise_from_changed_input_flips() {
+        let (mut p, mut r) = cohort();
+        p.controls[2].current_prompt_sha256 = p.controls[2].prompt_sha256.clone();
+        p.controls[2].current_repeat = Correct;
+        p.controls[9].anchor_prompt_sha256 = p.controls[9].prompt_sha256.clone();
+        r.rows[16].outcome = Wrong;
+        let v = evaluate(&p, &r).unwrap();
+        let group = &v["diagnostics"]["groups"]["multi-session"];
+        let same = &group["vs_current"]["unchanged"];
+        assert_eq!(same["n"], 1);
+        assert_eq!(same["candidate"]["gains"], 1);
+        assert_eq!(same["repeat"]["gains"], 1);
+        assert_eq!(group["vs_anchor"]["unchanged"]["repeat"]["gains"], 0);
+        assert_eq!(group["vs_current"]["changed"]["candidate"]["losses"], 1);
+        assert_eq!(group["vs_current"]["changed"]["n"], 29);
+        assert_eq!(v["passed"], false);
+    }
+
+    #[test]
+    fn shared_gaps_and_execution_errors_are_reported_without_conflating_them() {
+        let (mut p, mut r) = cohort();
+        p.controls[2].gateway.clear();
+        r.rows[2].gateway.clear();
+        r.rows[2].outcome = Wrong;
+        r.rows[9].outcome = Error;
+        let v = evaluate(&p, &r).unwrap();
+        let g = &v["diagnostics"]["groups"]["multi-session"]["gateway"];
+        assert_eq!(g["missing"]["persistent_misses"], json!([r.rows[2].id]));
+        assert_eq!(g["complete"]["errors"], 1);
+        assert_eq!(g["complete"]["wrong"], 0);
+        assert_eq!(g["complete"]["persistent_misses"], json!([]));
+        assert_eq!(v["issues"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn missing_or_unknown_labels_and_input_digests_are_invalid() {
+        let (mut p, mut r) = cohort();
+        r.rows[1].gateway.insert("outside".into());
+        assert!(evaluate(&p, &r).is_err());
+        r.rows[1].gateway.remove("outside");
+        p.controls[2].required.clear();
+        assert!(evaluate(&p, &r).is_err());
+        let (mut p, r) = cohort();
+        p.controls[0].required.insert("stray".into());
+        assert!(evaluate(&p, &r).is_err());
+        p.controls[0].required.clear();
+        p.controls[2].current_prompt_sha256.clear();
+        assert!(evaluate(&p, &r).is_err());
+        p.controls[2].current_prompt_sha256 = sha256_hex(b"current");
+        p.controls[2].anchor_prompt_sha256 = "Z".repeat(64);
+        assert!(evaluate(&p, &r).is_err());
+    }
+
+    #[test]
+    fn reject_repeated_or_blank_message_identifiers_during_deserialization() {
+        let mut data = json!({
+            "id":"digest","prompt_sha256":"digest","outcome":"wrong","calls":2,"tokens":88,
+            "main":["m"],"gateway":["m"]
+        });
+        assert!(serde_json::from_value::<Row>(data.clone()).is_ok());
+        for invalid in [json!(["m", "m"]), json!([" "]), json!([" m"])] {
+            data["gateway"] = invalid;
+            assert!(serde_json::from_value::<Row>(data.clone()).is_err());
+        }
+    }
+
+    #[test]
+    fn preflight_bounds_changed_inputs_without_evaluating_a_candidate() {
+        let (mut p, _) = cohort();
+        for (i, c) in p.controls.iter_mut().enumerate() {
+            if !(1..=5).contains(&i) && i != 20 {
+                c.current_prompt_sha256 = c.prompt_sha256.clone();
+            }
+            if i >= 6 {
+                c.anchor_prompt_sha256 = c.prompt_sha256.clone();
+            }
+        }
+        let v = preflight(&p).unwrap();
+        assert!(v.get("passed").is_none());
+        let now = &v["vs_current"];
+        assert_eq!(now["changed"], 6);
+        assert_eq!(now["changed_wrong"], 5);
+        assert_eq!(now["unchanged_wrong"], 9);
+        assert!((now["best_case_p"].as_f64().unwrap() - 0.0625).abs() < 1e-10);
+        let anchor = &v["vs_anchor"];
+        assert_eq!(anchor["changed_wrong"], 6);
+        assert!((anchor["best_case_p"].as_f64().unwrap() - 0.03125).abs() < 1e-10);
+        p.controls[1].current_repeat = Error;
+        assert_eq!(preflight(&p).unwrap()["control_error_cases"], 1);
+        assert!(preflight(&p).unwrap()["vs_current"]["best_case_p"].is_null());
+    }
+
+    #[test]
+    fn preflight_and_guard_require_the_same_complete_plan() {
+        let (mut p, r) = cohort();
+        for c in &mut p.controls {
+            c.current_prompt_sha256 = c.prompt_sha256.clone();
+        }
+        assert_eq!(preflight(&p).unwrap()["vs_current"]["best_case_p"], 1.0);
+        p.controls[1].group = p.controls[2].group.clone();
+        assert!(preflight(&p).is_err());
+        assert!(evaluate(&p, &r).is_err());
+        let (mut p, r) = cohort();
+        p.controls[2].id = p.controls[0].id.clone();
+        assert!(preflight(&p).is_err());
+        assert!(evaluate(&p, &r).is_err());
+        let (mut p, _) = cohort();
+        p.controls[2].required.clear();
+        assert!(preflight(&p).is_err());
     }
 
     #[test]
