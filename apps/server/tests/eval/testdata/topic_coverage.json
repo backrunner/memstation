@@ -1,0 +1,181 @@
+{
+  "query": "How many days passed between my introductory sailing course and my advanced navigation exam?",
+  "support": "I completed my introductory sailing course last Tuesday.",
+  "candidate": "I passed my advanced navigation exam on Saturday after completing the sailing course and the practice sessions at the marina with the whole group from our local school.",
+  "inquiries": [
+    "Can you recommend some good recipes for a quiet afternoon at home with family and friends?",
+    "Can you help me pick the right supplies to organize all the letters in the top drawer?"
+  ],
+  "charge": "I paid $40 for a box of spare cables.",
+  "cases": [
+    {
+      "kind": "same",
+      "gain": true
+    },
+    {
+      "kind": "separate",
+      "gain": false
+    },
+    {
+      "kind": "different_offset",
+      "gain": true
+    },
+    {
+      "kind": "prior",
+      "gain": false
+    },
+    {
+      "kind": "leading",
+      "gain": false
+    },
+    {
+      "kind": "no_room",
+      "gain": false
+    },
+    {
+      "kind": "different_generation",
+      "gain": false
+    },
+    {
+      "kind": "different_partition",
+      "gain": false
+    },
+    {
+      "kind": "missing_revision",
+      "gain": false
+    },
+    {
+      "kind": "different_revision",
+      "gain": false
+    },
+    {
+      "kind": "unverified",
+      "gain": false
+    },
+    {
+      "kind": "other_user",
+      "gain": false
+    },
+    {
+      "kind": "named",
+      "gain": false
+    },
+    {
+      "kind": "named_lookup",
+      "gain": false
+    },
+    {
+      "kind": "foreign_lookup",
+      "gain": false
+    },
+    {
+      "kind": "unverified_lookup",
+      "gain": false
+    },
+    {
+      "kind": "quoted",
+      "gain": false
+    },
+    {
+      "kind": "question",
+      "gain": false
+    },
+    {
+      "kind": "hypothetical",
+      "gain": false
+    },
+    {
+      "kind": "negative",
+      "gain": false
+    },
+    {
+      "kind": "with_charge",
+      "gain": false
+    },
+    {
+      "kind": "no_link",
+      "gain": false
+    },
+    {
+      "kind": "different_report",
+      "gain": false
+    },
+    {
+      "kind": "topic_in_question",
+      "gain": false
+    },
+    {
+      "kind": "no_gain",
+      "gain": false
+    },
+    {
+      "kind": "dates",
+      "gain": false
+    },
+    {
+      "kind": "numbers",
+      "gain": false
+    },
+    {
+      "kind": "choice",
+      "gain": false
+    },
+    {
+      "kind": "statement",
+      "gain": false
+    },
+    {
+      "kind": "narrow",
+      "gain": false
+    },
+    {
+      "kind": "related_lookup",
+      "gain": false
+    }
+  ],
+  "keep": [
+    "Could you help with two spare keys?",
+    "Where can I store thirty parcels before the weekend?",
+    "请帮我找装十二张照片的相册好吗？",
+    "请帮我找放两把钥匙的袋子好吗？",
+    "Can you remind me about this on Tuesday?",
+    "Please invite Alice next weekend. Can you help with invitations?",
+    "Did I agree to buy the blue notebook?",
+    "My reservation is confirmed. Can you give me directions?",
+    "The hotel changed its opening hours. Can you show them?",
+    "I won't be able to go. Can you notify the organizer?",
+    "Could you look at the notes from yesterday?",
+    "上周的账单能帮我核一下吗？",
+    "同事说他要去车站。能帮我查路线吗？",
+    "I chose the green one. Can you order it?",
+    "Could you forward “the record” to the office?",
+    "Could you help with $22 in fees?",
+    "Can you check if my application was rejected?",
+    "Will you print the text in ‘Expedition Notes’?",
+    "Can you help me understand if I should leave?",
+    "Did my neighbor move to the new location?",
+    "Which clinic should I visit tomorrow?",
+    "If I bought another bag, could I afford the tickets?",
+    "Can you move fourteen parcels to the other room?",
+    "What would be the best way to label four hundred tickets?",
+    "How are things in the main office next week?",
+    "I need help. I lost my watch. Can you help me look?",
+    "How will I get home on Friday?",
+    "能帮我查一下三个月的记录吗？",
+    "What about a dozen boxes?",
+    "Could you find the ticket from last year?",
+    "I am committed to staying here. Can you help with housing?",
+    "How many transit cards did I buy?",
+    "Where did we park the car?"
+  ],
+  "yieldable": [
+    "What products work best for routine cleaning?",
+    "Can you help me sort the boxes on the shelf?",
+    "能帮我查阅地址吗？",
+    "I need help sorting this paperwork. How should I arrange it?",
+    "能帮我查一下地址吗？",
+    "I am eager to learn a craft. Where can I find ideas?",
+    "Could you help prepare a reference guide?",
+    "What are some resources for getting started?"
+  ]
+}

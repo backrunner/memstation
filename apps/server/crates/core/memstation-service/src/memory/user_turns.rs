@@ -1,4 +1,17 @@
-//! Select complete, attributable user messages within the shared context budget.
+//! Select complete, attributable user messages and verified replies within the shared budget.
+
+mod budget;
+pub(super) mod choices;
+mod coverage;
+mod duplicates;
+mod holdings;
+mod period;
+mod promotions;
+mod recurring;
+mod replies;
+pub(super) use budget::QuoteBudget;
+use promotions::{add_inventory_detail, promotion_candidates};
+pub(super) use replies::Completion;
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -26,21 +39,81 @@ const HEADER: &str = "\n\nUser excerpts (conversation, date, position, replies o
 
 /// Sorted positions into this request's verified quotes. Intermediate
 /// allocations do not need owned documents or serialized metadata.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Selection {
+    // One verified answer immediately after the leading user excerpt.
+    reply: Option<MessageSpan>,
     visible: Vec<usize>,
+    displacement: Option<Displacement>,
     // Reserve the original allocation when widening. Otherwise each
     // doubling can turn filtered examples into more unrelated quotes.
     withheld: Vec<usize>,
 }
 
+// A promoted statement can be shorter or longer than the original
+// selection. Keep both costs so widening can try the original allocation.
+#[derive(Clone)]
+struct Displacement {
+    original: Vec<usize>,
+    before: Space,
+    after: Space,
+    // Exchanging several low-information requests for a complementary
+    // statement must not open unrelated slots while the window grows.
+    additions_only: bool,
+}
+
+pub(super) struct Repack {
+    pub omit: Vec<(usize, usize)>,
+    pub required: Selection,
+}
+
 impl Selection {
+    pub(super) fn can_complete_inventory(&self) -> bool {
+        self.reply.is_none() && self.withheld.is_empty() && self.displacement.is_none()
+    }
+    pub(super) fn added_to(&self, prior: &Selection) -> bool {
+        self.visible.iter().any(|i| !prior.contains(*i))
+    }
     fn from_positions(mut visible: Vec<usize>) -> Self {
         visible.sort_unstable();
         Self {
             visible,
-            withheld: Vec::new(),
+            ..Self::default()
         }
+    }
+
+    pub(super) fn expansion_base(&self) -> Option<Selection> {
+        self.displacement
+            .as_ref()
+            .map(|d| Self::from_positions(d.original.clone()))
+    }
+
+    // When an earlier promotion still needs its space, carry forward the
+    // new positions from an ordinary expansion, but not the questions it
+    // had to replace. Once both fit, use the ordinary rendering again.
+    pub(super) fn with_additions(&self, base: &Self, expanded: &Self) -> Option<Self> {
+        if !self.displacement.as_ref()?.additions_only {
+            return None;
+        }
+        let mut positions = self.visible.clone();
+        positions.extend(
+            expanded
+                .visible
+                .iter()
+                .copied()
+                .filter(|&p| !base.contains(p) && !self.contains(p)),
+        );
+        Some(Self::from_positions(positions))
+    }
+
+    pub(super) fn supplement_cost(&self, bytes: usize, words: usize) -> usize {
+        // Reverse only the replaced lines, keeping header and guidance.
+        let Some(d) = self.displacement.as_ref() else {
+            return bytes.div_ceil(4).max(2 * words);
+        };
+        let bytes = bytes.saturating_sub(d.after.bytes) + d.before.bytes;
+        let words = words.saturating_sub(d.after.words) + d.before.words;
+        bytes.div_ceil(4).max(2 * words)
     }
 
     fn contains(&self, position: usize) -> bool {
@@ -54,6 +127,12 @@ impl Selection {
 pub(super) enum QuotePlan<'a> {
     Expand(&'a Selection),
     Retain(&'a Selection),
+    // Final allocation, limited to the original requests plus attributed reports.
+    Inventory(&'a Selection),
+    WidenInventory {
+        prior: &'a Selection,
+        allowed: &'a Selection,
+    },
 }
 
 /// All references and derived signals are scoped to one authorized search.
@@ -67,6 +146,12 @@ pub(super) struct ExcerptPool<'a> {
 }
 
 impl<'a> ExcerptPool<'a> {
+    pub(super) fn has_recurring_reports(&self) -> bool {
+        self.index
+            .get()
+            .is_some_and(|index| !index.repeated.is_empty())
+    }
+
     pub(super) fn new(
         input: &'a SearchInput,
         question_date: NaiveDate,
@@ -184,7 +269,7 @@ impl<'a> ExcerptPool<'a> {
     // A node may have been hydrated, shortened or replaced. Only the
     // unambiguous original view can establish that its verified positions
     // are actually present. Display metadata and ranking scores may differ.
-    fn visible_ranks(&self, records: &[MemoryDocument]) -> HashSet<usize> {
+    pub(super) fn visible_ranks(&self, records: &[MemoryDocument]) -> HashSet<usize> {
         let mut by_node = HashMap::new();
         for doc in records {
             by_node
@@ -207,6 +292,7 @@ impl<'a> ExcerptPool<'a> {
                         "start_sequence",
                         "end_sequence",
                         "user_turn_spans",
+                        "assistant_turn_spans",
                         "content_hash",
                         "message_speakers",
                         "message_times",
@@ -230,16 +316,23 @@ impl<'a> ExcerptPool<'a> {
             .chunk_by(|&a, &b| quotes[a].rank == quotes[b].rank)
             .map(|group| {
                 let mut view = quotes[group[0]].doc.clone();
-                let (sequences, parts): (Vec<_>, Vec<_>) = group
+                let (mut sequences, mut parts): (Vec<_>, Vec<_>) = group
                     .iter()
                     .map(|&i| {
                         let q = &quotes[i];
                         (q.sequence, q.text)
                     })
                     .unzip();
+                if group[0] == 0
+                    && let Some(answer) = &selected.reply
+                {
+                    sequences.insert(1, answer.sequence);
+                    parts.insert(1, &view.content[answer.start..answer.end]);
+                }
                 view.content = parts.join("\n[...]\n");
                 for key in [
                     "user_turn_spans",
+                    "assistant_turn_spans",
                     "content_hash",
                     "message_times",
                     "message_speakers",
@@ -327,6 +420,12 @@ impl<'a> ExcerptPool<'a> {
         let Some(index) = self.index.get() else {
             return false;
         };
+        if required.reply.is_some()
+            && required.reply != selected.reply
+            && !self.visible_ranks(whole).contains(&0)
+        {
+            return false;
+        }
         let mut missing = HashMap::new();
         for &i in &required.visible {
             if selected.visible.binary_search(&i).is_err() {
@@ -345,10 +444,7 @@ impl<'a> ExcerptPool<'a> {
             if let Some(q) = missing.get(&key)
                 && q.text == text
                 && speaker_number(q.doc, seq) == speaker_number(doc, seq)
-                && message_time(q.doc, seq).is_none_or(|at| {
-                    message_time(doc, seq)
-                        .is_some_and(|other| at == other && at.offset() == other.offset())
-                })
+                && preserves_recording_time(q.doc, doc, seq)
             {
                 missing.remove(&key);
             }
@@ -430,6 +526,80 @@ pub fn pack_supplemental_turns(
     (text, pool.views(&selected))
 }
 
+// Apply the receipt filter after selection. Never use the space it
+// releases to admit a different turn. Withheld positions reserve room
+// on expansion but do not count as previously visible.
+fn omit_filing_notes(
+    pool: &ExcerptPool<'_>,
+    index: &Index<'_>,
+    primary: &[MemoryDocument],
+    groups: &mut Vec<ConversationTurns<'_>>,
+    protected: &Selection,
+    sources: &mut Selection,
+) {
+    let Some(payments) = &index.payments else {
+        return;
+    };
+    if !index.dates.has_period() {
+        return;
+    }
+    let turns = groups.iter().flat_map(|g| g.turns.iter().map(|(t, _)| t));
+    let mut candidates = turns
+        .clone()
+        .filter(|t| {
+            t.rank < pool.ranked_count
+                && t.rank >= pool.input.top_n.saturating_mul(2)
+                && !protected.contains(t.position)
+                && t.sequence == 1
+                && t.signals.speaker.is_none()
+                && super::receipts::filing_note(t.doc, t.quote)
+                && !payments.linked(&t.doc.content)
+        })
+        .peekable();
+    if candidates.peek().is_none() {
+        return;
+    }
+
+    // Count candidate documents, not just quoted turns. A continuation
+    // can consist entirely of an assistant reply.
+    let mut sizes = HashMap::new();
+    for doc in pool.candidates.iter().filter(|d| can_quote(pool.input, d)) {
+        *sizes.entry(source_key(doc)).or_insert(0) += 1;
+    }
+    let shown = turns.map(|t| t.position).collect::<HashSet<_>>();
+    let whole = pool.visible_ranks(primary);
+    let mut supported = HashMap::new();
+    let before = sources.withheld.len();
+    for t in candidates {
+        if sizes.get(&source_key(t.doc)) != Some(&1) {
+            continue;
+        }
+        let generation = &t.doc.generation_id;
+        let confirmed = supported.entry(generation).or_insert_with(|| {
+            payments.has_independent_receipts(&pool.input.query, |i| {
+                let q = &index.quotes[i];
+                (q.doc.generation_id == *generation
+                    && (shown.contains(&i) || whole.contains(&q.rank))
+                    && segment_index(q.doc).is_some()
+                    && !q.doc.metadata.contains_key("message_speakers")
+                    && q.doc.revision > 0)
+                    .then_some(q.doc.conversation_id.as_str())
+            })
+        });
+        if *confirmed {
+            sources.withheld.push(t.position);
+        }
+    }
+    if sources.withheld.len() > before {
+        sources.withheld.sort_unstable();
+        for g in &mut *groups {
+            g.turns
+                .retain(|(t, _)| sources.withheld.binary_search(&t.position).is_err());
+        }
+        groups.retain(|g| !g.turns.is_empty());
+    }
+}
+
 fn pack_turns(
     pool: &ExcerptPool<'_>,
     primary: &[MemoryDocument],
@@ -487,15 +657,35 @@ fn pack_turns(
         }
         QuotePlan::Retain(prior) => {
             sources.withheld.clone_from(&prior.withheld);
+            sources.displacement.clone_from(&prior.displacement);
             prior
         }
-        QuotePlan::Expand(prior) => prior,
+        QuotePlan::Expand(prior)
+        | QuotePlan::Inventory(prior)
+        | QuotePlan::WidenInventory { prior, .. } => prior,
     };
-    let retain_only = matches!(plan, QuotePlan::Retain(_));
-    let mut turns = collect_turns(index, primary, bytes, required, retain_only);
+    let inventory = matches!(
+        plan,
+        QuotePlan::Inventory(_) | QuotePlan::WidenInventory { .. }
+    );
+    let retain_only = !matches!(plan, QuotePlan::Expand(_));
+    let mut turns = collect_turns(
+        index,
+        primary,
+        bytes,
+        required,
+        matches!(plan, QuotePlan::Retain(_)),
+    );
     if turns.is_empty() {
         return (text, sources);
     }
+    // One recovered successor can be offered as a pair, never as a
+    // free-standing match. Opening lookups have segment index zero.
+    let follow_up = turns.pop_if(|turn| {
+        turn.rank >= pool.ranked_count
+            && segment_index(turn.doc).is_some_and(|i| i > 0)
+            && !required.contains(turn.position)
+    });
     prioritize(&mut turns, input, index.terms.len());
 
     let primary_numbers = conversation_numbers(primary);
@@ -512,8 +702,49 @@ fn pack_turns(
             numbers[turn.source] = count;
         }
     }
-    let space = Space { bytes, words };
-    let mut groups = select_turns(&turns, space, &numbers, required);
+    let mut space = Space { bytes, words };
+    // An expansion can promote the whole source. In that case the answer
+    // is already visible and must not be charged a second time.
+    let answer = required
+        .reply
+        .as_ref()
+        .filter(|_| turns.iter().any(|t| t.position == 0))
+        .map(|span| {
+            let raw = &index.quotes[0].doc.content[span.start..span.end];
+            let line = format!("{} {}\n", span.sequence, raw);
+            space.bytes = space.bytes.saturating_sub(line.len());
+            space.words = space.words.saturating_sub(line.split_whitespace().count());
+            line
+        });
+    let mut groups = if let QuotePlan::WidenInventory { prior, allowed } = plan {
+        turns.retain(|t| prior.contains(t.position) || allowed.contains(t.position));
+        turns.sort_by_cached_key(holdings::growth_priority);
+        select_turns(&turns, space, &numbers, prior)
+    } else if inventory {
+        let visible = turns
+            .iter()
+            .copied()
+            .filter(|t| required.contains(t.position))
+            .collect::<Vec<_>>();
+        let mut prior = select_turns(&visible, space, &numbers, required);
+        if prior.iter().map(|g| g.turns.len()).sum::<usize>() != required.visible.len()
+            || holdings::admit(
+                pool,
+                index,
+                &turns,
+                &mut prior,
+                &numbers,
+                space,
+                &Selection::default(),
+            )
+            .is_none()
+        {
+            return (text, sources);
+        }
+        prior
+    } else {
+        select_turns(&turns, space, &numbers, required)
+    };
     // A useful event may already be visible. Only spend space on a
     // promotion if it adds an event without losing another. Keep aliases
     // and all earlier required positions stable across both allocations.
@@ -525,7 +756,7 @@ fn pack_turns(
             .collect::<HashSet<_>>()
     };
     let count = turns.iter().filter(|t| t.focus).count();
-    if count > 0 {
+    if !inventory && count > 0 {
         let visible = focused(&groups);
         if visible.len() < count {
             for turn in turns.iter_mut().filter(|t| t.focus) {
@@ -547,7 +778,61 @@ fn pack_turns(
             }
         }
     }
-    add_inventory_detail(&mut groups, &turns, space, &numbers, required);
+    if !inventory {
+        add_inventory_detail(&mut groups, &turns, space, &numbers, required);
+    }
+    turns.extend(follow_up);
+    if !retain_only
+        && let Some(topics) = &index.advice_topics
+        && let Some(positions) = choices::positions(pool, index, primary, &turns, &groups, topics)
+    {
+        sources.displacement =
+            promotions::complete(&mut groups, &turns, space, &numbers, required, &positions);
+    }
+    if !retain_only
+        && index.dates.has_period()
+        && index.calculation_topics.is_none()
+        && index.advice_topics.is_none()
+        && sources.displacement.is_none()
+        && let Some((positions, protected)) =
+            period::allocation(pool, index, primary, &turns, &groups, required)
+    {
+        for n in (1..=positions.len()).rev() {
+            sources.displacement = promotions::complete(
+                &mut groups,
+                &turns,
+                space,
+                &numbers,
+                &protected,
+                &positions[..n],
+            );
+            if sources.displacement.is_some() {
+                break;
+            }
+        }
+    }
+    if !retain_only
+        && !index.repeated.is_empty()
+        && index.distractions.is_empty()
+        && sources.displacement.is_none()
+    {
+        sources.displacement = recurring::allocate(
+            &mut groups,
+            &turns,
+            &numbers,
+            required,
+            &index.repeated,
+            space,
+        );
+    }
+    if !retain_only
+        && required.visible.is_empty()
+        && answer.is_none()
+        && sources.displacement.is_none()
+    {
+        sources.displacement =
+            coverage::admit(pool, index, &turns, &mut groups, &numbers, space, required);
+    }
     if !index.distractions.is_empty() {
         // Filtering before scoring changes document frequencies and can
         // evict an unrelated receipt. Keep the selected positions, then
@@ -576,20 +861,48 @@ fn pack_turns(
             groups = select_turns(&turns, space, &numbers, &retained);
         }
     }
+    if let QuotePlan::Expand(prior) = plan
+        && answer.is_none()
+        && sources.displacement.is_none()
+    {
+        omit_filing_notes(pool, index, primary, &mut groups, prior, &mut sources);
+    }
     // Render by source time and message position, keeping even simultaneous
     // conversations separate. The first selected rank breaks timestamp ties.
+    let anchor = answer
+        .as_ref()
+        .and_then(|_| turns.iter().find(|t| t.position == 0));
     groups.sort_by_key(|group| {
         let first = group.turns[0].0;
-        (first.time, group.first_rank, first.sequence)
+        // An undated follow-up must not sort before the verified exchange
+        // it follows. This key never changes its original date label.
+        let order = anchor
+            .filter(|a| {
+                first.source == a.source
+                    && first.sequence > a.sequence
+                    && first.time.timestamp() == 0
+            })
+            .map_or(first.time, |a| a.time);
+        (order, group.first_rank, first.sequence)
     });
     for mut group in groups {
         if text.is_empty() {
-            text.push_str(HEADER);
+            text.push_str(if answer.is_some() {
+                "\n\nConversation excerpts (conversation, date, position)\n"
+            } else {
+                HEADER
+            });
         }
         text.push_str(&group.stamp);
         group.turns.sort_by_key(|(turn, _)| turn.sequence);
         for (turn, line) in group.turns {
             text.push_str(&line);
+            if turn.position == 0
+                && let Some(line) = &answer
+            {
+                text.push_str(line);
+                sources.reply = required.reply.clone();
+            }
             sources.visible.push(turn.position);
         }
     }
@@ -621,72 +934,10 @@ struct Turn<'a> {
     separate_report: Option<f64>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Space {
     bytes: usize,
     words: usize,
-}
-
-// Changing which statement has priority must not free up space for
-// unrelated new suggestions, quoted prices or hypothetical quantities.
-fn promotion_candidates<'a>(
-    groups: &[ConversationTurns<'a>],
-    turns: &[Turn<'a>],
-    promote: impl Fn(&Turn<'a>) -> bool,
-) -> Vec<Turn<'a>> {
-    let visible: HashSet<_> = groups
-        .iter()
-        .flat_map(|g| &g.turns)
-        .map(|(t, _)| t.position)
-        .collect();
-    turns
-        .iter()
-        .copied()
-        .filter(|t| promote(t) || visible.contains(&t.position))
-        .collect()
-}
-
-// Try one more inventory detail. Only a counted opening may displace a
-// generic opening request. The first match and previous windows always win.
-fn add_inventory_detail<'a>(
-    groups: &mut Vec<ConversationTurns<'a>>,
-    turns: &[Turn<'a>],
-    space: Space,
-    numbers: &[usize],
-    required: &Selection,
-) {
-    let selected = || groups.iter().flat_map(|g| &g.turns);
-    let Some(extra) = turns
-        .iter()
-        .find(|t| t.signals.inventory_detail && !selected().any(|(s, _)| s.position == t.position))
-    else {
-        return;
-    };
-    let mut keep = selected()
-        .filter_map(|(t, _)| {
-            (t.position == turns[0].position
-                || required.contains(t.position)
-                || t.signals.inventory_detail
-                || t.signals.event
-                || matches!(t.signals.report, Report::Detailed { .. })
-                || (t.sequence == 1
-                    && (extra.sequence != 1
-                        || t.signals.speaker.is_some()
-                        || !super::salience::simple_request(t.quote)))
-                || reports_event(t.quote, true, None))
-            .then_some(t.position)
-        })
-        .collect::<HashSet<_>>();
-    keep.insert(extra.position);
-    let positions = Selection::from_positions(keep.iter().copied().collect());
-    let eligible = promotion_candidates(groups, turns, |t| t.position == extra.position);
-    let next = select_turns(&eligible, space, numbers, &positions);
-    for (t, _) in next.iter().flat_map(|g| &g.turns) {
-        keep.remove(&t.position);
-    }
-    if keep.is_empty() {
-        *groups = next;
-    }
 }
 
 // Keep the strongest matches first. A conversation's earliest available
@@ -943,6 +1194,26 @@ pub(super) fn can_quote(input: &SearchInput, doc: &MemoryDocument) -> bool {
         && doc.effective_score > 0.0
 }
 
+fn preserves_recording_time(old: &MemoryDocument, new: &MemoryDocument, seq: i32) -> bool {
+    let message = message_time(new, seq);
+    if let Some(at) = message_time(old, seq) {
+        return message.is_some_and(|other| at == other && at.offset() == other.offset());
+    }
+    // Relative dates in an untimed turn use its session clock. An explicit
+    // message time can refine that clock without moving the local day.
+    let at = session_time(old);
+    if at.timestamp() == 0 {
+        return true;
+    }
+    if let Some(other) = message {
+        return other.timestamp() != 0
+            && at.date_naive() == other.date_naive()
+            && at.offset() == other.offset();
+    }
+    let other = session_time(new);
+    at == other && at.offset() == other.offset()
+}
+
 fn hydrated_user_sequence(doc: &MemoryDocument) -> Option<i32> {
     if doc.metadata.get("source_context")?.as_bool()?
         && doc.metadata.get("role")?.as_str()? == "user"
@@ -958,6 +1229,7 @@ fn hydrated_user_sequence(doc: &MemoryDocument) -> Option<i32> {
 struct Index<'a> {
     terms: HashMap<String, usize>,
     dates: References,
+    distinct_dates: bool,
     calculation_topics: Option<HashSet<usize>>,
     include_states: bool,
     inventory: bool,
@@ -967,6 +1239,7 @@ struct Index<'a> {
     advice_topics: Option<HashSet<usize>>,
     distractions: HashSet<usize>,
     activity_matches: HashSet<usize>,
+    repeated: HashSet<usize>,
     quotes: Vec<Quote<'a>>,
     sources: HashMap<SourceKey<'a>, usize>,
 }
@@ -997,19 +1270,21 @@ struct Signals {
     hits: Vec<usize>,
 }
 
+fn stamp(time: DateTime<FixedOffset>) -> String {
+    if time.timestamp() == 0 {
+        "\n[date unavailable]".to_owned()
+    } else {
+        format!(
+            "\n[{}] {}",
+            time.to_rfc3339_opts(SecondsFormat::Secs, true),
+            time.format("%a")
+        )
+    }
+}
+
 impl Signals {
     fn stamp(&self) -> &str {
-        self.stamp.get_or_init(|| {
-            if self.time.timestamp() == 0 {
-                "\n[date unavailable]".to_owned()
-            } else {
-                format!(
-                    "\n[{}] {}",
-                    self.time.to_rfc3339_opts(SecondsFormat::Secs, true),
-                    self.time.format("%a")
-                )
-            }
-        })
+        self.stamp.get_or_init(|| stamp(self.time))
     }
 }
 
@@ -1099,6 +1374,23 @@ impl<'a> Index<'a> {
         let dimension = calculation_topics
             .as_ref()
             .and_then(|_| Dimension::requested(query));
+        let dates = References::parse(query, pool.question_date);
+        let mut repeated = HashSet::new();
+        if calculation
+            && dimension.is_none()
+            && cost_topics.is_none()
+            && super::aggregate::operation(query) == Some(super::aggregate::Operation::Count)
+        {
+            recurring::support(query, &dates, &quotes, &mut repeated);
+        }
+        // When every recorded expense falls in the same reporting
+        // window, the filing date cannot distinguish a related amount.
+        let distinct_dates = cost_topics.is_none()
+            || !dates.current_calendar
+            || quotes.iter().any(|q| {
+                let t = message_time(q.doc, q.sequence).unwrap_or_else(|| session_time(q.doc));
+                t.timestamp() != 0 && !dates.in_period(t)
+            });
         let payments = cost_topics.as_ref().map(|topics| {
             super::receipts::Payments::new(
                 query,
@@ -1119,9 +1411,11 @@ impl<'a> Index<'a> {
             quotes,
             distractions,
             activity_matches: activities.direct,
+            repeated,
             sources,
             terms,
-            dates: References::parse(&pool.input.query, pool.question_date),
+            dates,
+            distinct_dates,
             dimension,
             calculation_topics,
             include_states,
@@ -1187,6 +1481,21 @@ fn collect_turns<'a>(
             let related = |topics: &HashSet<usize>| {
                 speaker.is_none() && (q.context >= 1.0 || hits.iter().any(|id| topics.contains(id)))
             };
+            let in_period = index.dates.in_period(time);
+            let report = match Report::parse(q.text, index.distinct_dates && in_period) {
+                Report::Detailed { .. }
+                    if !index.distinct_dates
+                        && in_period
+                        && !q.doc.metadata.contains_key("message_speakers")
+                        && index
+                            .payments
+                            .as_ref()
+                            .is_some_and(|p| p.price_target(text, q.source)) =>
+                {
+                    Report::Plain
+                }
+                report => report,
+            };
             Signals {
                 time,
                 date: index.dates.support(q.text, time),
@@ -1204,7 +1513,7 @@ fn collect_turns<'a>(
                         2 | 3 => q.context >= 1.0 && super::salience::states_context(text),
                         _ => false,
                     },
-                report: Report::parse(q.text, index.dates.in_period(time)),
+                report,
                 event: index.activity_matches.contains(&i)
                     || speaker.is_none()
                         && index.calculation_topics.as_ref().is_some_and(|topics| {
@@ -1522,10 +1831,18 @@ fn prioritize(turns: &mut [Turn<'_>], input: &SearchInput, terms: usize) {
     turns.sort_by(|a, b| b.priority.total_cmp(&a.priority));
 }
 
+pub(super) fn verified_spans(doc: &MemoryDocument) -> Vec<MessageSpan> {
+    verified_role_spans(doc, "user_turn_spans", "user: ")
+}
+
+pub(super) fn verified_reply_spans(doc: &MemoryDocument) -> Vec<MessageSpan> {
+    verified_role_spans(doc, "assistant_turn_spans", "assistant: ")
+}
+
 /// Edits can invalidate both the role and the byte boundaries. Fail closed on
 /// stale content, invalid UTF-8 offsets, overlapping spans or unknown provenance.
-pub(super) fn verified_spans(doc: &MemoryDocument) -> Vec<MessageSpan> {
-    let Some(raw) = doc.metadata.get("user_turn_spans") else {
+fn verified_role_spans(doc: &MemoryDocument, key: &str, prefix: &str) -> Vec<MessageSpan> {
+    let Some(raw) = doc.metadata.get(key) else {
         return Vec::new();
     };
     if !content_intact(doc) {
@@ -1556,7 +1873,7 @@ pub(super) fn verified_spans(doc: &MemoryDocument) -> Vec<MessageSpan> {
             || !doc
                 .content
                 .get(span.start..span.end)
-                .and_then(|s| s.strip_prefix("user: "))
+                .and_then(|s| s.strip_prefix(prefix))
                 .is_some_and(|s| !s.trim().is_empty())
             || (span.start > 0 && doc.content.as_bytes()[span.start - 1] != b'\n')
             || (span.end < doc.content.len() && doc.content.as_bytes()[span.end] != b'\n')
@@ -1571,6 +1888,16 @@ pub(super) fn verified_spans(doc: &MemoryDocument) -> Vec<MessageSpan> {
 
 #[cfg(test)]
 mod tests {
+    mod coverage;
+    mod current_recency;
+    mod dialogue;
+    mod holdings;
+    mod inventory_additions;
+    mod numbers;
+    mod period;
+    mod proposed_amounts;
+    mod recurring;
+
     use super::*;
     use sha2::{Digest, Sha256};
 
@@ -2102,6 +2429,61 @@ mod tests {
             let mut other = docs[0].clone();
             other.metadata.insert(key.into(), change);
             assert!(!accepts(other), "{key}");
+        }
+    }
+
+    #[test]
+    fn expanding_a_window_preserves_the_local_recording_date() {
+        let cases: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../tests/eval/testdata/excerpt_time.json"
+        ))
+        .unwrap();
+        let input = SearchInput {
+            user_id: "u".into(),
+            workspace_id: "w".into(),
+            generation_id: "g".into(),
+            include_segments: true,
+            query: "pruning".into(),
+            ..Default::default()
+        };
+        let make = |clock: &serde_json::Value| {
+            let mut doc = exchange("I finished pruning yesterday");
+            doc.metadata.remove("message_times");
+            if let Some(at) = clock["message"].as_str() {
+                doc.metadata.insert("message_times".into(), json!({"1":at}));
+            }
+            if let Some(at) = clock["session"].as_str() {
+                doc.metadata.insert("session_started_at".into(), json!(at));
+            }
+            if let Some(at) = clock["created"].as_str() {
+                doc.created_at = at.parse().unwrap();
+            }
+            doc
+        };
+        for case in cases.as_array().unwrap() {
+            let docs = [make(&case["from"]), make(&case["to"])];
+            let pool = ExcerptPool::new(
+                &input,
+                NaiveDate::from_ymd_opt(2026, 5, 14).unwrap(),
+                &docs,
+                docs.len(),
+            );
+            let index = pool.index.get_or_init(|| Index::new(&pool));
+            assert_eq!(index.quotes.len(), 2);
+            let original = Selection::from_positions(vec![0]);
+            let alternate = Selection::from_positions(vec![1]);
+            let expected = case["retain"].as_bool().unwrap();
+            assert_eq!(
+                pool.preserves(&original, &docs[1..], &Selection::default()),
+                expected,
+                "whole record {case}"
+            );
+            assert_eq!(
+                pool.preserves(&original, &[], &alternate),
+                expected,
+                "overlap {case}"
+            );
+            assert!(pool.preserves(&original, &[], &original));
         }
     }
 

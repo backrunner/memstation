@@ -165,7 +165,10 @@ fn matching_attribution(a: &MemoryDocument, b: &MemoryDocument, edge: &SegmentOv
 
 /// Both chunks must attest to the same split. A repeated string alone or
 /// an apparent role label inside a multiline message is never a boundary.
-fn shared_boundary<'a>(a: &MemoryDocument, b: &'a MemoryDocument) -> Option<(i32, &'a str)> {
+pub(super) fn shared_boundary<'a>(
+    a: &MemoryDocument,
+    b: &'a MemoryDocument,
+) -> Option<(i32, &'a str)> {
     let raw = b.metadata.get("overlap_prefix")?;
     let scope = source_key(b);
     if raw != a.metadata.get("overlap_suffix")?

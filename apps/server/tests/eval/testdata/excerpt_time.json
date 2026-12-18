@@ -1,0 +1,23 @@
+[
+  {"from": {"session": "2026-05-13T07:00:00+08:00"}, "to": {"session": "2026-05-12T23:00:00Z"}, "retain": false},
+  {"from": {"session": "2026-05-13T07:00:00+08:00"}, "to": {"session": "2026-05-12T07:00:00+08:00"}, "retain": false},
+  {"from": {"session": "2026-05-13T07:00:00+08:00"}, "to": {"session": "2026-05-13T07:00:00+08:00"}, "retain": true},
+  {"from": {"session": "2026-05-13T07:00:00+08:00"}, "to": {"session": "2026-05-13T18:45:00+08:00"}, "retain": false},
+  {"from": {"session": "2026-05-13T07:00:00+08:00"}, "to": {"created": "1970-01-01T00:00:00Z"}, "retain": false},
+  {"from": {"session": "2026-05-13T07:00:00+08:00"}, "to": {"message": "2026-05-12T23:00:00Z"}, "retain": false},
+  {"from": {"session": "2026-05-13T07:00:00+08:00"}, "to": {"message": "2026-05-13T18:45:00+08:00"}, "retain": true},
+  {"from": {"session": "2026-05-13T07:00:00+08:00"}, "to": {"message": "2026-05-13T18:45:00+07:00"}, "retain": false},
+  {"from": {"session": "2026-05-13T07:00:00+08:00"}, "to": {"message": "2026-05-12T07:00:00+08:00"}, "retain": false},
+  {"from": {"session": "2026-05-13T07:00:00+08:00"}, "to": {"message": "2026-05-13T07:00:00+08:00"}, "retain": true},
+  {"from": {"message": "2026-05-13T07:00:00+08:00"}, "to": {"session": "2026-05-13T07:00:00+08:00"}, "retain": false},
+  {"from": {"message": "2026-05-13T07:00:00+08:00"}, "to": {"message": "2026-05-12T23:00:00Z"}, "retain": false},
+  {"from": {"message": "2026-05-13T07:00:00+08:00"}, "to": {"session": "2026-05-12T07:00:00+08:00", "message": "2026-05-13T07:00:00+08:00"}, "retain": true},
+  {"from": {"message": "2026-05-13T07:00:00+08:00"}, "to": {"message": "2026-05-13T18:45:00+08:00"}, "retain": false},
+  {"from": {"created": "2026-05-12T23:00:00Z"}, "to": {"created": "2026-05-12T23:00:00Z"}, "retain": true},
+  {"from": {"created": "2026-05-12T23:00:00Z"}, "to": {"session": "2026-05-13T07:00:00+08:00"}, "retain": false},
+  {"from": {"created": "2026-05-12T23:00:00Z"}, "to": {"session": "2026-05-12T23:00:00Z"}, "retain": true},
+  {"from": {"created": "2026-05-12T23:00:00Z"}, "to": {"created": "2026-05-13T00:45:00Z"}, "retain": false},
+  {"from": {"created": "1970-01-01T00:00:00Z"}, "to": {"message": "2026-05-13T07:00:00+08:00"}, "retain": true},
+  {"from": {"created": "1970-01-01T00:00:00Z"}, "to": {"session": "2026-05-13T07:00:00+08:00"}, "retain": true},
+  {"from": {"created": "1970-01-01T00:00:00Z"}, "to": {"created": "1970-01-01T00:00:00Z"}, "retain": true}
+]

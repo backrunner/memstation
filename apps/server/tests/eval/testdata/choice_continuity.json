@@ -1,0 +1,166 @@
+[
+  {
+    "id": "valid",
+    "expect": true
+  },
+  {
+    "id": "presented_overlap",
+    "expect": true
+  },
+  {
+    "id": "presented_tight",
+    "expect": false
+  },
+  {
+    "id": "presented_broken",
+    "expect": false
+  },
+  {
+    "id": "presented_borrowed",
+    "expect": false
+  },
+  {
+    "id": "other_user",
+    "expect": false
+  },
+  {
+    "id": "other_workspace",
+    "expect": false
+  },
+  {
+    "id": "partition",
+    "expect": false
+  },
+  {
+    "id": "generation",
+    "expect": false
+  },
+  {
+    "id": "different_conversation",
+    "expect": false
+  },
+  {
+    "id": "revision",
+    "expect": false
+  },
+  {
+    "id": "stale_context",
+    "expect": false
+  },
+  {
+    "id": "missing_reply_boundary",
+    "expect": false
+  },
+  {
+    "id": "narrated_speaker",
+    "expect": false
+  },
+  {
+    "id": "blank_generation",
+    "expect": false
+  },
+  {
+    "id": "missing_source",
+    "expect": false
+  },
+  {
+    "id": "tool",
+    "expect": false
+  },
+  {
+    "id": "extra_turn",
+    "expect": false
+  },
+  {
+    "id": "scope_quoted",
+    "expect": false
+  },
+  {
+    "id": "no_context",
+    "expect": false
+  },
+  {
+    "id": "not_advice",
+    "expect": false
+  },
+  {
+    "id": "overlap_wins_rank",
+    "expect": true
+  },
+  {
+    "id": "bad_duplicate",
+    "expect": false
+  },
+  {
+    "id": "bridge_missing",
+    "expect": false
+  },
+  {
+    "id": "middle_edited",
+    "expect": false
+  },
+  {
+    "id": "false_role",
+    "expect": false
+  },
+  {
+    "id": "speaker_in_middle",
+    "expect": false
+  },
+  {
+    "id": "clock_conflict",
+    "expect": false
+  },
+  {
+    "id": "not_same_seam",
+    "expect": false
+  },
+  {
+    "id": "version_in_middle",
+    "expect": false
+  },
+  {
+    "id": "borrowed_position",
+    "expect": false
+  },
+  {
+    "id": "duplicate_bridge",
+    "expect": false
+  },
+  {
+    "id": "untrusted_left",
+    "expect": false
+  },
+  {
+    "id": "same_text_different_sequence",
+    "expect": false
+  },
+  {
+    "id": "supplement_active",
+    "expect": true
+  },
+  {
+    "id": "supplement_obsolete",
+    "expect": false
+  },
+  {
+    "id": "supplement_inactive_reply",
+    "expect": false
+  },
+  {
+    "id": "supplement_stale_bridge",
+    "expect": false
+  },
+  {
+    "id": "supplement_custom_id",
+    "expect": false
+  },
+  {
+    "id": "supplement_private",
+    "expect": false
+  },
+  {
+    "id": "supplement_missing_revision",
+    "expect": false
+  }
+]

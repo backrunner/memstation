@@ -41,6 +41,7 @@ use super::scoring::{
 use super::source_turns::{apply_turn_support, turn_support};
 use super::timeline::{SourceKey, source_key};
 
+mod followups;
 mod openings;
 pub(super) mod summary;
 

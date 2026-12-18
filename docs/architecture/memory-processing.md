@@ -62,6 +62,53 @@ Replay validates persisted spans again. Source checkpoints are storage internals
 excluded from public conversation and memory metadata. Source deletion and
 generation disposal continue through existing lifecycle controls.
 
+## Observed windows
+
+See the [upgrade and recovery guide](../contracts/independent-memory-integration.md#升级与初始化)
+for the message and snapshot provenance fields and the stream progress migration.
+
+The event API preserves the Integration namespace, external thread, original
+speaker and occurrence time. A confirmed bot delivery becomes an assistant
+turn. Client metadata cannot supply provenance. A raw segment links only
+the message parts in its sequence range. An edit retires the previous window
+and schedules its remaining live messages for indexing. A tombstone prevents
+a late create or an old embedding task from restoring withdrawn text.
+
+Segments, lightweight mentions, summaries and generated records carry
+the same source conversation revision. Derived records may depend on all
+messages in a window for invalidation. Only text actually displayed to a
+reader counts as visible source evidence.
+
+Canonical entity retrieval matches names within an authorized scope. The
+generated node identity includes the user, workspace, entity kind and
+normalized name. Each observed window owns its occurrence and quote evidence.
+A retry keeps the same node. Retiring one window leaves other occurrences
+searchable. A fresh index generation has distinct node IDs. Rebuild an
+existing index from verified originals to apply the new identity scheme to
+historical records. Leave older generations intact for rollback.
+
+Each stream has two positions. The accepted position advances on commit.
+The indexed position is the longest consecutive prefix whose surviving
+windows are processed and whose required node revisions have been embedded.
+A failed or incomplete earlier window blocks later completions. Track the
+generation together with the positions. See the [event contract](../contracts/memory-service.md#事件来源与窗口).
+
+### Rebuilding an observed index
+
+The Worker enumerates closed conversations in stable pages and pins the
+snapshot identity and hash before processing. It checks that the original
+conversation still matches, retains its revision and start time, and reuses
+the deployment's extraction policy. Raw fragments, mentions and generated
+records have generation-scoped identifiers. Source and graph readers use
+the selected generation for every lookup.
+
+A rebuilt window records the exact set of node IDs and revisions acknowledged
+by the vector store. It cannot move the live prefix while the build is inactive.
+Activation and rollback recheck all current closed observed windows before
+switching generations. An incomplete build or changed revision leaves the
+current generation in place. With pgvector the write and the transition to
+`ready` share one conditional database statement.
+
 ## User turns in injected context
 
 The gateway selects whole records and complete user messages from up to 128
@@ -120,13 +167,80 @@ twice the whitespace-delimited word count. Headers, dates, speaker labels and
 reading guidance count toward the same limit. The estimator is provider
 independent. Use provider usage records for actual input token counts.
 
-Indexing records each user message's original sequence number and UTF-8 byte
-range from its structured role. Before quoting, the gateway verifies the
+Indexing records user and assistant positions in `user_turn_spans` and
+`assistant_turn_spans`. Each entry carries the original sequence number and
+UTF-8 byte range from the structured message. Before quoting, the gateway verifies the
 segment hash, ordered message boundaries and sequence range. It skips duplicate
 turns across overlapping segments. Unverified segments remain eligible as whole
 records. Excerpt views carry `excerpt_sequences` and omit the full segment's
 hash, byte ranges, overlap boundaries and per-message maps. They leave the
 stored source intact.
+
+### Exact repeats in a full window
+
+Two conversations can contain exactly the same dialogue. The gateway
+can show a repeated reply once when it needs room for a missing
+first-person account about a quantity or a difference. It keeps the
+first full exchange and each original user message from the other one.
+Each user message retains its own source label and local time. This
+selection never merges events or changes the stored conversations.
+
+The two full segments must match byte for byte, including their verified
+user and assistant boundaries. Each must have one reply, a separate
+conversation, a known revision, matching generation and partition, and
+valid source dates. A named speaker, a recognized date or quantity in the
+reply, a request for the reply itself, or insufficient space keeps the
+ordinary selection intact. This check applies only before excerpts have
+been allocated. The new account needs a combination of query terms
+missing from the visible statements. A wider window must restore the
+original segment before allocating the savings to anything else.
+
+Inventory questions get a separate check after ordinary expansion. A
+verified reply to a general request may repeat word for word across
+conversations even when the requests differ. The gateway can omit up to
+three later copies outside the first three records. It keeps a complete
+exchange, the original question from each other record, its source and
+its date. It checks both speaker boundaries and timestamps. Replies
+with recognized quantities, dates or prices stay in place. The space
+can only go to a supported count. The next window starts with the
+ordinary records, so another expense cannot take that space.
+
+### Keeping a question and its reply together
+
+A short excerpt can leave out the answer to the leading question. To
+restore it, the gateway requires two terms from that user message and
+another term from its reply in the same sentence of the current request.
+A later note in the user message can already name the missing detail.
+In that case the opening must still match the request. A phrase from
+the note must appear in that same request sentence and in an answer
+sentence with additional content. Fragments spanning the Chinese
+possessive particle do not establish a match on their own.
+
+A term shared by at least half of two or more other conversations cannot
+supply the missing detail. The gateway samples at most one verified
+user-bearing segment per other conversation among the first eight ranks.
+Advice, quantity and explicit reply questions retain their own rules.
+
+The leading segment must have a positive source revision, verified role
+offsets, contiguous alternating messages and no separate speaker map.
+Every user turn in it must already be visible. Typed roles come from the
+indexed conversation. Quoted role labels cannot extend the segment.
+Reindex older segments to supply missing reply offsets.
+
+For a single exchange, the gateway can restore the whole segment,
+including a visible follow-up. In a longer dialogue it quotes only the
+first assistant turn between the original user messages. To share a date
+label, the question and reply must have the same recorded clock and
+offset, or both must lack a message clock. An undated follow-up retains
+its own unknown date. The excerpt lists all displayed positions in
+`excerpt_sequences`, including the reply.
+
+The exchange must fit its half-window allowance. Previously selected
+full records from other conversations, user messages and reading
+guidance must still fit the entire window. The gateway checks the
+completed view separately at each expansion so it cannot change which
+unrelated replies fit. It retains the last verified view until the
+larger window can show that exchange.
 
 ### Overlap between whole segments
 
@@ -156,11 +270,20 @@ remaining allowance. Smaller requests use their own limit directly.
 At each step, the gateway keeps the whole records already selected. A full
 exchange can replace an excerpt when it preserves the source scope, sequence,
 exact user text, speaker and any recorded message time including its UTC
-offset. The gateway checks the full exchange first so an exact fit does
-not pay twice for a quotation. When needed it reserves space for retained
-turns and retries the allocation locally. An expansion is accepted only if
-all retained positions are still visible within the byte and word limits.
-If neither allocation fits, the existing window is kept.
+offset. If the original message only had a session clock, the replacement
+must keep that clock and offset. A more precise message time can refine
+it on the same local day with the same offset. An undated excerpt can
+gain a date. These checks also apply to overlapping excerpts and to the
+record creation time used in the absence of a session timestamp.
+The gateway checks the full exchange first so an exact fit does
+not pay twice for a quotation. When a choice or a dated report changes
+the allocation, the gateway also checks whether the original messages
+would fit. It accounts for both the bytes and words replaced. A shorter
+choice cannot give an unrelated reply priority over those messages.
+If the first allocation fails, the gateway reserves space for retained
+turns and tries again locally. Every retained position must still be
+visible within both limits. If neither allocation fits, the gateway keeps
+the existing window.
 
 When at least 3,072 estimated tokens remain unused after an expansion, the
 gateway can complete partially quoted group conversations. It considers only
@@ -220,6 +343,12 @@ primary and candidate records. An opening already present in a primary record
 is never repeated. Earlier positions take precedence, with relevance breaking
 ties. Supporting statements must fit the reserve including their formatting.
 
+For a calculation, the unit requested in the question guides the choice
+between counting items and adding measurements. “Number of hours” and
+“how many US dollars” request a sum. “Number of orders paid in dollars”
+and “how many dollar bills” count individual items. This choice supplies
+reading guidance only. It cannot establish a payment or its owner.
+
 When the question asks for a count, sum or comparison, the strongest
 remaining report gets the first chance to fit. The two reports may fit
 individually but exceed the word or byte limit together. The second
@@ -246,6 +375,20 @@ and source labels. These priorities do not propagate to adjacent questions.
 A measurement promotion reconsiders the selected positions and qualifying
 reports without drawing additional unrelated excerpts.
 
+One long account can cover several missing details. For a quantity
+question outside a specific period or spending topic, the gateway checks
+the first two pages of ranked matches for an additional activity report.
+The report must share a query term with an already selected personal
+statement in the same source revision. It must also add at least two
+subject terms to the selected excerpts. Only general requests with at
+most one matching term each may give up space. The gain in distinct terms
+must exceed the terms at risk, and all protected positions must still fit.
+The gateway leaves named speakers, prices, explicit quantities and the
+leading match in place. When widening, it first tries to restore both
+sets of messages. Until they fit, it can add only positions from the
+ordinary wider selection. This avoids spending the difference on an
+unrelated request or payment.
+
 For rates, inventories, differences and elapsed time, the gateway can
 retrieve several related statements while keeping the general reading
 instructions. A corroborated opening can describe a current state. For
@@ -255,6 +398,31 @@ requested subject can compete for one additional slot. An opening such as
 A direct count, earlier window or strongest match stays protected. A
 number in an unrelated clause does not confer that priority. The source
 keeps its exact wording, including any uncertainty.
+
+After the window reaches its budget, the gateway checks for up to two
+additional counts of the same subject in English or Chinese. The number
+and subject must occur together in a first-person statement. An opening
+needs independent support in another conversation. A later statement
+can refer to an earlier mention in the same revision. Recognized
+hypotheticals, pending orders, denials and subsequent corrections do
+not earn priority. A supported count may replace a general lookup or
+an unrelated request for an explanation. This exchange protects the
+leading match, other user statements and specific constraints.
+
+When an ordinary expansion would drop a previously selected count, the
+gateway first checks whether it can keep the earlier excerpts alongside
+the wider set of full records. It fills remaining space only from the
+positions selected by ordinary expansion. Dates and quantities take
+priority over restoring general questions. The original dates, speaker
+labels and sequence numbers still count toward both budget limits.
+
+For an English question about a group such as “wooden objects”, a count
+of a more specific item can qualify through two distinct user messages
+in the same conversation revision. One visible statement must contain
+the group phrase. Another must mention the group noun alongside the
+same qualified item in the user's possession. A shared adjective alone
+is insufficient. The gateway quotes the original count and leaves
+classification, deduplication and arithmetic to the reader.
 
 For a question about spending, a first-person statement with an explicit
 price or waiver can receive extra weight within this allowance. It needs
@@ -273,7 +441,21 @@ speakers and quoted speech. A conditional question does not invalidate a
 separate payment statement. An invoice number or date alone conveys no price.
 
 For personal spending, two separate matching payments can justify omitting
-an isolated hypothetical or quoted price from optional excerpts. A weaker
+an isolated hypothetical or a third party's simple report of their own
+payment. Check who the question mentions and what the quotation says.
+“I've just paid” and “我刚付了” can introduce an independent payment.
+Read the whole statement for references to a joint expense, a second
+clause or a later adjustment. A comma between digits can be part of
+the number. Keep the quotation if it mentions the addressee, adds
+a qualification or describes a shared charge.
+For example, “my neighbor” can identify the payer. A person saying
+“you paid” may be confirming the user's receipt. Preserve reports for
+joint subjects even when their names differ. A possessive such as “我的”
+can refer to a person or to a purchase. Before omitting a quotation, check
+that the following Chinese term appears both in the report and on receipts
+from different conversations. These checks only protect evidence.
+A retained quotation
+cannot corroborate other receipts or establish who owes the money. A weaker
 item match with an explicit competing qualifier can also be omitted when
 another receipt covers the subject more precisely. A bare category, a short
 follow-up supported by its conversation or a mixed statement remains eligible.
@@ -310,15 +492,37 @@ analysis of messages it cannot display. No observation survives the request.
 
 Forecasts, mixed statements and dated conditions remain eligible.
 
+When the full first page fits, check whether there is also room for the
+supported receipts. Include the reading instruction, excerpt header,
+conversation labels, timestamps, roles and message positions in the byte
+and word limits. Release just the estimated shortfall when possible.
+On expansion, keep the prior allowance. If the same source has other user
+messages, reserve room for context such as a later correction.
+
+For a personal expense over a period, an isolated filing note can lose its
+supplemental slot if every number describes documents or files and its
+source has no link to the subject. Two visible payments from different
+conversations must share a requested term. Protect the first two pages of
+ranked candidates, earlier visible positions, named speakers, other turns
+in the same source, uncertain units and substantive replies. The space
+stays reserved. Only the prompt and its source views change.
+
 For frequency, require direct reports in two conversations about the
 same specific activity. A payment alone cannot establish attendance.
+For example, two reports about taking classes can displace a repeated
+request to look up a schedule. Keep the first request for each matching
+term and the questions in the reporting conversations. Check the object,
+the local reporting period and the source revision before trading space.
+Two accounts may describe the same event. The reader resolves duplicates.
+
 For duration, require explicit measurements from separate conversations.
 In both cases an isolated example price can yield to relevant evidence.
 The gateway checks the proposed omission against both the candidates and
 the actual selection before removing an entire exchange. Only a verified
 first segment consisting of one user message and a routine acknowledgment
 or filing instruction is eligible. Match short acknowledgments such as
-“Got it” or “明白” as a complete reply. Preserve a reply containing a second
+“Got it” or “好的” as a complete reply. A shared word or character in
+that reply alone does not identify a topic. Preserve a reply containing a second
 price, an adjustment, a transfer, a date or other substantive information.
 A duplicate node ID or a discrepancy in the source, record revision,
 content, message boundaries, timestamps or speaker labels prevents that
@@ -337,6 +541,29 @@ speech, hypothetical examples and separately identified speakers do not
 receive this preference. The original message remains attributable to its
 source. This step neither writes a profile nor decides whether a past
 constraint still applies.
+
+A choice or repeated habit can also depend on the previous user statement.
+One assertion in that statement must match at least two topic terms. The
+gateway can keep the two user messages together when a single verified
+assistant message connects them. This check rejects named speakers and
+verifies every intervening segment, including matching overlap bytes,
+roles, sequence positions, attribution and clocks. When the messages are
+split, the earlier statement must already be visible. A path starting from
+an excerpt also requires active public segments with canonical identifiers.
+Selection retains the top match, protected evidence and earlier windows.
+Expansion tries the original positions and budget first, keeping the new
+selection only when the earlier visible messages still fit.
+
+For an advice request the gateway may read **one** missing successor by
+its exact node ID. It inspects at most four times the requested result
+count in the ranked pool. A unique strongest matching assertion must
+precede a recorded reply at a segment boundary. Ties, an existing successor
+or a full candidate budget prevent the read. The lookup uses the authorized
+user and generation. The returned segment must be active, public, in the
+same workspace, conversation and revision, with the same recorded reply
+and one following user choice. It can supply supplemental evidence only.
+The lookup does not change ordinary search, request an embedding or call a
+model. Older segments without role positions cannot supply this proof.
 
 ### Source and question dates
 
@@ -359,6 +586,33 @@ Monday. Current periods end on the question date. Both endpoints are
 inclusive. Multiple periods or conflicting time references suppress the
 computed window. A recording date alone cannot establish when an event
 took place.
+
+“Since the start of the year”, “month-to-date” and “本周一以来” use
+the corresponding calendar boundary through the local question date.
+The time phrase is excluded when identifying the subject of a total.
+A fiscal year or a second conflicting period prevents this interpretation.
+For monetary questions, if every known recording date is in the same
+current calendar period, a number receives no extra weight for that
+shared recording date. Explicit event dates remain available.
+For a request about personal spending, an unrelated price target can
+keep its ordinary report weight without the numerical bonus. A payment,
+a refund, a recorded speaker or a direct subject match in the source
+protects the original weight.
+
+“This month”, “current month” and “这个月” start on the first local day of
+the month and end on the question date. A narrower phrase such as “这个月底”
+does not select the whole month. For a single unambiguous range, the
+gateway can fill gaps in the displayed timeline using up to eight equal
+intervals. It takes at most one additional original report per missing
+interval. An explicit date and the topic must occur in the same affirmative
+user statement. Future, rounded, inconsistent and invalid dates cannot
+qualify. A date in a separate question cannot date a report.
+
+Only simple help requests can give up space for this operation. Existing
+claims and earlier required excerpts stay visible. It does not apply to
+preference or calculation selections. The range guides coverage, so other
+dates may still appear. Neither interval membership nor the number of
+reports determines the number of events.
 
 After evidence selection, the calculation guidance also recognizes completed
 periods and explicitly inclusive days. For example, on March 1, 2024 the
@@ -424,6 +678,16 @@ Rust checks quoted spans and correction order, compares reported intervals
 with the question window, then calculates the selected amounts. A valid
 quote establishes its location. It cannot establish a person's involvement,
 prove that two accounts describe different events or detect every omission.
+
+For a sum or count with an exact base and optional events, the offline
+report bounds the total after netting changes under the same condition.
+For a comparison it bounds the difference between groups, so shared
+conditions affect both sides together. A lead must stay positive. Every
+group in a tie must move by the same amount under each condition.
+The highest and lowest groups can be certified independently without
+enumerating combinations. Some combinations may be impossible in practice.
+The bounds establish neither compatibility nor occurrence. Missing bases,
+unknown amounts, estimates and minimums preclude this calculation.
 
 These decisions belong to a single evaluation request. They never become
 stored facts, affect retrieval, grant access or change the gateway's client

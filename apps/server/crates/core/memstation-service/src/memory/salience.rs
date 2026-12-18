@@ -232,6 +232,32 @@ pub(super) fn states_constraint(text: &str) -> bool {
             .any(|s| !s.ends_with(['?', '？']) && PERSONAL.is_match(s) && !CONDITIONAL.is_match(s))
 }
 
+/// A repeated choice can be useful evidence for a recommendation. Never
+/// turn a hypothetical, quoted preference or casual mention into a profile.
+pub(super) fn states_choice(text: &str) -> bool {
+    static HABIT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)(?:^|[,，])\s*(?:",
+            r"i (?:always|usually|typically|often|regularly|generally|consistently) ",
+            r"(?:choose|pick|use|buy|wear|order|select|go for)\b",
+            r"|i(?: have|['’]ve) been (?:using|choosing|buying|wearing|ordering)\b)",
+            r"|我(?:平时|平時|一般|通常|一直|总是|總是|每次|经常|經常|向来|向來)",
+            r"(?:会|會|都|喜欢|喜歡){0,2}(?:选|選|使用|用|买|買|穿|订|訂)"
+        ))
+        .unwrap()
+    });
+    static ADDITION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)(?:^|[,，])\s*(?:i also (?:prefer|enjoy|like|love|dislike|avoid|hate)\b",
+            r"|我也(?:平时|平時|一般|通常|一直|比较|比較|很|特别|特別|最|更|不|尽量|盡量){0,3}",
+            r"(?:喜欢|喜歡|偏好|讨厌|討厭|爱吃|愛吃|不吃|不能吃|避开|避開|避免))"
+        ))
+        .unwrap()
+    });
+    assertions(text)
+        .any(|part| states_constraint(part) || ADDITION.is_match(part) || HABIT.is_match(part))
+}
+
 /// Language cues are stable across allocations. The first visible position
 /// and the frequency of the matching terms can change with the available space.
 pub(super) enum Report {

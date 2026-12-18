@@ -1,0 +1,61 @@
+{
+  "forms": [
+    {
+      "query": "How many days elapsed between the safety course and my winter climbing exam?",
+      "anchor": "I attended my safety course before the holiday.",
+      "extra": "I passed the winter climbing exam last Saturday.",
+      "reply": "Please check the guide for more details. ",
+      "hypothesis": "If I passed the winter climbing exam, could I go hiking?"
+    },
+    {
+      "query": "我完成安全培训和冬季攀登考试之间相隔了多少天？",
+      "anchor": "我上周完成了安全培训。",
+      "extra": "我昨天通过了冬季攀登考试。",
+      "reply": "好的，可以查看相关说明。",
+      "hypothesis": "如果我通过了冬季攀登考试，还可以报名吗？"
+    }
+  ],
+  "flags": [
+    "exact",
+    "extra_turn",
+    "short",
+    "different_user",
+    "foreign_extra",
+    "foreign_generation",
+    "different_scope",
+    "private_extra",
+    "missing_revision",
+    "stale",
+    "invalid_reply",
+    "unknown_turn",
+    "speaker",
+    "speaker_extra",
+    "reply_date",
+    "reply_price",
+    "same_source",
+    "assistant_question",
+    "no_link",
+    "hypothetical",
+    "reported_elsewhere",
+    "historical_answer",
+    "quote",
+    "edited",
+    "stored_only",
+    "unrelated",
+    "missing_witness",
+    "different_position",
+    "clipped",
+    "wrong_role",
+    "multiple_replies",
+    "answer_count",
+    "answer_count_zh",
+    "missing_clock",
+    "future_time",
+    "missing_role",
+    "unknown_author",
+    "changed_last_role",
+    "small_claim",
+    "anonymous_witness",
+    "irregular_time"
+  ]
+}

@@ -1,0 +1,811 @@
+[
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": false
+  },
+  {
+    "query": "我本月买雨伞一共花了多少钱？",
+    "first": "我买雨伞花了43元。",
+    "second": "我买雨伞花了71元。",
+    "extra": "我记录了45张照片和3份园艺资料，本月都已归档。",
+    "reply": "谢谢告知。",
+    "show": false
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thank you. I will keep the notes in the folder.",
+    "show": false
+  },
+  {
+    "query": "我本月买雨伞一共花了多少钱？",
+    "first": "我买雨伞花了43元。",
+    "second": "我买雨伞花了71元。",
+    "extra": "我记录了45张照片和3份园艺资料，本月都已归档。",
+    "reply": "谢谢告知。我会保存资料。",
+    "show": false
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I received a painting kit with 12 sheets yesterday.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "speaker"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "no-revision"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "stale"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "other-topic-source"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "other-generation"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "first-page"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "required"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "private"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "overlap"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "same"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "foreign"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "missing"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "two"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "not-visible"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I repaired 5 winter coats.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved a refund for bus tickets.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I bought lunch for $45.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I paid 45 on the bus yesterday.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 3 invoices for reimbursement.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "Could you file 12 pictures for me?",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I borrowed 7 and returned 5.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I corrected the group size to 7.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I made the deposit at 4.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "My share came to 23.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I walked through the garden.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I had a very pleasant time today.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I prefer 3 copies of my photos.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I put away 4 on 2026-05-02.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I ordered 3 last week.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I booked 7 seats for the show.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "我本月买雨伞一共花了多少钱？",
+    "first": "我买雨伞花了43元。",
+    "second": "我买雨伞花了71元。",
+    "extra": "我今天退了3张车票。",
+    "reply": "谢谢告知。",
+    "show": true
+  },
+  {
+    "query": "我本月买雨伞一共花了多少钱？",
+    "first": "我买雨伞花了43元。",
+    "second": "我买雨伞花了71元。",
+    "extra": "我买了4个。",
+    "reply": "谢谢告知。",
+    "show": true
+  },
+  {
+    "query": "我本月买雨伞一共花了多少钱？",
+    "first": "我买雨伞花了43元。",
+    "second": "我买雨伞花了71元。",
+    "extra": "我昨天收到3张票。",
+    "reply": "谢谢告知。",
+    "show": true
+  },
+  {
+    "query": "我本月买雨伞一共花了多少钱？",
+    "first": "我买雨伞花了43元。",
+    "second": "我买雨伞花了71元。",
+    "extra": "我付了72。",
+    "reply": "谢谢告知。",
+    "show": true
+  },
+  {
+    "query": "我本月买雨伞一共花了多少钱？",
+    "first": "我买雨伞花了43元。",
+    "second": "我买雨伞花了71元。",
+    "extra": "我记下了雨伞的编号22。",
+    "reply": "谢谢告知。",
+    "show": true
+  },
+  {
+    "query": "我本月买雨伞一共花了多少钱？",
+    "first": "我买雨伞花了43元。",
+    "second": "我买雨伞花了71元。",
+    "extra": "我收到了41元。",
+    "reply": "谢谢告知。",
+    "show": true
+  },
+  {
+    "query": "我本月买雨伞一共花了多少钱？",
+    "first": "我买雨伞花了43元。",
+    "second": "我买雨伞花了71元。",
+    "extra": "我改成了3件。",
+    "reply": "谢谢告知。",
+    "show": true
+  },
+  {
+    "query": "我本月买雨伞一共花了多少钱？",
+    "first": "我买雨伞花了43元。",
+    "second": "我买雨伞花了71元。",
+    "extra": "我喜欢4份。",
+    "reply": "谢谢告知。",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "You asked about a winter coat.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "The correct amount is 43.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Please verify the refund.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Try the blue one.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Sounds useful.",
+    "show": true
+  },
+  {
+    "query": "How many winter coats did I buy this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did a friend pay for winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I pay for winter coats?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How long did I spend selecting winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I pay this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I traded 45 shares and gained 3 units.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I put down 45 after revising 3 items.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "Each of the 45 items used 3 coupons.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I used 3 points and got 45 back.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I received a rebate for 3 items on line 45.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I paid for 3 photos and 45 prints.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I filed 3 photos and saved 45.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "A rate of 1.05 was used.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I took 3 trips on 4 flights.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I filed 45 photos and 3 scans for compensation.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 pages and reviewed 3 statements on 5/3.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 reports on Monday and sent 3 photos.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I revised my note with 45 reports and 3 photos.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I received 3 reports and 4 tickets.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I submitted 45 reports and 3 photos for a rebate.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I filed 45 reports and sent 3 photos. The remainder went to my sister.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 files and 3 copies, including tax.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "45 photos for 3.50 each.",
+    "reply": "Thanks for the update.",
+    "show": true
+  },
+  {
+    "query": "我本月买雨伞一共花了多少钱？",
+    "first": "我买雨伞花了43元。",
+    "second": "我买雨伞花了71元。",
+    "extra": "我转了45给同伴，这次一共3人。",
+    "reply": "谢谢告知。",
+    "show": true
+  },
+  {
+    "query": "我本月买雨伞一共花了多少钱？",
+    "first": "我买雨伞花了43元。",
+    "second": "我买雨伞花了71元。",
+    "extra": "我在5月3日记下了45张照片和3份资料。",
+    "reply": "谢谢告知。",
+    "show": true
+  },
+  {
+    "query": "我本月买雨伞一共花了多少钱？",
+    "first": "我买雨伞花了43元。",
+    "second": "我买雨伞花了71元。",
+    "extra": "我登记了45份报告和3张照片，之前记错了。",
+    "reply": "谢谢告知。",
+    "show": true
+  },
+  {
+    "query": "我本月买雨伞一共花了多少钱？",
+    "first": "我买雨伞花了43元。",
+    "second": "我买雨伞花了71元。",
+    "extra": "换算时单位按3.2计。",
+    "reply": "谢谢告知。",
+    "show": true
+  },
+  {
+    "query": "我本月买雨伞一共花了多少钱？",
+    "first": "我买雨伞花了43元。",
+    "second": "我买雨伞花了71元。",
+    "extra": "我拍了45张照片，共3张优惠券。",
+    "reply": "谢谢告知。",
+    "show": true
+  },
+  {
+    "query": "我本月买雨伞一共花了多少钱？",
+    "first": "我买雨伞花了43元。",
+    "second": "我买雨伞花了71元。",
+    "extra": "我给他发了45份资料换了3本书。",
+    "reply": "谢谢告知。",
+    "show": true
+  },
+  {
+    "query": "我本月买雨伞一共花了多少钱？",
+    "first": "我买雨伞花了43元。",
+    "second": "我买雨伞花了71元。",
+    "extra": "我存了45份资料和3张照片，余下作为小费。",
+    "reply": "谢谢告知。",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "I will keep the refund confirmation.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thank you for confirming your rebate.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "I will store the updated invoice.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Okay, I will check the exchange rate.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "I will keep the number of days you worked.",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update?",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "谢谢，保存报销记录。",
+    "show": true
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "assistant-only"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "bad-secondary"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "bad-ack"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "foreign-revision"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "edited-reply"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "trailing-turn"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "invalid-second"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "reissued"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I archived 17 files in 3 folders.",
+    "reply": "Thanks for the update.",
+    "show": false
+  },
+  {
+    "query": "我本月买雨伞一共花了多少钱？",
+    "first": "我买雨伞花了43元。",
+    "second": "我买雨伞花了71元。",
+    "extra": "我本月扫描了6份文件，保存了25张照片。",
+    "reply": "谢谢告知。",
+    "show": false
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": false,
+    "change": "untagged"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "conflicting-bucket"
+  },
+  {
+    "query": "How much did I spend on winter coats this month?",
+    "first": "I paid $43 for winter coats.",
+    "second": "I spent $71 on a winter coat.",
+    "extra": "I saved 45 photos and filed 3 reports about the garden this month.",
+    "reply": "Thanks for the update.",
+    "show": true,
+    "change": "hydrated"
+  }
+]

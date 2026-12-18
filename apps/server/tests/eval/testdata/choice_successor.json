@@ -1,0 +1,110 @@
+[
+  {
+    "scenario": "current",
+    "include": true
+  },
+  {
+    "scenario": "rebuilt",
+    "include": true
+  },
+  {
+    "scenario": "unshown_scope",
+    "include": false
+  },
+  {
+    "scenario": "recalled",
+    "include": false
+  },
+  {
+    "scenario": "not_advice",
+    "include": false
+  },
+  {
+    "scenario": "no_followup",
+    "include": false
+  },
+  {
+    "scenario": "tool_not_user",
+    "include": false
+  },
+  {
+    "scenario": "wrong_generation",
+    "include": false
+  },
+  {
+    "scenario": "wrong_workspace",
+    "include": false
+  },
+  {
+    "scenario": "wrong_owner",
+    "include": false
+  },
+  {
+    "scenario": "wrong_revision",
+    "include": false
+  },
+  {
+    "scenario": "private",
+    "include": false
+  },
+  {
+    "scenario": "inactive",
+    "include": false
+  },
+  {
+    "scenario": "invalidated",
+    "include": false
+  },
+  {
+    "scenario": "hash",
+    "include": false
+  },
+  {
+    "scenario": "role_boundary",
+    "include": false
+  },
+  {
+    "scenario": "edge",
+    "include": false
+  },
+  {
+    "scenario": "time",
+    "include": false
+  },
+  {
+    "scenario": "identity",
+    "include": false
+  },
+  {
+    "scenario": "ambiguous",
+    "include": false
+  },
+  {
+    "scenario": "no_room",
+    "include": false
+  },
+  {
+    "scenario": "no_overlap",
+    "include": false
+  },
+  {
+    "scenario": "recorded_speaker",
+    "include": false
+  },
+  {
+    "scenario": "conditional",
+    "include": false
+  },
+  {
+    "scenario": "hypothetical",
+    "include": false
+  },
+  {
+    "scenario": "ordinary",
+    "include": false
+  },
+  {
+    "scenario": "missing_session",
+    "include": false
+  }
+]

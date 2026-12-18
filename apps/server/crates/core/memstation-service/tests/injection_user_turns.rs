@@ -16,6 +16,9 @@ use memstation_service::{
 use memstation_store::{InMemoryStore, MemoryRepository};
 use serde_json::json;
 
+#[path = "injection_user_turns/dialogue.rs"]
+mod dialogue;
+
 fn question_date() -> chrono::NaiveDate {
     chrono::NaiveDate::from_ymd_opt(2026, 3, 17).unwrap()
 }
@@ -622,6 +625,99 @@ fn an_unspecified_payer_does_not_turn_another_persons_payment_into_an_example() 
     }
 }
 
+#[tokio::test]
+async fn reported_payments_keep_the_question_subject_and_addressee() {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Group {
+        receipts: [String; 2],
+        cases: Vec<Case>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Case {
+        query: String,
+        keep: Vec<String>,
+        omit: Vec<String>,
+    }
+    let groups: Vec<Group> = serde_json::from_str(include_str!(
+        "../../../../tests/eval/testdata/quoted_payments.json"
+    ))
+    .unwrap();
+    let mut failures = Vec::new();
+    for Group { receipts, cases } in groups {
+        for Case { query, keep, omit } in cases {
+            for (expected, reports) in [(true, keep), (false, omit)] {
+                for report in reports {
+                    let turns = [&receipts[0], &receipts[1], &report];
+                    let docs: Vec<_> = turns
+                        .iter()
+                        .enumerate()
+                        .map(|(i, text)| scoped_turn(&format!("shop-{i}"), 1, text))
+                        .collect();
+                    let (excerpt, views) = pack_supplemental_turns(
+                        &SearchInput {
+                            query: query.clone(),
+                            ..input()
+                        },
+                        question_date(),
+                        &docs,
+                        &[],
+                        "",
+                        &EvidenceOptions::default(),
+                    );
+                    let check = |text: &str, records: &[MemoryDocument], follow_up: bool| {
+                        turns.iter().enumerate().all(|(i, turn)| {
+                            let keep = i < 2 || expected || follow_up;
+                            text.contains(turn.as_str()) == keep
+                                && records.iter().any(|d| d.content.contains(turn.as_str())) == keep
+                        })
+                    };
+                    if !check(&excerpt, &views, false) {
+                        failures.push(format!("excerpt {query} {report}"));
+                    }
+                    for (reply, follow_up) in [
+                        ("Got it.", false),
+                        ("好的。", false),
+                        ("好的。取消后已退款。", true),
+                    ] {
+                        let store = Arc::new(InMemoryStore::new());
+                        for (i, turn) in turns.iter().enumerate() {
+                            store
+                                .store_document(payment_document(i, turn, reply))
+                                .await
+                                .unwrap();
+                        }
+                        let engine = MemoryEngine::new(store, None, None);
+                        for enabled in [false, true] {
+                            engine
+                                .set_evidence_config(EvidenceConfig {
+                                    enabled,
+                                    neighbor_turns: 0,
+                                })
+                                .unwrap();
+                            for cap in [2048, 4096] {
+                                let (req, res) =
+                                    engine.inject(injection_request(&query, cap)).await.unwrap();
+                                let text = &req.messages[0].blocks[0].text;
+                                let records = &res.search.memories;
+                                if !check(text, records, follow_up)
+                                    || (follow_up && !text.contains(reply))
+                                {
+                                    failures.push(format!(
+                                        "gateway {enabled} {cap} {query} {report} {reply}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 #[test]
 fn an_omitted_category_requires_independent_support_and_preserves_local_context() {
     let scope = SearchInput {
@@ -792,7 +888,11 @@ async fn event_reconciliation_smoke_checks_the_final_gateway_message() {
         });
         let (request, result) = engine.inject(req).await.unwrap();
         assert!(!result.search.memories.is_empty(), "{}", case.query);
-        let text = &request.messages[0].blocks[0].text;
+        let message = &request.messages[0];
+        assert_eq!(message.blocks.len(), 2);
+        let text = &message.blocks[0].text;
+        assert_eq!(message.blocks[1].text, case.query);
+        assert_eq!(message.text, format!("{text}\n\n{}", case.query));
         assert!(estimate_evidence_tokens(text) <= 2048);
         if case.general {
             assert!(text.contains(MEMORY_READING_GUIDANCE), "{}", case.query);
@@ -2915,12 +3015,23 @@ async fn expanding_context_preserves_recorded_turns_without_rereading_their_sour
         let mut required = BTreeSet::new();
         let mut reads = None;
         let mut initial = 0;
+        // A partial step can select different extras, but it must keep the
+        // preceding full step even when there is only room for a few bytes.
         for budget in [
             default,
             default + 1,
+            default + 4,
+            default * 9 / 8,
+            default * 5 / 4,
+            default * 3 / 2,
+            default * 7 / 4,
+            2 * default - 1,
             2 * default,
+            2 * default + 1,
             3 * default,
+            4 * default - 1,
             4 * default,
+            16_000,
             8 * default,
         ] {
             reader.0.store(0, Ordering::Relaxed);
@@ -2931,7 +3042,12 @@ async fn expanding_context_preserves_recorded_turns_without_rereading_their_sour
             let count = reader.0.load(Ordering::Relaxed);
             assert_eq!(count > 0, enabled);
             assert_eq!(*reads.get_or_insert(count), count);
-            let text = &request.messages[0].blocks[0].text;
+            let message = &request.messages[0];
+            assert_eq!(message.blocks.len(), 2);
+            let text = &message.blocks[0].text;
+            assert_eq!(message.blocks[1].text, "orchard");
+            assert_eq!(message.text, format!("{text}\n\norchard"));
+            assert!(text.len() <= 4 * budget);
             assert!(estimate_evidence_tokens(text) <= budget);
             assert!(!text.contains("private-"));
             let mut visible = BTreeSet::new();
@@ -2939,6 +3055,13 @@ async fn expanding_context_preserves_recorded_turns_without_rereading_their_sour
                 for tag in [format!("[visit{n}]"), format!("[reply{n}]")] {
                     let hits = text.matches(&tag).count();
                     assert!(hits <= 1, "duplicate {tag} at {budget}");
+                    let records = packet
+                        .search
+                        .memories
+                        .iter()
+                        .filter(|doc| doc.content.contains(&tag))
+                        .count();
+                    assert_eq!(hits, records, "mismatched {tag} at {budget}");
                     if hits == 1 {
                         visible.insert(tag);
                     }

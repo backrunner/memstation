@@ -1,0 +1,242 @@
+[
+  {
+    "query": "How many climbing classes did I take last month?",
+    "first": "I attended a climbing clinic at the arena.",
+    "next": "I joined a climbing outing and paid $17.",
+    "lookup": "Could you check the climbing classes in last month's catalog and tell me how many classes are still open?",
+    "charge": "I paid $24 for coffee.",
+    "mode": "lookup",
+    "show": true,
+    "require": false
+  },
+  {
+    "query": "How many climbing classes did I take last month?",
+    "first": "I attended a climbing clinic at the arena.",
+    "next": "I joined a climbing outing and paid $17.",
+    "lookup": "I took a workshop in the afternoon. Could you check last month's climbing classes?",
+    "charge": "I paid $24 for coffee.",
+    "mode": "owned",
+    "show": false,
+    "require": false
+  },
+  {
+    "query": "How many climbing classes did I take last month?",
+    "first": "I attended a climbing clinic at the arena.",
+    "next": "I joined a climbing outing and paid $17.",
+    "lookup": "Could you check my $13 climbing classes last month?",
+    "charge": "I paid $24 for coffee.",
+    "mode": "price",
+    "show": false,
+    "require": false
+  },
+  {
+    "query": "How many climbing classes did I take last month?",
+    "first": "I attended a climbing clinic at the arena.",
+    "next": "I joined a climbing outing and paid $17.",
+    "lookup": "Could you check the climbing classes in last month's catalog and tell me how many classes are still open?",
+    "charge": "I paid $24 for coffee.",
+    "mode": "speaker",
+    "show": false,
+    "require": false
+  },
+  {
+    "query": "How many climbing classes did I take last month?",
+    "first": "I attended a climbing clinic at the arena.",
+    "next": "I joined a climbing outing and paid $17.",
+    "lookup": "Could you check last month’s climbing classes? I prefer small groups.",
+    "charge": "I paid $24 for coffee.",
+    "mode": "unpriced",
+    "show": false,
+    "require": false
+  },
+  {
+    "query": "How many climbing classes did I take last month?",
+    "first": "I attended a climbing clinic at the arena.",
+    "next": "I joined a climbing outing and paid $17.",
+    "lookup": "Could you check the climbing classes in last month's catalog and tell me how many classes are still open?",
+    "charge": "I paid $24 for coffee.",
+    "mode": "retained",
+    "show": false,
+    "require": false
+  },
+  {
+    "query": "我上个月参加了几场围棋训练？",
+    "first": "我完成了围棋练习。",
+    "next": "我参加了围棋比赛，还付了30元。",
+    "lookup": "可以帮我查一下上个月公布的围棋训练目录，看看最近有哪些场次可以报名吗？",
+    "charge": "我买咖啡花了22元。",
+    "mode": "lookup",
+    "show": true,
+    "require": false
+  },
+  {
+    "query": "我上个月参加了几场围棋训练？",
+    "first": "我完成了围棋练习。",
+    "next": "我参加了围棋比赛，还付了30元。",
+    "lookup": "我上过一次体验课。可以帮我查一下上个月围棋训练的资料吗？",
+    "charge": "我买咖啡花了22元。",
+    "mode": "owned",
+    "show": false,
+    "require": false
+  },
+  {
+    "query": "我上个月参加了几场围棋训练？",
+    "first": "我完成了围棋练习。",
+    "next": "我参加了围棋比赛，还付了30元。",
+    "lookup": "可以查一下上个月的18元围棋训练吗？",
+    "charge": "我买咖啡花了22元。",
+    "mode": "price",
+    "show": false,
+    "require": false
+  },
+  {
+    "query": "我上个月参加了几场围棋训练？",
+    "first": "我完成了围棋练习。",
+    "next": "我参加了围棋比赛，还付了30元。",
+    "lookup": "可以帮我查一下上个月公布的围棋训练目录，看看最近有哪些场次可以报名吗？",
+    "charge": "我买咖啡花了22元。",
+    "mode": "speaker",
+    "show": false,
+    "require": false
+  },
+  {
+    "query": "我上个月参加了几场围棋训练？",
+    "first": "我完成了围棋练习。",
+    "next": "我参加了围棋比赛，还付了30元。",
+    "lookup": "可以查一下上个月的围棋培训吗？我喜欢小班。",
+    "charge": "我买咖啡花了22元。",
+    "mode": "unpriced",
+    "show": false,
+    "require": false
+  },
+  {
+    "query": "我上个月参加了几场围棋训练？",
+    "first": "我完成了围棋练习。",
+    "next": "我参加了围棋比赛，还付了30元。",
+    "lookup": "可以帮我查一下上个月公布的围棋训练目录，看看最近有哪些场次可以报名吗？",
+    "charge": "我买咖啡花了22元。",
+    "mode": "retained",
+    "show": false,
+    "require": false
+  },
+  {
+    "query": "How many climbing classes did I take last month?",
+    "first": "I attended a climbing clinic at the arena.",
+    "next": "I joined a climbing outing and paid $17. The guide gave each of us a printed map of the ridge, a safety harness, and a place to leave our extra bags at the new entrance. We noted the route for next time.",
+    "lookup": "Could you check the climbing classes in last month's catalog and tell me how many classes are still open?",
+    "charge": "I paid $24 for coffee.",
+    "mode": "lookup",
+    "show": true,
+    "require": true
+  },
+  {
+    "query": "How many climbing classes did I take last month?",
+    "first": "I attended a climbing clinic at the arena.",
+    "next": "I joined a climbing outing and paid $17. The guide gave each of us a printed map of the ridge, a safety harness, and a place to leave our extra bags at the new entrance. We noted the route for next time.",
+    "lookup": "I took a workshop in the afternoon. Could you check last month's climbing classes?",
+    "charge": "I paid $24 for coffee.",
+    "mode": "owned",
+    "show": false,
+    "require": false
+  },
+  {
+    "query": "How many climbing classes did I take last month?",
+    "first": "I attended a climbing clinic at the arena.",
+    "next": "I joined a climbing outing and paid $17. The guide gave each of us a printed map of the ridge, a safety harness, and a place to leave our extra bags at the new entrance. We noted the route for next time.",
+    "lookup": "Could you check my $13 climbing classes last month?",
+    "charge": "I paid $24 for coffee.",
+    "mode": "price",
+    "show": false,
+    "require": false
+  },
+  {
+    "query": "How many climbing classes did I take last month?",
+    "first": "I attended a climbing clinic at the arena.",
+    "next": "I joined a climbing outing and paid $17. The guide gave each of us a printed map of the ridge, a safety harness, and a place to leave our extra bags at the new entrance. We noted the route for next time.",
+    "lookup": "Could you check the climbing classes in last month's catalog and tell me how many classes are still open?",
+    "charge": "I paid $24 for coffee.",
+    "mode": "speaker",
+    "show": false,
+    "require": false
+  },
+  {
+    "query": "How many climbing classes did I take last month?",
+    "first": "I attended a climbing clinic at the arena.",
+    "next": "I joined a climbing outing and paid $17. The guide gave each of us a printed map of the ridge, a safety harness, and a place to leave our extra bags at the new entrance. We noted the route for next time.",
+    "lookup": "Could you check last month’s climbing classes? I prefer small groups.",
+    "charge": "I paid $24 for coffee.",
+    "mode": "unpriced",
+    "show": false,
+    "require": false
+  },
+  {
+    "query": "How many climbing classes did I take last month?",
+    "first": "I attended a climbing clinic at the arena.",
+    "next": "I joined a climbing outing and paid $17. The guide gave each of us a printed map of the ridge, a safety harness, and a place to leave our extra bags at the new entrance. We noted the route for next time.",
+    "lookup": "Could you check the climbing classes in last month's catalog and tell me how many classes are still open?",
+    "charge": "I paid $24 for coffee.",
+    "mode": "retained",
+    "show": false,
+    "require": false
+  },
+  {
+    "query": "我上个月参加了几场围棋训练？",
+    "first": "我完成了围棋练习。",
+    "next": "我参加了围棋比赛，还付了30元。 领队随后给每位队员发了一本练习册和一张座位表，教室旁边的柜子也可以放书包。结束时我们把用完的棋子分颜色收回盒子里，打扫了教室。",
+    "lookup": "可以帮我查一下上个月公布的围棋训练目录，看看最近有哪些场次可以报名吗？",
+    "charge": "我买咖啡花了22元。",
+    "mode": "lookup",
+    "show": true,
+    "require": true
+  },
+  {
+    "query": "我上个月参加了几场围棋训练？",
+    "first": "我完成了围棋练习。",
+    "next": "我参加了围棋比赛，还付了30元。 领队随后给每位队员发了一本练习册和一张座位表，教室旁边的柜子也可以放书包。结束时我们把用完的棋子分颜色收回盒子里，打扫了教室。",
+    "lookup": "我上过一次体验课。可以帮我查一下上个月围棋训练的资料吗？",
+    "charge": "我买咖啡花了22元。",
+    "mode": "owned",
+    "show": false,
+    "require": false
+  },
+  {
+    "query": "我上个月参加了几场围棋训练？",
+    "first": "我完成了围棋练习。",
+    "next": "我参加了围棋比赛，还付了30元。 领队随后给每位队员发了一本练习册和一张座位表，教室旁边的柜子也可以放书包。结束时我们把用完的棋子分颜色收回盒子里，打扫了教室。",
+    "lookup": "可以查一下上个月的18元围棋训练吗？",
+    "charge": "我买咖啡花了22元。",
+    "mode": "price",
+    "show": false,
+    "require": false
+  },
+  {
+    "query": "我上个月参加了几场围棋训练？",
+    "first": "我完成了围棋练习。",
+    "next": "我参加了围棋比赛，还付了30元。 领队随后给每位队员发了一本练习册和一张座位表，教室旁边的柜子也可以放书包。结束时我们把用完的棋子分颜色收回盒子里，打扫了教室。",
+    "lookup": "可以帮我查一下上个月公布的围棋训练目录，看看最近有哪些场次可以报名吗？",
+    "charge": "我买咖啡花了22元。",
+    "mode": "speaker",
+    "show": false,
+    "require": false
+  },
+  {
+    "query": "我上个月参加了几场围棋训练？",
+    "first": "我完成了围棋练习。",
+    "next": "我参加了围棋比赛，还付了30元。 领队随后给每位队员发了一本练习册和一张座位表，教室旁边的柜子也可以放书包。结束时我们把用完的棋子分颜色收回盒子里，打扫了教室。",
+    "lookup": "可以查一下上个月的围棋培训吗？我喜欢小班。",
+    "charge": "我买咖啡花了22元。",
+    "mode": "unpriced",
+    "show": false,
+    "require": false
+  },
+  {
+    "query": "我上个月参加了几场围棋训练？",
+    "first": "我完成了围棋练习。",
+    "next": "我参加了围棋比赛，还付了30元。 领队随后给每位队员发了一本练习册和一张座位表，教室旁边的柜子也可以放书包。结束时我们把用完的棋子分颜色收回盒子里，打扫了教室。",
+    "lookup": "可以帮我查一下上个月公布的围棋训练目录，看看最近有哪些场次可以报名吗？",
+    "charge": "我买咖啡花了22元。",
+    "mode": "retained",
+    "show": false,
+    "require": false
+  }
+]

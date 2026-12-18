@@ -13,8 +13,8 @@ use super::evidence::{
 };
 use super::timeline::source_key;
 use super::user_turns::{
-    ExcerptPool, MAX_SUPPLEMENT_BYTES, QuotePlan, Selection, can_quote, supplement_injection,
-    verified_spans,
+    Completion, ExcerptPool, MAX_SUPPLEMENT_BYTES, QuotePlan, Selection, can_quote,
+    supplement_injection, verified_spans,
 };
 
 fn limits(tokens: usize) -> EvidenceOptions {
@@ -37,9 +37,121 @@ struct Window {
     guidance: Option<std::ops::Range<usize>>,
     primary_tokens: usize,
     supplement_tokens: usize,
+    // A repeated exchange still owns its slot in the ordinary selection.
+    // Restore the original ranked record before admitting new positions.
+    restore_ranks: Vec<usize>,
 }
 
 impl Context<'_> {
+    // Do not replace a whole record unless every original user position
+    // and the new account all fit, with their own dates and labels.
+    fn complete_reports(&self, current: &mut Window, tokens: usize) {
+        if tokens.saturating_sub(current.primary_tokens) >= MAX_SUPPLEMENT_BYTES / 4 {
+            return;
+        }
+        let Some((omit, rank, required)) = self
+            .pool
+            .repeated_response(&current.records, &current.quotes)
+        else {
+            return;
+        };
+        let mut records = current.records.clone();
+        records.remove(omit);
+        let mut next = self.rerender(records, tokens, QuotePlan::Retain(&required));
+        if (current.guidance.is_none() || next.guidance.is_some())
+            && self.pool.preserves(&required, &next.records, &next.quotes)
+        {
+            next.restore_ranks.push(rank);
+            *current = next;
+        }
+    }
+
+    fn can_complete_inventory(&self, current: &Window) -> bool {
+        current.restore_ranks.is_empty()
+            && self.pool.input.include_segments
+            && current.quotes.can_complete_inventory()
+            && super::aggregate::inventory(&self.pool.input.query)
+            && !refers_to_reply(&self.pool.input.query)
+    }
+
+    // Prefer exact repeat relief to removing a user request. This
+    // proposal cannot change the ordinary ranking or fund a later search.
+    fn inventory_window(&self, current: &Window, tokens: usize) -> Option<Window> {
+        if !self.can_complete_inventory(current) {
+            return None;
+        }
+        if let Some(choices) = self.pool.inventory_space(&current.records, &current.quotes) {
+            for choice in &choices {
+                let records = current
+                    .records
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !choice.omit.iter().any(|(slot, _)| slot == i))
+                    .map(|(_, doc)| doc.clone())
+                    .collect();
+                let mut next = self.rerender(records, tokens, QuotePlan::Retain(&choice.required));
+                if (current.guidance.is_none() || next.guidance.is_some())
+                    && self
+                        .pool
+                        .preserves(&choice.required, &next.records, &next.quotes)
+                {
+                    next.restore_ranks = choice.omit.iter().map(|&(_, r)| r).collect();
+                    return Some(next);
+                }
+            }
+        }
+        let next = self.rerender(
+            current.records.clone(),
+            tokens,
+            QuotePlan::Inventory(&current.quotes),
+        );
+        ((current.guidance.is_none() || next.guidance.is_some())
+            && next.quotes.added_to(&current.quotes))
+        .then_some(next)
+    }
+
+    // First try the ordinary wider selection, including its own count
+    // proposal. Only intervene if that would lose an earlier position.
+    fn complete_inventory(&self, current: &mut Window, tokens: usize, earlier: Option<&Selection>) {
+        let proposed = self.inventory_window(current, tokens);
+        let view = proposed.as_ref().unwrap_or(current);
+        if let Some(prior) = earlier
+            && self.can_complete_inventory(current)
+            && !self.pool.preserves(prior, &view.records, &view.quotes)
+        {
+            let next = self.rerender(
+                current.records.clone(),
+                tokens,
+                QuotePlan::WidenInventory {
+                    prior,
+                    allowed: &current.quotes,
+                },
+            );
+            if (current.guidance.is_none() || next.guidance.is_some())
+                && self.pool.preserves(prior, &next.records, &next.quotes)
+            {
+                *current = next;
+                return;
+            }
+        }
+        if let Some(next) = proposed {
+            *current = next;
+        }
+    }
+
+    fn primary_text(&self, records: &[MemoryDocument]) -> String {
+        if self.evidence {
+            build_evidence_system_prompt(records)
+        } else {
+            build_injection_system_prompt(records)
+        }
+    }
+
+    fn rerender(&self, records: Vec<MemoryDocument>, tokens: usize, plan: QuotePlan<'_>) -> Window {
+        let text = self.primary_text(&records);
+        self.render(records, text, tokens, plan)
+    }
+
     fn render(
         &self,
         records: Vec<MemoryDocument>,
@@ -59,11 +171,54 @@ impl Context<'_> {
         Window {
             records,
             text,
+            restore_ranks: Vec::new(),
+            supplement_tokens: quotes.supplement_cost(extra_bytes, extra_words),
             quotes,
             guidance,
             primary_tokens: bytes.div_ceil(4).max(2 * words),
-            supplement_tokens: extra_bytes.div_ceil(4).max(2 * extra_words),
         }
+    }
+
+    /// Complete one leading excerpt, preserving the full records from other
+    /// conversations and all previously selected user messages.
+    fn complete_reply(
+        &self,
+        current: &Window,
+        head: &[MemoryDocument],
+        tokens: usize,
+    ) -> Option<Window> {
+        let doc = head.first()?;
+        let query = &self.pool.input.query;
+        if current.records.len() >= self.pool.input.top_n
+            || current.records.iter().any(|prior| {
+                prior.memory_type != MemoryType::Segment
+                    || prior.conversation_id == doc.conversation_id
+            })
+            || doc.content.len() > tokens.saturating_mul(2)
+            || super::aggregate::needs_quantity_evidence(query)
+            || super::salience::advice_subject(query).is_some()
+        {
+            return None;
+        }
+        let completion = self.pool.completion(&current.quotes, doc, tokens / 2)?;
+        let mut records = current.records.clone();
+        let required = match &completion {
+            Completion::Whole => {
+                records.insert(0, doc.clone());
+                &current.quotes
+            }
+            Completion::Excerpt(keep) => keep,
+        };
+        let text = self.primary_text(&records);
+        let price = estimate_evidence_tokens(&text);
+        if price > tokens / 2 {
+            return None;
+        }
+
+        let next = self.render(records, text, tokens, QuotePlan::Retain(required));
+        ((current.guidance.is_none() || next.guidance.is_some())
+            && self.pool.preserves(required, &next.records, &next.quotes))
+        .then_some(next)
     }
 
     fn try_expand(
@@ -75,19 +230,67 @@ impl Context<'_> {
         allowance: usize,
     ) -> bool {
         let core = &current.records;
-        let (records, text) = if self.evidence {
+        let records = if self.evidence {
             let mut opts = limits(allowance);
             opts.required_ids = core.iter().map(|doc| doc.id.clone()).collect();
-            let records = pack_evidence(pool, sources, &opts);
-            let text = build_evidence_system_prompt(&records);
-            (records, text)
+            pack_evidence(pool, sources, &opts)
         } else {
-            let records = pack_injection_memories(pool, allowance);
-            let text = build_injection_system_prompt(&records);
-            (records, text)
+            pack_injection_memories(pool, allowance)
         };
         if !records.starts_with(core) {
             return false;
+        }
+        if !current.restore_ranks.is_empty() {
+            let restored = self.pool.visible_ranks(&records);
+            if current
+                .restore_ranks
+                .iter()
+                .any(|rank| !restored.contains(rank))
+            {
+                return false;
+            }
+        }
+        let text = self.primary_text(&records);
+        // A choice may have displaced a marginal question in a smaller
+        // window. Prefer the original allocation when both now fit.
+        if let Some(base) = current.quotes.expansion_base() {
+            let next = self.render(
+                records.clone(),
+                text.clone(),
+                tokens,
+                QuotePlan::Expand(&base),
+            );
+            // An unrelated whole reply must not claim space freed only
+            // by promoting a shorter user statement in the last window.
+            if !self.pool.preserves(&base, &next.records, &next.quotes) {
+                return false;
+            }
+            if self
+                .pool
+                .preserves(&current.quotes, &next.records, &next.quotes)
+            {
+                *current = next;
+                return true;
+            }
+            // A short account may cost less than the question it replaced.
+            // Keep that space reserved until both allocations fit. A retry
+            // from just the shorter one could introduce a new invoice.
+            if self.pool.has_recurring_reports() {
+                return false;
+            }
+            // Keep the new space within the wider window's ordinary
+            // selection. A second free ranking can admit unrelated charges.
+            if let Some(required) = current.quotes.with_additions(&base, &next.quotes) {
+                let retained = self.render(records, text, tokens, QuotePlan::Retain(&required));
+                if !self
+                    .pool
+                    .preserves(&required, &retained.records, &retained.quotes)
+                {
+                    return false;
+                }
+                *current = retained;
+                return true;
+            }
         }
         let next = self.render(records, text, tokens, QuotePlan::Expand(&current.quotes));
         if !self
@@ -119,12 +322,7 @@ impl Context<'_> {
             .filter(|r| !omit.contains(&r.node_id))
             .cloned()
             .collect();
-        let text = if self.evidence {
-            build_evidence_system_prompt(&records)
-        } else {
-            build_injection_system_prompt(&records)
-        };
-        let next = self.render(records, text, tokens, QuotePlan::Retain(&current.quotes));
+        let next = self.rerender(records, tokens, QuotePlan::Retain(&current.quotes));
         if self
             .pool
             .preserves(&current.quotes, &next.records, &next.quotes)
@@ -142,8 +340,14 @@ impl Context<'_> {
         tokens: usize,
     ) {
         let core = &current.records;
-        let target = prepare_primary(self.pool.input, head, self.pool.candidates, tokens)
-            .max(current.primary_tokens);
+        let target = prepare_primary(
+            self.pool.input,
+            head,
+            self.pool.candidates,
+            tokens,
+            current.supplement_tokens,
+        )
+        .max(current.primary_tokens);
         let mut pool = core.to_vec();
         let mut seen: HashSet<_> = core.iter().map(|doc| doc.id.as_str()).collect();
         pool.extend(
@@ -209,7 +413,7 @@ impl MemoryEngine {
         let mut size = if grow { default } else { budget };
         let mut expanded_head = if grow { head.clone() } else { Vec::new() };
         let whole = if inject_context {
-            prepare_primary(input, &mut head, &candidates, size)
+            prepare_primary(input, &mut head, &candidates, size, 0)
         } else {
             size
         };
@@ -246,6 +450,8 @@ impl MemoryEngine {
         let recall_reply = refers_to_reply(&input.query);
         if super::aggregate::needs_quantity_evidence(&input.query) && !recall_reply {
             self.add_openings(input, &mut candidates).await?;
+        } else if !recall_reply {
+            self.add_choice(input, &mut candidates).await?;
         }
         let context = Context {
             pool: ExcerptPool::new(input, question_date, &candidates, ranked_count),
@@ -257,21 +463,46 @@ impl MemoryEngine {
             size,
             QuotePlan::Expand(&Selection::default()),
         );
-        if !recall_reply {
-            context.omit_competing_exchanges(&mut window, size, 0);
-        }
+        context.complete_reports(&mut window, size);
+        // A supported reply must survive widening, but admitting it as
+        // a new primary can displace other whole records. Carry its last
+        // verified rendering separately until the ordinary window includes
+        // the full leading record, or a larger rendering replaces it.
+        let mut inventory = None;
+        let mut completed = None;
+        let mut protected = 0;
         let mut remaining = input.top_n;
-        // Doubling gives each larger window the same protected prefix of
-        // decisions as a smaller one, without repeating retrieval or hydration.
-        while size < budget {
-            let protected = window.records.len();
+        loop {
+            if !recall_reply {
+                context.omit_competing_exchanges(&mut window, size, protected);
+                if let Some(next) = context.complete_reply(&window, &head, size) {
+                    completed = Some(next);
+                } else if completed.is_some()
+                    && context.pool.visible_ranks(&window.records).contains(&0)
+                {
+                    completed = None;
+                }
+            }
+            if size == budget {
+                break;
+            }
+            if size == default && completed.is_none() {
+                // Whole exchanges are restored separately. Saving only their
+                // user excerpts would make a repeated reply pay for other turns.
+                inventory = context
+                    .inventory_window(&window, size)
+                    .filter(|w| w.restore_ranks.is_empty())
+                    .map(|w| w.quotes);
+            }
+            protected = window.records.len();
             size = size.saturating_mul(2).min(budget);
             context.expand(&mut window, &mut expanded_head, &tail, &sources, size);
             context.complete_dialogues(&mut window, size, &mut remaining);
-            if !recall_reply {
-                context.omit_competing_exchanges(&mut window, size, protected);
-            }
         }
+        if let Some(next) = completed {
+            window = next;
+        }
+        context.complete_inventory(&mut window, size, inventory.as_ref());
         window.records.extend(context.pool.views(&window.quotes));
         // Budget one fixed guidance allowance throughout admission. Only
         // replace our own range after selection, never text inside a source.
@@ -286,7 +517,7 @@ impl MemoryEngine {
 
 /// References to a previous response need the response itself. Bare requests
 /// for help ("can you ...") don't establish that the reply is the subject.
-fn refers_to_reply(query: &str) -> bool {
+pub(super) fn refers_to_reply(query: &str) -> bool {
     let lower = query.to_lowercase();
     let mut previous = "";
     for word in lower
@@ -396,21 +627,29 @@ pub(super) fn prepare_primary(
     head: &mut [MemoryDocument],
     candidates: &[MemoryDocument],
     budget: usize,
+    committed: usize,
 ) -> usize {
     if !input.include_segments || input.query.trim().is_empty() || head.len() < 2 {
         return budget;
     }
 
     let max_bytes = budget.saturating_mul(4);
-    if head.iter().map(|doc| doc.content.len()).sum::<usize>() <= max_bytes
-        && let Some(spare) = budget.checked_sub(estimate_evidence_tokens(
-            &build_injection_system_prompt(head),
-        ))
-        && (spare >= MAX_SUPPLEMENT_BYTES / 4
-            || refers_to_reply(&input.query)
-            || !super::receipts::need_space(input, head, candidates, spare))
-    {
-        return budget;
+    let mut minimum = 0;
+    if head.iter().map(|d| d.content.len()).sum::<usize>() <= max_bytes {
+        let primary = build_injection_system_prompt(head);
+        if let Some(spare) = budget.checked_sub(estimate_evidence_tokens(&primary)) {
+            if spare >= MAX_SUPPLEMENT_BYTES / 4 || refers_to_reply(&input.query) {
+                return budget;
+            }
+            let Some(limit) = super::receipts::primary_limit(
+                input, head, candidates, &primary, budget, committed,
+            ) else {
+                return budget;
+            };
+            // A previous window may have reserved more space than the
+            // missing payments alone. Do not pledge that space twice.
+            minimum = limit.min(budget.saturating_sub(committed));
+        }
     }
     if refers_to_reply(&input.query) {
         keep_reply_context(input, head);
@@ -445,7 +684,8 @@ pub(super) fn prepare_primary(
     // As more independent exchanges compete for space, give the whole
     // replies a smaller share. Never reserve more than the excerpt cap.
     let free = budget - fixed;
-    let whole = budget - (free - free.div_ceil(compactable)).min(MAX_SUPPLEMENT_BYTES / 4);
+    let whole =
+        minimum.max(budget - (free - free.div_ceil(compactable)).min(MAX_SUPPLEMENT_BYTES / 4));
     // Protect the allowance for typed records. Keep original segments in
     // retrieval order, including standalone turns and segments with no
     // excerpt. A short standalone reply is not inherently more relevant.
@@ -457,6 +697,14 @@ pub(super) fn prepare_primary(
 
 #[cfg(test)]
 mod tests {
+    mod coverage;
+    mod dialogue;
+    mod duplicates;
+    mod inventory;
+    mod inventory_growth;
+    mod receipt_frame;
+    mod recurring;
+
     use super::*;
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -520,7 +768,7 @@ mod tests {
         let head = docs[..2].to_vec();
         let budget = estimate_evidence_tokens(&build_injection_system_prompt(&head)) + 4;
         let whole =
-            |docs: &[MemoryDocument]| prepare_primary(&input, &mut head.clone(), docs, budget);
+            |docs: &[MemoryDocument]| prepare_primary(&input, &mut head.clone(), docs, budget, 0);
         assert_eq!(whole(&head), budget);
         assert!(whole(&docs) < budget);
         for doc in &mut docs[2..] {
@@ -535,12 +783,12 @@ mod tests {
             let mut docs = order.map(exchange);
             let original = docs.clone();
             let cost = estimate_evidence_tokens(&build_injection_system_prompt(&docs[..4]));
-            prepare_primary(&query(), &mut docs, &original, cost);
+            prepare_primary(&query(), &mut docs, &original, cost, 0);
             assert_eq!(docs[..3], original[..3]);
             assert_eq!(docs[3], original[4]);
             assert_eq!(docs[4], original[3]);
             let mut fitting = original.clone();
-            prepare_primary(&query(), &mut fitting, &original, cost * 2);
+            prepare_primary(&query(), &mut fitting, &original, cost * 2, 0);
             assert_eq!(fitting, original);
         }
     }

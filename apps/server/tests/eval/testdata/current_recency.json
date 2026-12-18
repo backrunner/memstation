@@ -1,0 +1,104 @@
+[
+  {
+    "query": "How much did I pay for film this month?",
+    "recorded": "2026-05-02",
+    "bonus": false,
+    "flag": ""
+  },
+  {
+    "query": "How much did I pay for film this month?",
+    "recorded": "2026-04-29",
+    "bonus": true,
+    "flag": ""
+  },
+  {
+    "query": "How much did I pay for film this month?",
+    "recorded": null,
+    "bonus": false,
+    "flag": ""
+  },
+  {
+    "query": "How much did I pay for film this year?",
+    "recorded": "2026-01-01",
+    "bonus": false,
+    "flag": ""
+  },
+  {
+    "query": "How much did I pay for film this year?",
+    "recorded": "2025-12-31",
+    "bonus": true,
+    "flag": ""
+  },
+  {
+    "query": "我本月买文具花了多少钱？",
+    "recorded": "2026-05-02",
+    "bonus": false,
+    "flag": ""
+  },
+  {
+    "query": "How much did I pay for film since the start of the year?",
+    "recorded": "2026-01-01",
+    "bonus": false,
+    "flag": "since"
+  },
+  {
+    "query": "How much did I pay for film year-to-date?",
+    "recorded": "2025-12-01",
+    "bonus": true,
+    "flag": "since"
+  },
+  {
+    "query": "我自月初以来买文具花了多少钱？",
+    "recorded": "2026-05-08",
+    "bonus": false,
+    "flag": "since"
+  },
+  {
+    "query": "我从年初至今买文具花了多少钱？",
+    "recorded": "2025-12-15",
+    "bonus": true,
+    "flag": "since"
+  },
+  {
+    "query": "How much did I pay for film in the past two months?",
+    "recorded": "2026-05-02",
+    "bonus": true,
+    "flag": "rolling"
+  },
+  {
+    "query": "How much did I pay for film last month?",
+    "recorded": "2026-04-23",
+    "bonus": true,
+    "flag": "previous"
+  },
+  {
+    "query": "How many minutes do I spend on homework this month?",
+    "recorded": "2026-05-10",
+    "bonus": true,
+    "flag": ""
+  },
+  {
+    "query": "How many books did I buy this month?",
+    "recorded": "2026-05-01",
+    "bonus": true,
+    "flag": ""
+  },
+  {
+    "query": "How much money did I spend on film this week?",
+    "recorded": "2026-05-12",
+    "bonus": false,
+    "flag": ""
+  },
+  {
+    "query": "How much did I pay for film this week?",
+    "recorded": "2026-05-10",
+    "bonus": true,
+    "flag": ""
+  },
+  {
+    "query": "How much did I pay for film this month?",
+    "recorded": "2025-04-29",
+    "bonus": false,
+    "flag": "foreign"
+  }
+]

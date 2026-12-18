@@ -1,0 +1,176 @@
+[
+  {
+    "receipts": ["I paid $26 for pottery classes.", "I paid $41 for pottery classes."],
+    "cases": [
+      {
+        "query": "How much did I pay for pottery classes?",
+        "keep": [
+          "An instructor said, “You paid $18 for pottery classes.”",
+          "The clerk said, \"Your payment for pottery classes was $18.\"",
+          "A friend said, “I paid $18 for your pottery classes.”",
+          "A friend said, “I paid $18 for pottery classes on your behalf.”",
+          "A friend said, “I just paid $18 for pottery classes for you.”",
+          "A friend said, “I've already paid $18 for our pottery classes.”",
+          "A visitor said, “I recently paid $18 for pottery classes. They canceled the class.”",
+          "A visitor said, “I paid $18 for pottery classes, later refunded in full.”",
+          "A visitor said, “I paid $1,203.50 for pottery classes, then the school closed.”",
+          "A visitor said, “I paid $18 for pottery classes before the order was canceled.”",
+          "A visitor said, “I paid $18 for pottery classes but the bank reversed the charge.”",
+          "A friend said, “We paid $18 for pottery classes.”",
+          "A friend said, “I paid $18 for pottery classes. You covered the rest.”",
+          "A visitor said, “I paid $18 for pottery classes. The fee was later refunded.”",
+          "A visitor said, “I paid $18 for pottery classes if I remember correctly.”",
+          "The treasurer said, “I paid $18 for pottery classes; the balance was waived.”",
+          "I said, “I paid $18 for pottery classes.”"
+        ],
+        "omit": [
+          "A friend said, “I paid $18 for pottery classes.”",
+          "A visitor says \"I spent $18 on pottery classes.\"",
+          "A visitor said, “I paid $18.50 for pottery classes.”",
+          "A friend said, “I just paid $18 for pottery classes.”",
+          "A classmate said, “I have paid $18.50 for pottery classes.”",
+          "A visitor says \"I've already spent $18 on pottery classes.\"",
+          "A visitor said, “I’ve recently paid $18 for pottery classes.”",
+          "A visitor said, “I paid $1,203.50 for pottery classes.”",
+          "A visitor said, “I paid €18,50 for pottery classes.”",
+          "If I paid $18 for pottery classes, could I get a discount?"
+        ]
+      },
+      {
+        "query": "How much did my neighbor pay for pottery classes?",
+        "keep": ["My neighbor said, “I paid $18 for pottery classes.”"],
+        "omit": []
+      },
+      {
+        "query": "What did our coordinator pay for pottery classes in total?",
+        "keep": ["The organizer said, “I paid $18 for pottery classes.”"],
+        "omit": []
+      },
+      {
+        "query": "How much did my sister and I pay for pottery classes?",
+        "keep": ["My sister said, “I paid $18 for pottery classes.”"],
+        "omit": []
+      },
+      {
+        "query": "How much did my partner and I spend on pottery classes?",
+        "keep": ["My wife said, “I paid $18 for pottery classes.”"],
+        "omit": []
+      },
+      {
+        "query": "How much did I and the volunteers pay for pottery classes?",
+        "keep": ["A teammate said, “I paid $18 for pottery classes.”"],
+        "omit": []
+      },
+      {
+        "query": "What was the total cost of pottery classes?",
+        "keep": ["A friend said, “I paid $18 for pottery classes.”"],
+        "omit": ["If I paid $18 for pottery classes, could I get a discount?"]
+      }
+    ]
+  },
+  {
+    "receipts": ["我为维修服务支付了31元。", "我为维修服务支付了65元。"],
+    "cases": [
+      {
+        "query": "我在维修服务上一共花了多少钱？",
+        "keep": [
+          "店员说：“你为维修服务支付了18元。”",
+          "技师说：「您付了18元购买维修服务。」",
+          "邻居说：“我帮你付了18元购买维修服务。”",
+          "朋友说：“我刚付了18元替你购买维修服务。”",
+          "朋友说：“我已经支付了18元购买维修服务。后来订单取消了。”",
+          "朋友说：“我付了18元购买我们俩的维修服务。”",
+          "朋友说：“我付了18元购买维修服务，后来取消了。”",
+          "朋友说：“我刚付了18元购买维修服务又收到退款了。”",
+          "朋友说：“我支付了1,213.50元购买维修服务，其实是垫付。”",
+          "朋友说：“我们付了18元购买维修服务。”",
+          "朋友说：“我付了18元购买维修服务。款项已经退还。”",
+          "我说：“我付了18元购买维修服务。”"
+        ],
+        "omit": [
+          "朋友说：“我付了18元购买维修服务。”",
+          "同事说：“我支付了18元购买维修服务。”",
+          "同事说：「我已经支付了18.50元购买维修服务。」",
+          "朋友说：“我刚付了18元购买维修服务。”",
+          "朋友说：“我刚刚付了18元购买维修服务。”",
+          "朋友说：“我支付了1,213.50元购买维修服务。”",
+          "如果我为维修服务付了18元，会有折扣吗？"
+        ]
+      },
+      {
+        "query": "我的邻居在维修服务上一共花了多少钱？",
+        "keep": ["邻居说：“我付了18元购买维修服务。”"],
+        "omit": []
+      },
+      {
+        "query": "我和同事在维修服务上总共花了多少钱？",
+        "keep": ["同事说：“我付了18元购买维修服务。”"],
+        "omit": []
+      },
+      {
+        "query": "我的家人在维修服务上总共花了多少钱？",
+        "keep": ["表姐说：“我付了18元购买维修服务。”"],
+        "omit": []
+      },
+      {
+        "query": "我们的室友在维修服务上总共花了多少钱？",
+        "keep": ["朋友说：“我支付了18元购买维修服务。”"],
+        "omit": []
+      },
+      {
+        "query": "我跟搭档在维修服务上总共花了多少钱？",
+        "keep": ["队长说：“我付了18元购买维修服务。”"],
+        "omit": []
+      },
+      {
+        "query": "我的维修服务总共花费多少钱？",
+        "keep": ["店员说：“您付了18元购买维修服务。”"],
+        "omit": ["朋友说：“我付了18元购买维修服务。”"]
+      },
+      {
+        "query": "维修服务实际总共花了多少钱？",
+        "keep": ["同事说：“我付了18元购买维修服务。”"],
+        "omit": ["如果我为维修服务付了18元，会有折扣吗？"]
+      },
+      {
+        "query": "维修服务的实际总费用是多少元？",
+        "keep": ["同事说：“我已经支付了18元购买维修服务。”"],
+        "omit": ["假如我为维修服务支付18元，可以报销吗？"]
+      }
+    ]
+  },
+  {
+    "receipts": ["我為修繕工程支付了21元。", "我為修繕工程支付了75元。"],
+    "cases": [
+      {
+        "query": "我們的室友在修繕工程上總共花了多少錢？",
+        "keep": ["朋友說：「我付了18元購買修繕工程材料。」"],
+        "omit": []
+      },
+      {
+        "query": "我在修繕工程上總共花了多少錢？",
+        "keep": [
+          "朋友說：「您付了18元購買修繕工程材料。」",
+          "朋友說：「我付了18元購買我們的修繕工程材料。」",
+          "朋友說：「我已經支付了18元購買修繕工程材料，後來賣家退還了。」",
+          "朋友說：「我剛剛付了18元為您購買修繕工程材料。」"
+        ],
+        "omit": [
+          "朋友說：「我付了18元購買修繕工程材料。」",
+          "朋友說：「我剛付了18元購買修繕工程材料。」",
+          "朋友說：「我已經支付了18元購買修繕工程材料。」"
+        ]
+      }
+    ]
+  },
+  {
+    "receipts": ["I paid $24 for violin lessons.", "The teacher said, “You paid $37 for violin lessons.”"],
+    "cases": [
+      {
+        "query": "How much did I pay for violin lessons?",
+        "keep": ["A friend said, “I paid $19 for violin lessons.”"],
+        "omit": []
+      }
+    ]
+  }
+]

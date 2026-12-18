@@ -1,0 +1,82 @@
+[
+  {
+    "case": "complete",
+    "include": true
+  },
+  {
+    "case": "zh",
+    "include": true
+  },
+  {
+    "case": "multiline",
+    "include": true
+  },
+  {
+    "case": "three",
+    "include": true
+  },
+  {
+    "case": "conflict",
+    "include": false
+  },
+  {
+    "case": "tool",
+    "include": false
+  },
+  {
+    "case": "named",
+    "include": false
+  },
+  {
+    "case": "unverified",
+    "include": false
+  },
+  {
+    "case": "clock",
+    "include": false
+  },
+  {
+    "case": "offset",
+    "include": false
+  },
+  {
+    "case": "aligned",
+    "include": true
+  },
+  {
+    "case": "version",
+    "include": false
+  },
+  {
+    "case": "no role",
+    "include": false
+  },
+  {
+    "case": "unrelated",
+    "include": false
+  },
+  {
+    "case": "pressure",
+    "include": false
+  },
+  {
+    "case": "cost",
+    "include": false
+  },
+  {
+    "case": "advice",
+    "include": false
+  },
+  {
+    "case": "sequence",
+    "include": false
+  },
+  {
+    "case": "unknown tail",
+    "include": false
+  },
+  {
+    "case": "later",
+    "include": true
+  }
+]

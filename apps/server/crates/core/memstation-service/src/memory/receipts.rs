@@ -10,15 +10,25 @@ use regex::Regex;
 
 use super::aggregate::{cost_subject, is_calculation};
 use super::calendar::without_date_references;
-use super::evidence::{MEMORY_READING_GUIDANCE, estimate_evidence_tokens};
 use super::salience::{assertions, mentions_price, states_price};
 use super::timeline::{source_key, speaker_number};
-use super::user_turns::{can_quote, segment_index, verified_spans};
+use super::user_turns::{QuoteBudget, can_quote, segment_index, verified_spans};
 
 fn is_subject(word: &str) -> bool {
     word.chars().nth(1).is_some()
         && !word.contains('我')
         && !matches!(word, "购买" | "購買" | "买了" | "買了")
+}
+
+fn isolated_exchange(doc: &MemoryDocument) -> bool {
+    let value = |key| doc.metadata.get(key).and_then(|v| v.as_i64());
+    segment_index(doc) == Some(0)
+        && doc.revision > 0
+        && value("start_sequence") == Some(1)
+        && value("end_sequence") == Some(2)
+        && ["message_speakers", "overlap_prefix", "overlap_suffix"]
+            .iter()
+            .all(|key| !doc.metadata.contains_key(*key))
 }
 
 /// An isolated exchange is eligible only when the complete authenticated
@@ -29,19 +39,12 @@ pub(super) fn isolated_price(
     topics: &HashSet<&str>,
     categories: &HashSet<String>,
 ) -> bool {
-    let value = |key| doc.metadata.get(key).and_then(|v| v.as_i64());
-    if segment_index(doc) != Some(0)
-        || doc.revision <= 0
+    if !isolated_exchange(doc)
         || doc
             .metadata
             .get("injection_bucket")
             .and_then(|v| v.as_str())
             != Some("general_search")
-        || value("start_sequence") != Some(1)
-        || value("end_sequence") != Some(2)
-        || ["message_speakers", "overlap_prefix", "overlap_suffix"]
-            .iter()
-            .any(|key| doc.metadata.contains_key(*key))
     {
         return false;
     }
@@ -58,7 +61,8 @@ pub(super) fn isolated_price(
     let Some(rest) = doc.content[span.end..].strip_prefix("\nassistant: ") else {
         return false;
     };
-    if !administrative_reply(rest) {
+    let acknowledged = bare_acknowledgement(rest);
+    if !acknowledged && !administrative_reply(rest) {
         return false;
     }
     let example = mentions_price(statement) && example_only(statement);
@@ -67,9 +71,10 @@ pub(super) fn isolated_price(
     }
     // A category reference in an answer to a price example can be generic.
     // Require evidence of another item using that category.
-    !extract_query_terms(rest)
-        .iter()
-        .any(|s| topics.contains(s.as_str()) && !(example && categories.contains(s)))
+    acknowledged
+        || !extract_query_terms(rest)
+            .iter()
+            .any(|s| topics.contains(s.as_str()) && !(example && categories.contains(s)))
 }
 
 // A weekday or a calendar date can anchor a real transaction even when
@@ -86,17 +91,31 @@ fn dated(text: &str) -> bool {
     DATE.is_match(text) || without_date_references(text) != text
 }
 
+// Only a complete acknowledgement is free of topic information. Even a
+// particle in “好的” can otherwise match a term in a Chinese question.
+fn bare_acknowledgement(rest: &str) -> bool {
+    let reply = rest.trim().trim_end_matches(['.', '。', '!', '！']);
+    matches!(
+        reply,
+        "好的" | "明白" | "明白了" | "知道了" | "了解" | "了解了"
+    ) || reply.eq_ignore_ascii_case("got it")
+}
+
+// An adjustment can qualify the amount either within the quotation
+// itself or in the reply that follows it.
+static ADJUSTMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\b(?:refund\w*|credit\w*|correct\w*|reimburs\w*|cancel\w*|",
+        r"revers\w*|waiv\w*|includ\w*|instead|mistake)\b",
+        r"|退[回还還款费費]|更正|抵扣|抵消|优惠|優惠|免[费費]|取消|包含",
+    ))
+    .unwrap()
+});
+
 // An unknown response can change what was actually paid even without
 // mentioning another amount. Restrict omissions to routine filing advice
 // and acknowledgments. Each sentence must qualify independently.
 fn administrative_reply(rest: &str) -> bool {
-    // Accept a bare acknowledgment, never the prefix of an explanation.
-    let reply = rest.trim().trim_end_matches(['.', '。', '!', '！']);
-    if matches!(reply, "明白" | "明白了" | "知道了" | "了解" | "了解了")
-        || reply.eq_ignore_ascii_case("got it")
-    {
-        return true;
-    }
     static ROUTINE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?i)^(?:(?:please\s+)?(?:check|keep|save|file|review|verify|retain|record|store)\b",
@@ -108,16 +127,16 @@ fn administrative_reply(rest: &str) -> bool {
     });
     static DETAIL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?i)\b(?:refund\w*|credit\w*|correct\w*|reimburs\w*|cancel\w*|",
-            r"revers\w*|waiv\w*|includ\w*|paid|charg\w*|spent|instead|mistake|",
+            r"(?i)\b(?:paid|charg\w*|spent|",
             r"deposits?|transferr?\w*|split\w*|share[ds]?|balance|yesterday|today|tomorrow|",
             r"next|last|due|owe|cost|was|were|is|are)\b|\d",
-            r"|退[回还還款费費]|更正|抵扣|抵消|优惠|優惠|免[费費]|取消|包含|已付|实付|實付",
+            r"|已付|实付|實付",
             r"|[定订訂押]金|转[账帐移至]|轉[賬帳移至]|分摊|分攤|共用|余额|餘額|昨天|今天|明天|上次|下次|应付|應付|已經|已经|[一二三四五六七八九十两兩]+(?:次|节|節|月|天|周)",
         ))
         .unwrap()
     });
     ROUTINE.is_match(rest.trim_start())
+        && !ADJUSTMENT.is_match(rest)
         && !DETAIL.is_match(rest)
         && !mentions_price(rest)
         && !dated(rest)
@@ -132,35 +151,35 @@ fn administrative_reply(rest: &str) -> bool {
 /// For spending, require two additional payments or an unseen payment
 /// corroborated by a leading receipt from a different conversation.
 /// For frequency, require two sources and at least one unseen position.
-pub(super) fn need_space(
+pub(super) fn primary_limit(
     input: &SearchInput,
     head: &[MemoryDocument],
     candidates: &[MemoryDocument],
-    spare: usize,
-) -> bool {
+    primary: &str,
+    budget: usize,
+    committed: usize,
+) -> Option<usize> {
     if candidates.len() <= head.len() || !is_calculation(&input.query) {
-        return false;
+        return None;
     }
     let count = super::aggregate::counts_occasions(&input.query);
     let terms = if count {
         HashSet::new()
     } else {
-        let Some(subject) = cost_subject(&without_date_references(&input.query)) else {
-            return false;
-        };
+        let subject = cost_subject(&without_date_references(&input.query))?;
         let terms: HashSet<_> = extract_query_terms(&subject)
             .into_iter()
             .filter(|s| is_subject(s))
             .collect();
         if terms.is_empty() {
-            return false;
+            return None;
         }
         terms
     };
     let mut sources = HashMap::new();
     let mut positions = HashSet::new();
     let mut entries = Vec::new();
-    let mut costs = Vec::new();
+    let mut extra = Vec::new();
     let mut conversations = Vec::new();
     // Visit the head first so overlapping positions already shown by a
     // full record contribute to corroboration but cost no extra space.
@@ -180,32 +199,43 @@ pub(super) fn need_space(
             }
             let text = &doc.content[span.start..span.end];
             entries.push(Entry {
-                position: costs.len(),
+                position: extra.len(),
                 source,
                 sequence: span.sequence,
                 text: &text["user: ".len()..],
             });
-            costs.push(if index < head.len() {
-                0
-            } else {
-                estimate_evidence_tokens(text)
-            });
+            extra.push((index >= head.len()).then_some(doc));
         }
     }
-    let mut needed = estimate_evidence_tokens(MEMORY_READING_GUIDANCE);
-    if count {
-        let extra = activities(&input.query, entries.into_iter())
-            .direct
-            .into_iter()
-            .map(|i| costs[i])
-            .sum::<usize>();
-        return extra > 0 && needed + extra > spare;
+    let mut needed = QuoteBudget::new(primary, head);
+    // On expansion the earlier allocation can contain a related
+    // statement or correction. The cost of the charge alone cannot
+    // predict how much room that conversation now requires.
+    let mut counts = vec![0; conversations.len()];
+    for e in &entries {
+        counts[e.source] += 1;
     }
-
+    let mut isolated = true;
+    let allowance = |limit, single: bool| if committed > 0 && !single { 0 } else { limit };
+    if count {
+        for i in activities(&input.query, entries.iter().copied()).direct {
+            if let Some(doc) = extra[i] {
+                let e = &entries[i];
+                isolated &= counts[e.source] == 1;
+                needed.push(doc, e.source, e.sequence, e.text);
+            }
+        }
+        return needed
+            .primary_limit(budget)
+            .map(|limit| allowance(limit, isolated));
+    }
     let mut pending = None;
+    let mut multiple = false;
     for entry in &entries {
-        let cost = costs[entry.position];
-        if cost == 0 || !states_price(entry.text) {
+        let Some(doc) = extra[entry.position] else {
+            continue;
+        };
+        if !states_price(entry.text) {
             continue;
         }
         let mut hits = extract_query_terms(entry.text);
@@ -213,21 +243,22 @@ pub(super) fn need_space(
         if hits.is_empty() {
             continue;
         }
-        needed += cost;
-        if pending.is_some() && needed > spare {
-            return true;
-        }
-        pending = Some((entry.position, hits));
+        isolated &= counts[entry.source] == 1;
+        needed.push(doc, entry.source, entry.sequence, entry.text);
+        multiple |= pending.replace((entry.position, hits)).is_some();
     }
-    if needed <= spare || reported_or_proposed(&input.query) {
-        return false;
+    let limit = needed.primary_limit(budget)?;
+    let room = allowance(limit, isolated);
+    if multiple {
+        return Some(room);
     }
-    let Some((position, hits)) = pending else {
-        return false;
-    };
+    if reported_or_proposed(&input.query) {
+        return None;
+    }
+    let (position, hits) = pending?;
     let source = conversations[entries[position].source];
     let supported = entries.iter().any(|entry| {
-        costs[entry.position] == 0
+        extra[entry.position].is_none()
             && conversations[entry.source] != source
             && states_price(entry.text)
             && extract_query_terms(entry.text)
@@ -236,13 +267,14 @@ pub(super) fn need_space(
     });
     // One unrelated receipt must not evict otherwise complete replies.
     // Reuse the omission check with the same authenticated positions.
-    supported
+    (supported
         && !distractions(
             &input.query,
             terms.iter().map(String::as_str),
             entries.into_iter(),
         )
-        .contains(&position)
+        .contains(&position))
+    .then_some(room)
 }
 
 fn reported_or_proposed(query: &str) -> bool {
@@ -274,26 +306,86 @@ fn retrospective(query: &str) -> bool {
 }
 
 pub(super) fn example_only(text: &str) -> bool {
+    price_example(text).is_some()
+}
+
+#[derive(Clone, Copy)]
+enum PriceExample<'a> {
+    Conditional,
+    Reported {
+        speaker: &'a str,
+        statement: &'a str,
+    },
+}
+
+fn price_example(text: &str) -> Option<PriceExample<'_>> {
     static EXAMPLE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r#"(?i)^(?:(?:if (?:i|we)\b|(?:如果|假如)我)[^.。！？!?\n]*[?？]"#,
-            r#"|([^.!?。！？\n"“「\d]{1,64})(?:said|says|说|說)[,，:： ]*["“「][^"”」\n]+["”」][.。]?)$"#,
+            r#"|([^.!?。！？\n"“「\d]{1,64})(?:said|says|说|說)[,，:： ]*["“「]([^"”」\n]+)["”」][.。]?)$"#,
         )).unwrap()
     });
     static FIRST_PERSON: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)\b(?:i|we|myself|ourselves)\b|我").unwrap());
-    let Some(parts) = EXAMPLE.captures(text.trim()) else {
-        return false;
-    };
+    let parts = EXAMPLE.captures(text.trim())?;
     if super::salience::multiple_prices(text) {
-        return false;
+        return None;
     }
     if let Some(speaker) = parts.get(1) {
-        return !FIRST_PERSON.is_match(speaker.as_str());
+        return (!FIRST_PERSON.is_match(speaker.as_str())).then_some(PriceExample::Reported {
+            speaker: speaker.as_str(),
+            statement: parts.get(2)?.as_str().trim(),
+        });
     }
     static CONDITIONAL: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)\b(?:would|could|might)\b|会|會|可以|能").unwrap());
-    CONDITIONAL.is_match(text) && !dated(text)
+    (CONDITIONAL.is_match(text) && !dated(text)).then_some(PriceExample::Conditional)
+}
+
+// A possessive can identify a different payer ("my colleague"). Do not
+// discard a quotation when the question may name its speaker.
+fn asks_about_own_payment(query: &str, speaker: &str, topics: &HashSet<String>) -> bool {
+    static SUBJECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:i|we)\b|我").unwrap());
+    static JOINT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:and\s+(?:i|we)|(?:i|we)\s+and)\b|我[们們]?[和与與跟]|[和与與跟]我")
+            .unwrap()
+    });
+    SUBJECT.is_match(query)
+        && !JOINT.is_match(query)
+        && !extract_query_terms(speaker)
+            .iter()
+            .any(|t| topics.contains(t))
+}
+
+// Only a simple first-person charge can yield to corroborated receipts.
+// A quote can instead confirm the addressee's payment or a shared cost.
+fn standalone_speaker_payment(statement: &str) -> bool {
+    static OWN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:i(?:['’]ve|\s+have)?\s+(?:(?:just|also|already|recently|personally)\s+)?(?:paid|spent)\b",
+            r"|我(?:刚刚?|剛剛?|已经|已經|最近|也)?(?:付了|支付了?|花了))",
+        )).unwrap()
+    });
+    // Commas inside a number can be decimal or grouping separators.
+    static CLAUSE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)[;；，:：—]|\D,|,(?:\D|$)|\b(?:but|although|though|however|yet)\b",
+            r"|但是|不过|不過|垫付|墊付",
+        ))
+        .unwrap()
+    });
+    static SHARED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:you|your|yours|we|our|ours|us|shared|split|together)\b",
+            r"|你|您|咱|我[们們]|共同|共用|一起|分[摊攤]",
+        ))
+        .unwrap()
+    });
+    OWN.is_match(statement)
+        && !SHARED.is_match(statement)
+        && !CLAUSE.is_match(statement)
+        && !ADJUSTMENT.is_match(statement)
+        && assertions(statement).next() == Some(statement)
 }
 
 // Look only for an explicit competing qualifier. A bare category, pronoun,
@@ -628,6 +720,20 @@ impl PaidSubjects {
             .any(|term| !categories.contains(term) && self.repeated.contains(term))
     }
 
+    // “我的” can introduce another payer as well as the item. Keep the
+    // quotation unless its following term appears in the quote and on
+    // receipts from separate conversations. Use the same Han bigrams as
+    // the lexical index, never a single shared character.
+    fn covers_possessives(&self, query: &str, hits: &[String]) -> bool {
+        static OWNER: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"我[们們]?的\s*(\p{Han}{2})?").unwrap());
+        OWNER.captures_iter(query).all(|parts| {
+            parts.get(1).is_some_and(|term| {
+                self.repeated.contains(term.as_str()) && hits.iter().any(|hit| hit == term.as_str())
+            })
+        })
+    }
+
     pub(super) fn distinguishes(&self, query: &str, hits: &[String]) -> bool {
         if self.repeated.iter().any(|term| !hits.contains(term)) {
             return true;
@@ -720,7 +826,7 @@ fn better_covered(
 struct Observation<'a> {
     entry: Entry<'a>,
     hits: Vec<String>,
-    example: bool,
+    example: Option<PriceExample<'a>>,
     stated: bool,
     category: Option<String>,
 }
@@ -728,6 +834,8 @@ struct Observation<'a> {
 pub(super) struct Payments<'a> {
     topics: HashSet<String>,
     items: Vec<Observation<'a>>,
+    linked_sources: HashSet<usize>,
+    past_spending: bool,
 }
 
 impl<'a> Payments<'a> {
@@ -738,19 +846,29 @@ impl<'a> Payments<'a> {
     ) -> Self {
         let topics: HashSet<_> = topics.filter(|t| is_subject(t)).collect();
         let mut items = Vec::new();
-        if personal_expense(query) || retrospective(query) {
+        let mut linked_sources = HashSet::new();
+        let personal = personal_expense(query);
+        let past = retrospective(query);
+        if personal || past {
             for entry in entries {
                 let hits: Vec<_> = extract_query_terms(entry.text)
                     .into_iter()
                     .filter(|t| topics.contains(t.as_str()))
                     .collect();
                 let priced = mentions_price(entry.text);
-                let example = priced && example_only(entry.text);
+                let example = if priced {
+                    price_example(entry.text)
+                } else {
+                    None
+                };
                 let stated = priced && states_price(entry.text);
                 let category = stated
                     .then(|| competing_category(entry.text, &topics))
                     .flatten();
-                if example || !hits.is_empty() || category.is_some() {
+                if !hits.is_empty() {
+                    linked_sources.insert(entry.source);
+                }
+                if example.is_some() || !hits.is_empty() || category.is_some() {
                     items.push(Observation {
                         entry,
                         hits,
@@ -764,6 +882,8 @@ impl<'a> Payments<'a> {
         Self {
             topics: topics.into_iter().map(str::to_owned).collect(),
             items,
+            linked_sources,
+            past_spending: personal && past && !INTENT.is_match(query),
         }
     }
 
@@ -794,8 +914,8 @@ impl<'a> Payments<'a> {
             if !visible(e.position) {
                 continue;
             }
-            if item.example {
-                examples.push(item);
+            if let Some(example) = item.example {
+                examples.push((item, example));
                 continue;
             }
             let hits = item.hits.as_slice();
@@ -837,16 +957,23 @@ impl<'a> Payments<'a> {
         if supporting.len() < 2 {
             return (HashSet::new(), confirmed);
         }
-        // The payer may be unspecified. A third-party statement can be a
-        // real charge; only a standalone conditional can be omitted then.
+        // Protected quotations still cannot corroborate other payments.
         let mut exclude: HashSet<_> = examples
             .into_iter()
-            .filter(|item| {
-                personal
-                    || (item.entry.text.trim().ends_with(['?', '？'])
-                        && item.hits.iter().any(|term| paid.repeated.contains(term)))
+            .filter_map(|(item, example)| {
+                let omit = match example {
+                    PriceExample::Conditional => {
+                        personal || item.hits.iter().any(|term| paid.repeated.contains(term))
+                    }
+                    PriceExample::Reported { speaker, statement } => {
+                        personal
+                            && asks_about_own_payment(query, speaker, &self.topics)
+                            && confirmed.covers_possessives(query, &item.hits)
+                            && standalone_speaker_payment(statement)
+                    }
+                };
+                omit.then_some(item.entry.position)
             })
-            .map(|item| item.entry.position)
             .collect();
         if personal && !separate.is_empty() {
             let categories = supported_categories(&charges, &mentions, &separate);
@@ -894,3 +1021,145 @@ fn distractions<'a>(
         .exclusions(query, |_| true)
         .0
 }
+
+// Restrict this to administrative counts with explicit non-monetary
+// units. An unknown number may be a price, a date or a correction.
+fn file_counts(text: &str) -> bool {
+    static UNITS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)(?:\b(?:record|document|file|report|ref(?:erence)?)\s+#?|编[号號]|編[号號])\d+",
+            r"|\b\d+\s+(?:photos?|photographs?|images?|documents?|files?|reports?|folders?|pages?|scans?|copies|attachments?)\b",
+            r"|\d+\s*[张張份页頁个個](?:[\p{Han}]{0,4})(?:文件|资料|資料|文档|文檔|报告|報告|材料|文稿|照片|图片|圖片|附件)",
+        ))
+        .unwrap()
+    });
+    if UNITS.find_iter(text).nth(1).is_none() {
+        return false;
+    }
+    !UNITS.replace_all(text, " ").chars().any(char::is_numeric)
+}
+
+fn financial_detail(text: &str) -> bool {
+    static OTHER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:paid|pay\w*|spen[dt]|cost\w*|charg\w*|prices?|buy|bought|sold|discount\w*|",
+            r"refund\w*|return\w*|fees?|receipts?|invoices?|bills?|owed?|tax\w*|tips?|",
+            r"revis\w*|edit\w*|updated|borrow\w*|compensat\w*|remainder|adjust\w*|rebate\w*|",
+            r"transfe\w*|balances?|deposits?|rate\w*|split\w*|share\w*|earn\w*|debt\w*|loans?|coupons?)\b",
+            r"|钱|錢|元|付|价|價|退|报销|報銷|改|借|还|還|買|买|賣|卖|分摊|分攤|款|余额|餘額|票|费|費|错|錯|换|換|佣|券|折扣|税|稅"
+        ))
+        .unwrap()
+    });
+    mentions_price(text) || ADJUSTMENT.is_match(text) || OTHER.is_match(text)
+}
+
+pub(super) fn filing_note(doc: &MemoryDocument, quote: &str) -> bool {
+    use super::salience::{states_choice, states_context};
+    use super::user_turns::verified_reply_spans;
+    let Some(text) = quote.strip_prefix("user: ") else {
+        return false;
+    };
+    if !isolated_exchange(doc)
+        || doc
+            .metadata
+            .get("injection_bucket")
+            .is_some_and(|v| v.as_str() != Some("general_search"))
+        || !file_counts(text)
+        || super::calendar::has_specific_date(text)
+        || doc
+            .content
+            .contains(['?', '？', '"', '“', '”', '「', '」', '‘'])
+        || financial_detail(&doc.content)
+        || states_choice(text)
+        || states_context(text)
+    {
+        return false;
+    }
+    let replies = verified_reply_spans(doc);
+    let [span] = replies.as_slice() else {
+        return false;
+    };
+    if span.sequence != 2
+        || span.start != quote.len() + 1
+        || span.end != doc.content.len()
+        || !doc.content.starts_with(quote)
+    {
+        return false;
+    }
+    let reply = &doc.content[span.start + "assistant: ".len()..span.end];
+    static WILL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^(?:i will |we will |我(?:们|們)?[会會])").unwrap());
+    static DURATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:hours?|days?|worked|changes?|updates? to)\b|时间|時間|天数|天數")
+            .unwrap()
+    });
+    reply.chars().any(char::is_alphabetic)
+        && !DURATION.is_match(reply)
+        && reply
+            .split(['.', '!', '。', '！'])
+            .filter(|s| !s.trim().is_empty())
+            .all(|line| {
+                let s = WILL.replace(line.trim(), "");
+                bare_acknowledgement(&s) || administrative_reply(&s)
+            })
+}
+impl Payments<'_> {
+    pub(super) fn linked(&self, text: &str) -> bool {
+        self.topics.is_empty()
+            || extract_query_terms(text)
+                .iter()
+                .any(|w| self.topics.contains(w))
+    }
+    pub(super) fn has_independent_receipts<'m>(
+        &self,
+        query: &str,
+        mut source: impl FnMut(usize) -> Option<&'m str>,
+    ) -> bool {
+        if self.topics.is_empty() || !personal_expense(query) {
+            return false;
+        }
+        let mut seen = HashMap::new();
+        for item in &self.items {
+            if !item.stated || item.example.is_some() || item.category.is_some() {
+                continue;
+            }
+            if let Some(id) = source(item.entry.position) {
+                for word in &item.hits {
+                    if *seen.entry(word).or_insert(id) != id {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    // A desired price remains eligible. Only give the numerical bonus to a
+    // source that can be linked to the requested item or an actual charge.
+    pub(super) fn price_target(&self, text: &str, source: usize) -> bool {
+        static ACTUAL: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+                r"(?i)\b(?:paid|purchased|spent|bought|sold|charged|booked|ordered|billed|total|",
+                r"deposit\w*|receipts?|refund\w*|fees?|cost|got|reimburs\w*|payments?)\b",
+                r"|支?付了|已付|订了|訂了|实付|實付|买了|買了|花了|收据|收據|退"
+            ))
+            .unwrap()
+        });
+        self.past_spending
+            && !self.topics.is_empty()
+            && !self.linked_sources.contains(&source)
+            && mentions_price(text)
+            && INTENT.is_match(text)
+            && !ACTUAL.is_match(text)
+            && !ADJUSTMENT.is_match(text)
+            && !super::calendar::has_specific_date(text)
+            && !text.contains(['"', '“', '”', '「', '」'])
+    }
+}
+
+static INTENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\b(?:hoping|hoped?|looking for|planning|plan to|wishing|intend\w*|could (?:i|we|get|find))\b",
+        r"|打算|预算|預算|希望|想找|想买|想買|计划|計劃"
+    )).unwrap()
+});

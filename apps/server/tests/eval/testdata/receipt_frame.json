@@ -1,0 +1,29 @@
+[
+  {
+    "query": "How much did I spend on climbing gear?",
+    "contained": "I bought climbing gear for $44.",
+    "extra": "I paid $62 for climbing gear."
+  },
+  {
+    "query": "我买露营用品花了多少钱？",
+    "contained": "我买露营用品花了130元。",
+    "extra": "我买露营用品花了76元。"
+  },
+  {
+    "query": "How often did I attend pottery workshops?",
+    "contained": "I finished a pottery workshop downtown.",
+    "extra": "I attended another pottery workshop."
+  },
+  {
+    "query": "How much did I spend on climbing gear?",
+    "contained": "I bought climbing gear for $44.",
+    "extra": "I paid $62 for cooking utensils.",
+    "isolated": true
+  },
+  {
+    "query": "我买露营用品花了多少钱？",
+    "contained": "我买露营用品花了130元。",
+    "extra": "我买牛肉花了76元。",
+    "isolated": true
+  }
+]

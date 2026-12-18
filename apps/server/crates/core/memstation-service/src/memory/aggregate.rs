@@ -70,15 +70,20 @@ static TOTAL: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .unwrap()
 });
-// "How many trips" counts events, whereas "how many miles" can require
-// adding different amounts within the same event. No values are parsed.
+// A bare unit can be singular, especially in forms and transcribed questions.
+// Keep modifiers like "meter readings" and "dollar bills" as item counts.
 static QUANTITY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?i)\bhow\s+many\s+(?:minutes?|hours?|seconds?|dollars?|euros?|credits?|miles?|",
-        r"(?:kilo|centi|milli)?met(?:er|re)s?|(?:kilo|milli)?grams?|(?:milli)?lit(?:er|re)s?|",
-        r"pounds?|ounces?|feet|yards?|km|kg|cm|mm|ml|mg|hrs?|mins?)\b",
-        r"|(?:多少|几|幾)(?:公里|千米|公斤|千克|克|米|毫升|升|小时|小時|分钟|分鐘|秒|元)",
-    ))
+    Regex::new(
+        r"(?ix)
+        \b(?:how\s+many|number\s+of)\s+(?:
+            (?:feet|km|kg|cm|mm|ml|mg|hrs?|mins?)\b
+          | (?:minute|hour|second|(?:u\.?s\.?\s+)?dollar|euro|credit|mile|
+               (?:kilo|centi|milli)?met(?:er|re)|(?:kilo|milli)?gram|(?:milli)?lit(?:er|re)|
+               pound|ounce|yard)
+            (?:s\b|\s*(?:$|[.?!,:])|\s+(?:is|are|was|were|do|does|did|have|has|had|in|of|for|on)\b)
+        )
+        |(?:多少|几|幾)(?:公里|千米|公斤|千克|克|米|毫升|升|小时|小時|分钟|分鐘|秒|元)",
+    )
     .unwrap()
 });
 static COMPARE: LazyLock<Regex> = LazyLock::new(|| {
@@ -148,7 +153,7 @@ static SPENDING: LazyLock<Regex> =
 static MONEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)\b(?:money|pay|paid|costs?|prices?|fees?|expenses?|",
-        r"refunds?|refunded|charges?|charged|dollars?|euros?)\b",
+        r"refunds?|refunded|charges?|charged|(?:u\.?s\.?\s+)?dollars?|euros?)\b",
         r"|费用|費用|价格|價格|支出|开支|開支|退款|支付|付了|付款|金额|金額|钱|錢|元",
     ))
     .unwrap()
@@ -272,6 +277,40 @@ pub(super) fn guidance(query: &str, question_date: NaiveDate) -> Option<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measures_and_counts_keep_their_units_across_question_forms() {
+        for query in [
+            "How many US dollars did I pay?",
+            "What is the number of U.S. dollars spent?",
+            "How much did I spend? Express it as the number of dollars.",
+            "What was the total number of hours on the road?",
+            "Give me the number of kilograms we recycled.",
+            "How many ounce were measured in total?",
+            "How many liter did I use?",
+            "How many milligram?",
+            "What is the number of hour in that log?",
+        ] {
+            assert_eq!(operation(query), Some(Operation::Sum), "{query}");
+        }
+        for query in [
+            "What was the number of purchases in US dollars?",
+            "How many dollar bills did I deposit?",
+            "What was the number of US dollar transactions?",
+            "What was the number of meter readings?",
+            "How many hour-long classes did I attend?",
+            "How many credit cards did I register?",
+            "What was the number of trips over five kilometers?",
+            "What was the total number of receipts?",
+        ] {
+            assert_eq!(operation(query), Some(Operation::Count), "{query}");
+        }
+        assert_eq!(
+            operation("Which job had the highest total number of hours?"),
+            Some(Operation::Compare)
+        );
+        assert_eq!(operation("How many hours ago was my last visit?"), None);
+    }
 
     #[test]
     fn money_and_duration_subjects_are_distinct() {

@@ -1,0 +1,18 @@
+{
+  "positive": [
+    "large",
+    "vintage",
+    "heavy",
+    "carved",
+    "folding",
+    "wooden"
+  ],
+  "negative": [
+    "larg",
+    "vintag",
+    "heavi",
+    "carv",
+    "fold",
+    "wood"
+  ]
+}

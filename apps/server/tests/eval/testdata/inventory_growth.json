@@ -1,0 +1,39 @@
+{
+  "query": "How many woolen items do I have?",
+  "turns": [
+    "I have been collecting woolen items for a community exhibition.",
+    "I stored my woolen blankets with the other items in the study.",
+    "Do craft shops offer delivery to rural areas?",
+    "Are local workshops open to visitors?",
+    "I paid $40 for a sewing lesson.",
+    "The shelf is empty.",
+    "Mark picked up a parcel.",
+    "I have eight woolen blankets in storage at a workshop next to the building where the sewing club meets every week to discuss the latest patterns"
+  ],
+  "denied": "I have eight woolen blankets on order.",
+  "grow": [
+    2,
+    4,
+    6,
+    8,
+    10,
+    12,
+    14,
+    16,
+    18,
+    20,
+    24,
+    28,
+    32,
+    40,
+    64,
+    96
+  ],
+  "extra": [
+    ".",
+    " and designs.",
+    " and learn new skills.",
+    " and practice together after the class finishes.",
+    " and share their projects with the rest of the community."
+  ]
+}

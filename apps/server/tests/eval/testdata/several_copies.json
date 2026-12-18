@@ -1,0 +1,16 @@
+{
+  "query": "How many chairs do I have?",
+  "request": [
+    "Can you help me hang a mirror?",
+    "Where can I purchase fabric?",
+    "Which shops make original furniture?",
+    "Could you suggest a good cover?",
+    "How can I protect the finish?",
+    "What kind of foam is suitable?"
+  ],
+  "answer": "Measure your space carefully and choose a practical finish that is easy to keep clean. ",
+  "long": "I checked the floor below and carried the surplus supplies into the next room. ",
+  "opening": "I own three chairs at home.",
+  "extra": "I currently own nine chairs at the studio.",
+  "aside": "I paid $40 for a desk repair."
+}

@@ -1,0 +1,759 @@
+[
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "bounded"
+  },
+  {
+    "query": "我上个月参加了几场越野比赛？",
+    "first": "我参加了越野赛。",
+    "next": "我跑完了越野赛，还花了60元。",
+    "timing": "bounded"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I completed a sailing race. Tickets cost $25.",
+    "timing": "bounded"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I took a sailing class. How do I get a certificate?",
+    "timing": "bounded"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I joined the sailing crew.",
+    "next": "We finished our sailing practice.",
+    "timing": "bounded"
+  },
+  {
+    "query": "How many sailing trips have we taken in the last 10 days?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "bounded",
+    "clock": "2026-05-10T09:23:00Z",
+    "first_clock": "2026-05-09T07:00:00+08:00"
+  },
+  {
+    "query": "How many new sailing trips did I take last month?",
+    "first": "I took a new sailing trip.",
+    "next": "I finished a new sailing course.",
+    "timing": "bounded"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I finished a sailing race on 2026-04-12.",
+    "timing": "bounded",
+    "clock": "2026-05-04T07:00:00+08:00"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I finished the sailing race.",
+    "timing": "bounded",
+    "clock": "2026-04-30T23:59:59-08:00"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I took a sailing tour.",
+    "timing": "bounded",
+    "change": "assistant-after"
+  },
+  {
+    "query": "我上個月參加了幾場越野比賽？",
+    "first": "我參加了越野賽。",
+    "next": "我跑完了越野賽，也付了五十元。",
+    "timing": "bounded"
+  },
+  {
+    "query": "How many sailing trips did I take?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "unbounded"
+  },
+  {
+    "query": "我参加了几场越野比赛？",
+    "first": "我参加了越野赛。",
+    "next": "我跑完了越野赛，还花了60元。",
+    "timing": "unbounded"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I paid $40 for a sailing day.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I bought sailing equipment for $25.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "Which sailing trip did I take?",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "“I took a sailing trip.”",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "If I joined the sailing team I would pay.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I did not go sailing.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I never finished the sailing race.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I booked a sailing trip.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I planned to go sailing.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I will go sailing tomorrow.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I skipped my sailing trip.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I cancelled the sailing trip.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I received an estimate for sailing.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went fishing. Should I try sailing?",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I took two hiking trips.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I paid for sailing. I went cycling.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I took a train and paid for sailing.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "A friend said I finished the sailing trip.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "A friend finished a sailing race.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I took a sailing trip on 2026-03-29.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I sailed on 2026-04-01 and finished a sailing race on 2026-04-11.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I joined a sailing crew last month.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I joined a sailing crew in 2023.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I stayed home, my sister finished her sailing race.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I bought a voucher for a sailing race.",
+    "timing": "never"
+  },
+  {
+    "query": "我上个月参加了几场越野比赛？",
+    "first": "我参加了越野赛。",
+    "next": "我给越野赛付了30元。",
+    "timing": "never"
+  },
+  {
+    "query": "我上个月参加了几场越野比赛？",
+    "first": "我参加了越野赛。",
+    "next": "我准备参加越野比赛。",
+    "timing": "never"
+  },
+  {
+    "query": "我上个月参加了几场越野比赛？",
+    "first": "我参加了越野赛。",
+    "next": "我报名了越野比赛。",
+    "timing": "never"
+  },
+  {
+    "query": "我上个月参加了几场越野比赛？",
+    "first": "我参加了越野赛。",
+    "next": "我参加过越野比赛吗？",
+    "timing": "never"
+  },
+  {
+    "query": "我上个月参加了几场越野比赛？",
+    "first": "我参加了越野赛。",
+    "next": "我没参加越野赛。",
+    "timing": "never"
+  },
+  {
+    "query": "我上个月参加了几场越野比赛？",
+    "first": "我参加了越野赛。",
+    "next": "我参加了跳远比赛。",
+    "timing": "never"
+  },
+  {
+    "query": "我上个月参加了几场越野比赛？",
+    "first": "我参加了越野赛。",
+    "next": "他说“我跑完了越野赛。”",
+    "timing": "never"
+  },
+  {
+    "query": "How much did I pay for sailing trips last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did a colleague take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips should I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never"
+  },
+  {
+    "query": "How many new sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never"
+  },
+  {
+    "query": "How many days did I spend sailing last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing or hiking trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never"
+  },
+  {
+    "query": "How many trips did I plan last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never",
+    "change": "same"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never",
+    "change": "shared-revision"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never",
+    "change": "other-generation"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never",
+    "change": "other-partition"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never",
+    "change": "missing-revision"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never",
+    "change": "empty-gen"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never",
+    "change": "empty-time"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never",
+    "change": "workspace"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never",
+    "change": "agent"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never",
+    "change": "speaker"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never",
+    "change": "tamper"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never",
+    "change": "invalid-actor"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never",
+    "change": "empty-id"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never",
+    "change": "missing-head-revision"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never",
+    "clock": "2026-03-31T23:59:00-06:00"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never",
+    "clock": "2026-05-01T00:00:01+02:00"
+  },
+  {
+    "query": "How many sailing trips did I take last month?",
+    "first": "I finished a sailing race by the coast.",
+    "next": "I went on a sailing tour and paid $29 after the finish.",
+    "timing": "never",
+    "clock": "1970-01-01T00:00:00Z"
+  },
+  {
+    "query": "How many painting classes did I skip last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I miss last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I not take last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I cancel last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I schedule last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I plan to attend last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I pay for last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I register for last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I decide against last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I reschedule last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I want to try last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I book last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I forget about last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I attend or cancel last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I attend year-to-date or last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I attend since 2017?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I attend after I moved?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I attend last month and how many classes did my son attend?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I attend before last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I attend last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I went to reserve a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I attend last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I went to pick up the painting supplies.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I attend last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a talk about a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I attend last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I went on a trip to plan a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I attend last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I went to a dance before the painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I attend last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class last year.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I attend last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I went to the gallery instead of a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I attend last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I finished a painting lesson year-to-date.",
+    "timing": "never"
+  },
+  {
+    "query": "我上个月错过了几场绘画课？",
+    "first": "我上了绘画课。",
+    "next": "我上了绘画课。",
+    "timing": "never"
+  },
+  {
+    "query": "我上个月预订了几场绘画课？",
+    "first": "我上了绘画课。",
+    "next": "我上了绘画课。",
+    "timing": "never"
+  },
+  {
+    "query": "我上个月取消了几场绘画课？",
+    "first": "我上了绘画课。",
+    "next": "我上了绘画课。",
+    "timing": "never"
+  },
+  {
+    "query": "我上个月没去几场绘画课？",
+    "first": "我上了绘画课。",
+    "next": "我上了绘画课。",
+    "timing": "never"
+  },
+  {
+    "query": "我上个月计划参加几场绘画课？",
+    "first": "我上了绘画课。",
+    "next": "我上了绘画课。",
+    "timing": "never"
+  },
+  {
+    "query": "我上个月参加了几场山地单车比赛？",
+    "first": "我参加了山地单车赛。",
+    "next": "我参加了山地跑步赛。",
+    "timing": "never"
+  },
+  {
+    "query": "我上个月参加了几场山地单车比赛？",
+    "first": "我参加了山地单车赛。",
+    "next": "我参加了山地单车赛。",
+    "timing": "bounded"
+  },
+  {
+    "query": "我上个月参加了几场陶瓷课？",
+    "first": "我上了陶瓷课。",
+    "next": "我上了陶瓷展。",
+    "timing": "never"
+  },
+  {
+    "query": "我上个月参加了几场陶瓷课？",
+    "first": "我上了陶瓷课。",
+    "next": "我上了陶瓷课。",
+    "timing": "bounded"
+  },
+  {
+    "query": "How many painting classes did I attend month-to-date?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I attend year-to-date?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting class.",
+    "timing": "bounded"
+  },
+  {
+    "query": "How many painting classes did I attend last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting lesson on 2026-04-19.",
+    "timing": "bounded",
+    "clock": "2026-04-23T09:00:00+08:00"
+  },
+  {
+    "query": "How many painting classes did I attend last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting lesson on 2026-04-19 and confirmed on 2026-05-01.",
+    "timing": "never",
+    "clock": "2026-05-03T07:00:00+08:00"
+  },
+  {
+    "query": "How many painting classes did I attend last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting lesson last Tuesday and again on 2026-04-01.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I attend last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting lesson last Friday and in the past week.",
+    "timing": "never"
+  },
+  {
+    "query": "How many painting classes did I attend last month?",
+    "first": "I finished a painting lesson.",
+    "next": "I attended a painting lesson on 2026-04-19.",
+    "timing": "never",
+    "clock": "2026-04-03T09:00:00+08:00"
+  },
+  {
+    "query": "How many watercolor portraits did I finish last month?",
+    "first": "I finished a watercolor portrait.",
+    "next": "I finished a watercolor landscape.",
+    "timing": "never"
+  },
+  {
+    "query": "How many new bridges did I visit last month?",
+    "first": "I visited a new bridge.",
+    "next": "I visited a new gallery.",
+    "timing": "never"
+  },
+  {
+    "query": "How many watercolor portraits did I finish last month?",
+    "first": "I finished a watercolor portrait.",
+    "next": "I finished my second watercolor portrait.",
+    "timing": "bounded"
+  },
+  {
+    "query": "How many modern dance classes did I attend last month?",
+    "first": "I attended a modern dance lesson.",
+    "next": "I attended a modern art class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many modern dance classes did I attend last month?",
+    "first": "I attended a modern dance lesson.",
+    "next": "I attended my third modern dance class.",
+    "timing": "bounded"
+  },
+  {
+    "query": "How many chess tournaments did I attend last month?",
+    "first": "I attended a chess tournament.",
+    "next": "I attended a chess class.",
+    "timing": "never"
+  },
+  {
+    "query": "How many chess tournaments did I attend last month?",
+    "first": "I attended a chess tournament.",
+    "next": "I attended a second chess tournament.",
+    "timing": "bounded"
+  },
+  {
+    "query": "How many baking classes did I attend after my move?",
+    "first": "I attended a baking class.",
+    "next": "I attended a baking class.",
+    "timing": "never"
+  },
+  {
+    "query": "我参加了几次户外写生课程？",
+    "first": "我参加了户外写生活动。",
+    "next": "我参加了户外越野赛。",
+    "timing": "never"
+  },
+  {
+    "query": "我参加了几次户外写生课程？",
+    "first": "我参加了户外写生活动。",
+    "next": "我参加了户外写生比赛。",
+    "timing": "bounded"
+  }
+]

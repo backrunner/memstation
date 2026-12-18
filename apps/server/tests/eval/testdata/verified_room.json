@@ -1,0 +1,60 @@
+{
+  "forms": [
+    {
+      "query": "How many prints do I have?",
+      "anchor": "I am keeping my prints in the gallery.",
+      "extra": "I own six prints in the loft.",
+      "question": "Where can I find some information about display cases?",
+      "second": "Could you suggest a protective cover?",
+      "reply": "Protect the collection and note any discoloration in a separate folder. ",
+      "absent": "I am trying to find time to visit the gallery.",
+      "hypothesis": "If I have six prints, how do I store them?",
+      "money": "I paid $45 for six prints.",
+      "claim": "I have another folder. Where can I find instructions?"
+    },
+    {
+      "query": "我目前拥有多少幅画作？",
+      "anchor": "我还在用画作装饰展厅。",
+      "extra": "我有十八幅画作放在阁楼。",
+      "question": "能帮我找个装裱教程吗？",
+      "second": "能帮忙选择合适的固定材料吗？",
+      "reply": "保持房间干燥，建议将物品和照片分开放置。",
+      "absent": "我想看看附近展厅的开放时间。",
+      "hypothesis": "假设我有六幅画作，我该怎么存放？",
+      "money": "我付了五十元买画作。",
+      "claim": "我有画框。能帮我找个教程吗？"
+    }
+  ],
+  "flags": [
+    "repeated",
+    "absent",
+    "sourced",
+    "different",
+    "claim",
+    "later",
+    "conditional",
+    "money",
+    "unranked",
+    "no_speaker",
+    "anonymous",
+    "revision",
+    "bad_time",
+    "bad_user",
+    "bad_role",
+    "other",
+    "private",
+    "wrong_scope",
+    "previous",
+    "stale",
+    "unrelated",
+    "date_reply",
+    "number_reply",
+    "price_reply",
+    "speaker",
+    "two_replies",
+    "other_partition",
+    "secondary",
+    "unconfirmed",
+    "protected_qualifier"
+  ]
+}

@@ -1,0 +1,312 @@
+[
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I was wondering if I could get a desk for under $60.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I was wondering if I could get a desk for under $60.",
+    "change": "speaker",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I was wondering if I could get a desk for under $60.",
+    "change": "past",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I was wondering if I could get a desk for under $60.",
+    "change": "linked",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I was wondering if I could get a desk for under $60.",
+    "change": "undated",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I was wondering if I could get a desk for under $60.",
+    "change": "earlier",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I was hoping to find lodging at $120.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I was planning to spend less than $50 on tickets.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I hoped to buy a chair for $90.",
+    "plain": true
+  },
+  {
+    "query": "我本月买鲜花一共花了多少钱？",
+    "body": "我之前打算买桌子，预算是800元。",
+    "plain": false
+  },
+  {
+    "query": "我本月买鲜花一共花了多少钱？",
+    "body": "我之前打算买桌子，预算是800元。",
+    "change": "speaker",
+    "plain": false
+  },
+  {
+    "query": "我本月买鲜花一共花了多少钱？",
+    "body": "我之前打算买桌子，预算是800元。",
+    "change": "past",
+    "plain": false
+  },
+  {
+    "query": "我本月买鲜花一共花了多少钱？",
+    "body": "我之前打算买桌子，预算是800元。",
+    "change": "linked",
+    "plain": false
+  },
+  {
+    "query": "我本月买鲜花一共花了多少钱？",
+    "body": "我之前打算买桌子，预算是800元。",
+    "change": "undated",
+    "plain": false
+  },
+  {
+    "query": "我本月买鲜花一共花了多少钱？",
+    "body": "我之前打算买桌子，预算是800元。",
+    "change": "earlier",
+    "plain": false
+  },
+  {
+    "query": "我本月买鲜花一共花了多少钱？",
+    "body": "我之前想找一家每晚约300元的酒店。",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I was hoping to spend $50. I paid $37 after the discount.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I was hoping to spend less, but I bought it for $70.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I was hoping for a deal. The cost was $50.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I already spent $16, and hope to get $4 back.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I wondered if I could get the $26 payment refunded.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I was charged $42 and asked for a discount.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I got $95 back on a previous purchase.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I paid $150 for garden plants and was hoping for a discount.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I was hoping to find garden plants for $40.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I tipped $80 last week.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I was hoping to find 3 chairs for the concert.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I was wondering if I could get a ticket on 2026-05-12 for $16.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I was planning to sell a lamp. I was refunded $27.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I wanted a cheaper option but I was billed $120.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I saved a receipt for $44.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I bought fertilizer for $32.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I was hoping for a price of $67. My total was $87.",
+    "plain": false
+  },
+  {
+    "query": "How much was I hoping to spend on garden plants this month?",
+    "body": "I was wondering if I could get a desk for under $60.",
+    "plain": false
+  },
+  {
+    "query": "How many appointments did I schedule this month?",
+    "body": "I was wondering if I could get a desk for under $60.",
+    "plain": false
+  },
+  {
+    "query": "What is my budget this month?",
+    "body": "I was wondering if I could get a desk for under $60.",
+    "plain": false
+  },
+  {
+    "query": "How much did my neighbor pay for garden plants this month?",
+    "body": "I was wondering if I could get a desk for under $60.",
+    "plain": false
+  },
+  {
+    "query": "How much did I spend on gardening in total?",
+    "body": "I was wondering if I could get a desk for under $60.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I checked a brochure. I was wondering if I could get a desk for under $60.",
+    "plain": true
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I browsed a catalogue. I was hoping to find lodging at $120.",
+    "plain": true
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I searched online. I was planning to spend less than $50 on tickets.",
+    "plain": true
+  },
+  {
+    "query": "我本月买鲜花一共花了多少钱？",
+    "body": "我曾打算买桌子，预算是800元。",
+    "plain": true
+  },
+  {
+    "query": "我本月买鲜花一共花了多少钱？",
+    "body": "我曾想找一家每晚约300元的酒店。",
+    "plain": true
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I checked a brochure. I was wondering if I could get a desk for under $60.",
+    "plain": false,
+    "change": "speaker"
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I checked a brochure. I was wondering if I could get a desk for under $60.",
+    "plain": false,
+    "change": "past"
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I checked a brochure. I was wondering if I could get a desk for under $60.",
+    "plain": false,
+    "change": "linked"
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I checked a brochure. I was wondering if I could get a desk for under $60.",
+    "plain": false,
+    "change": "undated"
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I checked a brochure. I was wondering if I could get a desk for under $60.",
+    "plain": false,
+    "change": "earlier"
+  },
+  {
+    "query": "我本月买鲜花一共花了多少钱？",
+    "body": "我曾打算买桌子，预算是800元。",
+    "plain": false,
+    "change": "speaker"
+  },
+  {
+    "query": "我本月买鲜花一共花了多少钱？",
+    "body": "我曾打算买桌子，预算是800元。",
+    "plain": false,
+    "change": "past"
+  },
+  {
+    "query": "我本月买鲜花一共花了多少钱？",
+    "body": "我曾打算买桌子，预算是800元。",
+    "plain": false,
+    "change": "linked"
+  },
+  {
+    "query": "我本月买鲜花一共花了多少钱？",
+    "body": "我曾打算买桌子，预算是800元。",
+    "plain": false,
+    "change": "undated"
+  },
+  {
+    "query": "我本月买鲜花一共花了多少钱？",
+    "body": "我曾打算买桌子，预算是800元。",
+    "plain": false,
+    "change": "earlier"
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I bought two items. I checked a brochure. I was wondering if I could get a desk for under $60.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I was refunded $30. I checked a brochure. I was wondering if I could get a desk for under $60.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I paid $14. I checked a brochure. I was wondering if I could get a desk for under $60.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I kept my receipt. I checked a brochure. I was wondering if I could get a desk for under $60.",
+    "plain": false
+  },
+  {
+    "query": "How much have I spent on garden plants this month?",
+    "body": "I was charged twice. I checked a brochure. I was wondering if I could get a desk for under $60.",
+    "plain": false
+  }
+]

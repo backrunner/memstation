@@ -1,0 +1,399 @@
+[
+  {
+    "text": "since the beginning of the week",
+    "start": "2024-12-30"
+  },
+  {
+    "text": "since the start of this week",
+    "start": "2024-12-30"
+  },
+  {
+    "text": "SINCE THE START OF THE CURRENT WEEK",
+    "start": "2024-12-30"
+  },
+  {
+    "text": "week-to-date",
+    "start": "2024-12-30"
+  },
+  {
+    "text": "week to date",
+    "start": "2024-12-30"
+  },
+  {
+    "text": "this week to date",
+    "start": "2024-12-30"
+  },
+  {
+    "text": "since the beginning of the month",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "since the start of this month",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "SINCE THE START OF THE CURRENT MONTH",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "month-to-date",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "month to date",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "this month to date",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "since the beginning of the year",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "since the start of this year",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "SINCE THE START OF THE CURRENT YEAR",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "year-to-date",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "year to date",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "this year to date",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "自本周初至今",
+    "start": "2024-12-30"
+  },
+  {
+    "text": "自本週初至今",
+    "start": "2024-12-30"
+  },
+  {
+    "text": "本周一以来",
+    "start": "2024-12-30"
+  },
+  {
+    "text": "本週一以來",
+    "start": "2024-12-30"
+  },
+  {
+    "text": "自年初以来",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "從年初至今",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "月初至今",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "自本月初算起",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "今年年初以来",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "今年以來",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "year-to-date and last month"
+  },
+  {
+    "text": "previous year to date"
+  },
+  {
+    "text": "past week to date"
+  },
+  {
+    "text": "this month to date and yesterday"
+  },
+  {
+    "text": "next month to date"
+  },
+  {
+    "text": "last month to date"
+  },
+  {
+    "text": "since the beginning of last week"
+  },
+  {
+    "text": "since the last week of school"
+  },
+  {
+    "text": "since the start of a year"
+  },
+  {
+    "text": "since the start of the fiscal year"
+  },
+  {
+    "text": "fiscal year to date"
+  },
+  {
+    "text": "business year-to-date"
+  },
+  {
+    "text": "school year to date"
+  },
+  {
+    "text": "since the start of the month until yesterday"
+  },
+  {
+    "text": "year to date through May"
+  },
+  {
+    "text": "week to date as of Monday"
+  },
+  {
+    "text": "since the start of the month of August"
+  },
+  {
+    "text": "since the beginning of this year and the prior week"
+  },
+  {
+    "text": "month to date in 2022"
+  },
+  {
+    "text": "since the start of the year before last"
+  },
+  {
+    "text": "since the beginning of the year through 2025-01-03"
+  },
+  {
+    "text": "since the beginning of the year 2024"
+  },
+  {
+    "text": "year to date versus month to date"
+  },
+  {
+    "text": "the week to date a record"
+  },
+  {
+    "text": "去年初至今"
+  },
+  {
+    "text": "上月初以来"
+  },
+  {
+    "text": "去年年初以来"
+  },
+  {
+    "text": "从本月初到上周"
+  },
+  {
+    "text": "本周一以来和昨天"
+  },
+  {
+    "text": "今年三月初至今"
+  },
+  {
+    "text": "本月初到15日"
+  },
+  {
+    "text": "年初至今和上个月"
+  },
+  {
+    "text": "從上月初至今"
+  },
+  {
+    "text": "从去年初以来"
+  },
+  {
+    "text": "本周一以来到昨天"
+  },
+  {
+    "text": "学年初至今"
+  },
+  {
+    "text": "自本周五以来"
+  },
+  {
+    "text": "今年初至今与去年相比"
+  },
+  {
+    "text": "as of January, year-to-date"
+  },
+  {
+    "text": "year-to-date compared with Q1"
+  },
+  {
+    "text": "year-to-date versus Q4"
+  },
+  {
+    "text": "week-to-date in Q4"
+  },
+  {
+    "text": "week-to-date or last month"
+  },
+  {
+    "text": "year-to-date and month-to-date"
+  },
+  {
+    "text": "last year since the start of this year"
+  },
+  {
+    "text": "今年以来与上月对比"
+  },
+  {
+    "text": "自上月初以来"
+  },
+  {
+    "text": "上周初至今"
+  },
+  {
+    "text": "明年初至今"
+  },
+  {
+    "text": "前年初以来"
+  },
+  {
+    "text": "自本月初以来和第一季度比较"
+  },
+  {
+    "text": "自本月初以来到上周"
+  },
+  {
+    "text": "财年初以来"
+  },
+  {
+    "text": "上周一以来"
+  },
+  {
+    "text": "自本周一以来截至周三"
+  },
+  {
+    "text": "周初以来和昨天"
+  },
+  {
+    "text": "去年本月初至今"
+  },
+  {
+    "text": "从学年初至今"
+  },
+  {
+    "text": "自年初以来至3月1日"
+  },
+  {
+    "text": "year-to-date and in the past 10 days including today"
+  },
+  {
+    "text": "including today for the last 2 days and year to date"
+  },
+  {
+    "text": "自今年年初以来",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "自今年初以来",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "从今月初至今",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "年初至今",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "自本月月初以来",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "本周以来",
+    "start": "2024-12-30"
+  },
+  {
+    "text": "本週以來",
+    "start": "2024-12-30"
+  },
+  {
+    "text": "本月以来",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "本年以来",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "since the start of the current month",
+    "start": "2025-01-01"
+  },
+  {
+    "text": "自从年初以来",
+    "start": "2025-01-01",
+    "rest": ""
+  },
+  {
+    "text": "自從本月初至今",
+    "start": "2025-01-01",
+    "rest": ""
+  },
+  {
+    "text": "since the start of the year, what did I spend on business travel?",
+    "start": "2025-01-01",
+    "rest": ", what did I spend on business travel?"
+  },
+  {
+    "text": "How much did I pay for school books year-to-date?",
+    "start": "2025-01-01",
+    "rest": "How much did I pay for school books ?"
+  },
+  {
+    "text": "How much have I spent on financial advice week-to-date?",
+    "start": "2024-12-30",
+    "rest": "How much have I spent on financial advice ?"
+  },
+  {
+    "text": "What did I pay in tax since the start of the year?",
+    "start": "2025-01-01",
+    "rest": "What did I pay in tax ?"
+  },
+  {
+    "text": "What have I earned from rentals this month to date?",
+    "start": "2025-01-01",
+    "rest": "What have I earned from rentals ?"
+  },
+  {
+    "text": "week to date and fiscal year-to-date"
+  },
+  {
+    "text": "during fiscal year to date"
+  },
+  {
+    "text": "from January to this week to date"
+  },
+  {
+    "text": "下季度周初以来"
+  },
+  {
+    "text": "the year to date a letter"
+  },
+  {
+    "text": "2025年初以来"
+  },
+  {
+    "text": "上个月初以来"
+  },
+  {
+    "text": "2026年1月初以来"
+  },
+  {
+    "text": "year-to-date as of next week"
+  }
+]

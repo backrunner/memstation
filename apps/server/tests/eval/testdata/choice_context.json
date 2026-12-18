@@ -1,0 +1,180 @@
+[
+  {
+    "id": "art_camp",
+    "query": "Can you recommend painting supplies for the evening camp?",
+    "context": "I bought painting supplies for the evening camp.",
+    "choice": "I prefer a wide brush with a wooden handle.",
+    "keep": true
+  },
+  {
+    "id": "follow_up",
+    "query": "Can you recommend painting supplies for the evening camp?",
+    "context": "We are nearly ready for painting at the evening camp.",
+    "choice": "I also like a wide brush. Can it go in checked baggage?",
+    "keep": true
+  },
+  {
+    "id": "habit",
+    "query": "Can you recommend painting supplies for the evening camp?",
+    "context": "I checked the list of painting supplies for the evening camp.",
+    "choice": "I usually choose a brush with a wooden handle.",
+    "keep": true
+  },
+  {
+    "id": "usage",
+    "query": "Can you recommend painting supplies for the evening camp?",
+    "context": "I checked the list of painting supplies for the evening camp.",
+    "choice": "I've been using a wide brush for several years.",
+    "keep": true
+  },
+  {
+    "id": "cjk",
+    "query": "请推荐适合夜校的绘画工具。",
+    "context": "上次我给夜校准备了绘画课的东西。",
+    "choice": "我也很喜欢宽头的木杆刷。",
+    "keep": true
+  },
+  {
+    "id": "cjk_choice",
+    "query": "请推荐适合夜校的绘画工具。",
+    "context": "我在整理夜校绘画教材。",
+    "choice": "我每次都选木柄刷子。",
+    "keep": true
+  },
+  {
+    "id": "cjk_use",
+    "query": "请推荐适合夜校的绘画工具。",
+    "context": "我在整理夜校绘画教材。",
+    "choice": "我一直使用浅色纸。",
+    "keep": true
+  },
+  {
+    "id": "conditional",
+    "query": "Can you recommend painting supplies for the evening camp?",
+    "context": "I bought painting supplies for the evening camp.",
+    "choice": "If I had a place to work, I would prefer oil paints.",
+    "keep": false
+  },
+  {
+    "id": "quoted",
+    "query": "Can you recommend painting supplies for the evening camp?",
+    "context": "I bought painting supplies for the evening camp.",
+    "choice": "The shop sign said “I prefer varnish.”",
+    "keep": false
+  },
+  {
+    "id": "message",
+    "query": "Can you recommend painting supplies for the evening camp?",
+    "context": "I bought painting supplies for the evening camp.",
+    "choice": "She wrote: 'I always choose a metal box.'",
+    "keep": false
+  },
+  {
+    "id": "speaker",
+    "query": "Can you recommend painting supplies for the evening camp?",
+    "context": "I bought painting supplies for the evening camp.",
+    "choice": "I prefer a small apron.",
+    "keep": false,
+    "change": "speaker"
+  },
+  {
+    "id": "stale",
+    "query": "Can you recommend painting supplies for the evening camp?",
+    "context": "I bought painting supplies for the evening camp.",
+    "choice": "I prefer a small apron.",
+    "keep": false,
+    "change": "no_revision"
+  },
+  {
+    "id": "tool",
+    "query": "Can you recommend painting supplies for the evening camp?",
+    "context": "I bought painting supplies for the evening camp.",
+    "choice": "I prefer a small apron.",
+    "keep": false,
+    "change": "tool"
+  },
+  {
+    "id": "not_advice",
+    "query": "When did I buy my painting supplies for the evening camp?",
+    "context": "I bought painting supplies for the evening camp.",
+    "choice": "I prefer a small apron.",
+    "keep": false
+  },
+  {
+    "id": "offtopic",
+    "query": "Can you recommend painting supplies for the evening camp?",
+    "context": "I managed to fix my kitchen counter.",
+    "choice": "I prefer a small apron.",
+    "keep": false
+  },
+  {
+    "id": "reported",
+    "query": "请推荐适合夜校的绘画工具。",
+    "context": "我在整理夜校绘画教材。",
+    "choice": "她在邮件里写了「我每次都选很宽的刷子」。",
+    "keep": false
+  },
+  {
+    "id": "ask",
+    "query": "请推荐适合夜校的绘画工具。",
+    "context": "我在整理夜校绘画教材。",
+    "choice": "我喜欢什么样的刷子？",
+    "keep": false
+  },
+  {
+    "id": "unrelated",
+    "query": "请推荐适合夜校的绘画工具。",
+    "context": "空调的滤网堵住了。",
+    "choice": "我一般都用刷子。",
+    "keep": false
+  },
+  {
+    "id": "separate_subjects",
+    "query": "Could you suggest something for a canoe trip?",
+    "context": "I read about a canoe. My trip was cancelled.",
+    "choice": "I like plastic models.",
+    "keep": false
+  },
+  {
+    "id": "quoted_scene",
+    "query": "Could you suggest equipment for mountain camping?",
+    "context": "The catalogue reads “mountain camping on a budget”.",
+    "choice": "I like the first picture.",
+    "keep": false
+  },
+  {
+    "id": "possible_scene",
+    "query": "请推荐露天剧场的礼物。",
+    "context": "如果有露天剧场就更方便了。",
+    "choice": "我喜欢原色的画册。",
+    "keep": false
+  },
+  {
+    "id": "indirect_claim",
+    "query": "Can you recommend a classroom pencil case?",
+    "context": "I have a pencil case in my classroom.",
+    "choice": "'I prefer a canvas holder,' our teacher said.",
+    "keep": false
+  },
+  {
+    "id": "different_actors",
+    "query": "Can you suggest a school uniform?",
+    "context": "I want to replace the school uniform.",
+    "choice": "They usually choose a red shirt.",
+    "keep": false
+  },
+  {
+    "id": "incomplete_context",
+    "query": "Can you suggest materials for seaside pottery?",
+    "context": "Do we need any paperwork?",
+    "choice": "I usually choose the smoother material.",
+    "keep": false
+  },
+  {
+    "id": "explicit_target",
+    "query": "Can you suggest a rug for my office?",
+    "context": "The new office needs a rug. Is it time to look?",
+    "choice": "I tend to prefer a soft wool pile.",
+    "keep": true
+  }
+]
