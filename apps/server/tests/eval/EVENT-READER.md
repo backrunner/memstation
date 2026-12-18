@@ -111,9 +111,38 @@ comparison.
   and refunds to the common base independently. The report lists each
   conditional amount in `alternatives`. Only the model can establish that
   the conditions make sense together.
-- `comparison` lists tied highest and lowest groups only for complete, exact
-  totals. The model's description of participation, event identity, timing
-  and remaining uncertainty stays visible for independent review.
+- For a total with an exact base and at least one condition,
+  `conditional_range.min` and `conditional_range.max` bound the combined
+  changes. With 2 confirmed trips and separate possible additions of 3
+  and 1, the alternatives are 5 and 3. The range runs from 2 to 6.
+  A charge and a refund subject to the same condition offset each other
+  first. Equal endpoints mean the recorded conditions cannot affect the
+  total. The endpoints may be unattainable if some conditions exclude
+  each other. The range is `null` for unconditional totals, missing bases,
+  unknown amounts, estimates and minimums. It never changes the answer
+  text sent for judging.
+- `comparison.highest` and `comparison.lowest` each list all groups tied at
+  that extreme. A side is `null` if its membership could change. The entire
+  comparison is `null` if both sides could change, fewer than two groups have
+  amounts, or any group has an unknown amount, an estimate, a minimum or
+  no unconditional base. An explicit zero is a base.
+- `counterexamples` lists at most one minimum-size set of recorded
+  conditions per changeable result. Each entry gives `result` (`total`,
+  `highest` or `lowest`), `conditions`, `before` and `after`. Totals use
+  decimal strings. Ranks list all groups tied at that extreme. The base
+  has every condition off. The alternative turns on the listed conditions
+  together and applies all changes with the same name across groups.
+- For a rank, the calculation compares a leading group with each
+  competitor. It nets the effect of a shared condition on the difference
+  and takes the largest positive gains until the gap closes. One unequal
+  change breaks an existing tie. It then recalculates **all** groups.
+  With a lead of 4, two separate gains of 2 can create a tie. Both
+  conditions belong in the example even though neither suffices alone.
+- This check assumes different conditions can vary independently.
+  The reader must still establish whether they can occur together.
+  Missing or inexact bases prevent a proof. An empty list gives no
+  assurance about omitted events, mistaken identities or the reader's
+  interpretation. The check does not change the answer used for judging.
 
 For a benchmark keep the original reader and judge controls, all errors,
 both input and output token counts and per-case changes. Follow the

@@ -1,0 +1,147 @@
+[
+  {
+    "operation": "sum",
+    "events": [
+      ["I paid 28.95.", "add", "28.95", ""],
+      ["An attempted payment of 7.05 either cleared or failed.", "maybe", "7.05", "", "If paid"]
+    ],
+    "changes": [
+      {"result": "total", "conditions": ["If paid"], "before": "28.95", "after": "36"}
+    ]
+  },
+  {
+    "operation": "count",
+    "events": [
+      ["I took two trains.", "add", "2", ""],
+      ["There may be 1 additional ride, unless the second ticket is a reprint.", "maybe", "1", "", "If separate"]
+    ],
+    "changes": [
+      {"result": "total", "conditions": ["If separate"], "before": "2", "after": "3"}
+    ]
+  },
+  {
+    "operation": "sum",
+    "events": [
+      ["I paid 1.", "add", "1", ""],
+      ["The 6 rebate may have been issued.", "maybe_refund", "6", "", "If issued"]
+    ],
+    "changes": [
+      {"result": "total", "conditions": ["If issued"], "before": "1", "after": "-5"}
+    ]
+  },
+  {
+    "operation": "sum",
+    "events": [
+      ["I paid 0.", "add", "0", ""],
+      ["The box would cost 3.", "maybe", "3", "", "If order"],
+      ["The seller would also refund 3.", "maybe_refund", "3", "", "If order"]
+    ],
+    "changes": []
+  },
+  {
+    "operation": "sum",
+    "events": [
+      ["I paid 9.", "add", "9", ""],
+      ["One additional payment is not readable.", "unknown", null, ""],
+      ["A charge of 5 might be mine.", "maybe", "5", "", "If mine"]
+    ],
+    "changes": []
+  },
+  {
+    "operation": "count",
+    "events": [
+      ["There may be 3 covered trips.", "maybe", "3", "", "If covered"]
+    ],
+    "changes": []
+  },
+  {
+    "operation": "compare",
+    "events": [
+      ["I paid 4 at A.", "add", "4", "A"],
+      ["I paid 4 at B.", "add", "4", "B"],
+      ["My coworker or I paid 1 more at A.", "maybe", "1", "A", "If mine"]
+    ],
+    "changes": [
+      {"result": "highest", "conditions": ["If mine"], "before": ["A", "B"], "after": ["A"]},
+      {"result": "lowest", "conditions": ["If mine"], "before": ["A", "B"], "after": ["B"]}
+    ]
+  },
+  {
+    "operation": "compare",
+    "events": [
+      ["I paid 5 at A.", "add", "5", "A"],
+      ["I paid 0 at B.", "add", "0", "B"],
+      ["The receipt would add 3 to B.", "maybe", "3", "B", "If receipt"],
+      ["The tip would add 1 to B.", "maybe", "1", "B", "If tip"],
+      ["The return would reduce A by 2.", "maybe_refund", "2", "A", "If returned"]
+    ],
+    "changes": [
+      {"result": "highest", "conditions": ["If receipt", "If returned"], "before": ["A"], "after": ["A", "B"]},
+      {"result": "lowest", "conditions": ["If receipt", "If returned"], "before": ["B"], "after": ["A", "B"]}
+    ]
+  },
+  {
+    "operation": "compare",
+    "events": [
+      ["A cost 10.", "add", "10", "A"],
+      ["B cost 6.", "add", "6", "B"],
+      ["C cost 3.", "add", "3", "C"],
+      ["A surcharge of 9 may apply to B.", "maybe", "9", "B", "If late"],
+      ["The same term would add 7 to A.", "maybe", "7", "A", "If late"]
+    ],
+    "changes": []
+  },
+  {
+    "operation": "compare",
+    "events": [
+      ["A cost 7.", "add", "7", "A"],
+      ["B cost 5.", "add", "5", "B"],
+      ["C cost 4.", "add", "4", "C"],
+      ["The order would add 2 to B.", "maybe", "2", "B", "If booked"],
+      ["The order would also add 3 to C.", "maybe", "3", "C", "If booked"]
+    ],
+    "changes": [
+      {"result": "highest", "conditions": ["If booked"], "before": ["A"], "after": ["A", "B", "C"]},
+      {"result": "lowest", "conditions": ["If booked"], "before": ["C"], "after": ["A", "B", "C"]}
+    ]
+  },
+  {
+    "operation": "compare",
+    "events": [
+      ["A cost 2.", "add", "2", "A"],
+      ["B cost 4.", "add", "4", "B"],
+      ["C cost 9.", "add", "9", "C"],
+      ["A credit of 3 may apply to B.", "maybe_refund", "3", "B", "If credit"]
+    ],
+    "changes": [
+      {"result": "lowest", "conditions": ["If credit"], "before": ["A"], "after": ["B"]}
+    ]
+  },
+  {
+    "operation": "compare",
+    "events": [
+      ["A cost at least 4.", "minimum", "4", "A"],
+      ["B cost 5.", "add", "5", "B"],
+      ["I might have paid 3 more at A.", "maybe", "3", "A", "If mine"]
+    ],
+    "changes": []
+  },
+  {
+    "operation": "compare",
+    "events": [
+      ["A cost around 4.", "estimate", "4", "A"],
+      ["B cost 5.", "add", "5", "B"],
+      ["I might have paid 3 more at A.", "maybe", "3", "A", "If mine"]
+    ],
+    "changes": []
+  },
+  {
+    "operation": "compare",
+    "events": [
+      ["I paid 4 at A.", "add", "4", "A"],
+      ["The charge at B is unknown.", "unknown", null, "B"],
+      ["The transfer might add 5 to B.", "maybe", "5", "B", "If cleared"]
+    ],
+    "changes": []
+  }
+]

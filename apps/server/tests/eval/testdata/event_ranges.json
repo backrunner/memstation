@@ -1,0 +1,83 @@
+[
+  {
+    "operation": "sum",
+    "events": [
+      ["I paid 20.", "add", "20"],
+      ["The 16 supplement might apply.", "maybe", "16", "If rail"],
+      ["There may be a 3 rebate.", "maybe_refund", "3", "If bus"],
+      ["The booking fee would be 2.", "maybe", "2", "If rail"]
+    ],
+    "range": {"min": "17", "max": "38"}
+  },
+  {
+    "operation": "count",
+    "events": [
+      ["I took 2 trips.", "add", "2"],
+      ["There were possibly 3 more in July.", "maybe", "3", "If July qualifies"],
+      ["I might also include 1 in August.", "maybe", "1", "If August qualifies"]
+    ],
+    "range": {"min": "2", "max": "6"}
+  },
+  {
+    "operation": "sum",
+    "events": [
+      ["I spent 4.", "add", "4"],
+      ["The order would cost 10.", "maybe", "10", "If shipped"],
+      ["They would return 10 on shipment.", "maybe_refund", "10", "If shipped"]
+    ],
+    "range": {"min": "4", "max": "4"}
+  },
+  {
+    "operation": "sum",
+    "events": [
+      ["I paid 0 upfront.", "add", "0"],
+      ["I might receive a 3.25 refund.", "maybe_refund", "3.25", "If the return clears"],
+      ["There is a separate credit of 1.25 under review.", "maybe_refund", "1.25", "If approved"]
+    ],
+    "range": {"min": "-4.5", "max": "0"}
+  },
+  {
+    "operation": "sum",
+    "events": [
+      ["The recorded value is 999999999999999999.", "add", "999999999999999999"],
+      ["The additional amount may be 0.000001.", "maybe", "0.000001", "If included"],
+      ["I might get 0.000001 back.", "maybe_refund", "0.000001", "If approved"]
+    ],
+    "range": {"min": "999999999999999998.999999", "max": "999999999999999999.000001"}
+  },
+  {
+    "operation": "count",
+    "events": [["I may have had 2 trips.", "maybe", "2", "If confirmed"]],
+    "range": null
+  },
+  {
+    "operation": "sum",
+    "events": [
+      ["I paid 5.", "add", "5"],
+      ["I forgot how much I spent at the third stop.", "unknown", null],
+      ["I may have paid 4 at the gate.", "maybe", "4", "If included"]
+    ],
+    "range": null
+  },
+  {
+    "operation": "sum",
+    "events": [
+      ["I paid at least 5.", "minimum", "5"],
+      ["I may have paid 4 at the gate.", "maybe", "4", "If included"]
+    ],
+    "range": null
+  },
+  {
+    "operation": "sum",
+    "events": [
+      ["I spent about 5.", "estimate", "5"],
+      ["I may have paid 4 at the gate.", "maybe", "4", "If included"]
+    ],
+    "range": null
+  },
+  {
+    "operation": "count",
+    "events": [["I took 2 trips.", "add", "2"]],
+    "range": null
+  }
+]

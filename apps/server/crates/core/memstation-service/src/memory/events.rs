@@ -16,7 +16,7 @@ use thiserror::Error;
 pub use super::aggregate::Operation;
 pub use dates::{Kind, Period, Placement};
 pub use sources::{Citation, Speaker, VisibleTurn};
-pub use totals::{Alternative, Comparison, Total};
+pub use totals::{Alternative, Change, Comparison, ConditionalRange, Counterexample, Total};
 
 use amount::Amount;
 use sources::{Ranges, Sources};
@@ -187,6 +187,7 @@ pub struct Report {
     pub events: Vec<Decision>,
     pub totals: Vec<Total>,
     pub comparison: Option<Comparison>,
+    pub counterexamples: Vec<Counterexample>,
     pub note: String,
     pub answer: String,
 }
@@ -359,7 +360,7 @@ impl<'a> EventReader<'a> {
                 source,
             });
         }
-        let comparison = sums.compare();
+        let analysis = sums.analyze(operation)?;
         let totals = sums.finish()?;
         let answer = totals::render(&totals, &unit, &note)?;
         Ok(Report {
@@ -368,7 +369,8 @@ impl<'a> EventReader<'a> {
             unit,
             events: decisions,
             totals,
-            comparison,
+            comparison: analysis.comparison,
+            counterexamples: analysis.counterexamples,
             note,
             answer,
         })

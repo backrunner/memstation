@@ -1,5 +1,30 @@
 [
   {
+    "query": "How much did I spend on orchard supplies? Give the number of US dollars.",
+    "includes": ["Sum comparable items once"],
+    "excludes": ["Count distinct requested units"]
+  },
+  {
+    "query": "What was the total number of hours I worked at the orchard?",
+    "includes": ["Sum comparable items once"],
+    "excludes": ["Count distinct requested units"]
+  },
+  {
+    "query": "What was the total number of orchard orders paid in dollars?",
+    "includes": ["Count distinct requested units"],
+    "excludes": ["Sum comparable items once"]
+  },
+  {
+    "query": "How many kilogram were collected at the orchard?",
+    "includes": ["Sum comparable items once"],
+    "excludes": ["Count distinct requested units"]
+  },
+  {
+    "query": "How many dollar bills did the orchard receive?",
+    "includes": ["Count distinct requested units"],
+    "excludes": ["Sum comparable items once"]
+  },
+  {
     "query": "How old was I when I first visited the orchard?",
     "includes": ["Verify speakers, roles and premises"],
     "excludes": ["Count distinct requested units", "Sum comparable items once"],

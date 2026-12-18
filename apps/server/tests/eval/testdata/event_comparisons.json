@@ -1,0 +1,132 @@
+[
+  {
+    "description": "smaller than the gap",
+    "events": [["A", "add", "10"], ["B", "add", "6"], ["B", "maybe", "3", "If the delivery clears"]],
+    "comparison": {"highest": ["A"], "lowest": ["B"]}
+  },
+  {
+    "description": "tie is a different result",
+    "events": [["A", "add", "10"], ["B", "add", "6"], ["B", "maybe", "4", "If the delivery clears"]],
+    "comparison": null
+  },
+  {
+    "description": "possible reversal",
+    "events": [["A", "add", "10"], ["B", "add", "6"], ["B", "maybe", "5", "If the delivery clears"]],
+    "comparison": null
+  },
+  {
+    "description": "a refund can reverse the ranking",
+    "events": [["A", "add", "10"], ["B", "add", "6"], ["A", "maybe_refund", "5", "If the delivery clears"]],
+    "comparison": null
+  },
+  {
+    "description": "same condition applies across groups",
+    "events": [["A", "add", "10"], ["B", "add", "6"], ["A", "maybe", "7", "If the delivery clears"], ["B", "maybe", "9", "If the delivery clears"]],
+    "comparison": {"highest": ["A"], "lowest": ["B"]}
+  },
+  {
+    "description": "separate conditions can coincide",
+    "events": [["A", "add", "10"], ["B", "add", "6"], ["B", "maybe", "2", "If the delivery clears"], ["B", "maybe", "2", "If the cancellation clears"]],
+    "comparison": null
+  },
+  {
+    "description": "different optional directions",
+    "events": [["A", "add", "10"], ["B", "add", "6"], ["B", "maybe", "2", "If the delivery clears"], ["A", "maybe_refund", "1", "If the cancellation clears"]],
+    "comparison": {"highest": ["A"], "lowest": ["B"]}
+  },
+  {
+    "description": "equal increases preserve a tie",
+    "events": [["A", "add", "10"], ["B", "add", "10"], ["B", "maybe", "2", "If the delivery clears"], ["A", "maybe", "2", "If the delivery clears"]],
+    "comparison": {"highest": ["A", "B"], "lowest": ["A", "B"]}
+  },
+  {
+    "description": "equal amounts with different conditions",
+    "events": [["A", "add", "10"], ["B", "add", "10"], ["B", "maybe", "2", "If the delivery clears"], ["A", "maybe", "2", "If the cancellation clears"]],
+    "comparison": null
+  },
+  {
+    "description": "cancelling adjustments on only one side",
+    "events": [["A", "add", "10"], ["B", "add", "10"], ["A", "maybe", "2", "If the delivery clears"], ["A", "maybe_refund", "2", "If the delivery clears"]],
+    "comparison": {"highest": ["A", "B"], "lowest": ["A", "B"]}
+  },
+  {
+    "description": "only the minimum changes",
+    "events": [["A", "add", "10"], ["B", "add", "6"], ["C", "add", "5"], ["C", "maybe", "1", "If the delivery clears"]],
+    "comparison": {"highest": ["A"], "lowest": null}
+  },
+  {
+    "description": "only the maximum changes",
+    "events": [["A", "add", "10"], ["B", "add", "9"], ["C", "add", "5"], ["B", "maybe", "2", "If the delivery clears"]],
+    "comparison": {"highest": null, "lowest": ["C"]}
+  },
+  {
+    "description": "both extremes remain tied independently",
+    "events": [["A", "add", "10"], ["B", "add", "10"], ["C", "add", "4"], ["D", "add", "4"], ["C", "maybe", "1", "If the delivery clears"], ["D", "maybe", "1", "If the delivery clears"]],
+    "comparison": {"highest": ["A", "B"], "lowest": ["C", "D"]}
+  },
+  {
+    "description": "middle can change either direction",
+    "events": [["A", "add", "10"], ["B", "add", "6"], ["C", "add", "5"], ["B", "maybe", "4", "If the delivery clears"], ["B", "maybe_refund", "2", "If the cancellation clears"]],
+    "comparison": null
+  },
+  {
+    "description": "explicit zero",
+    "events": [["A", "add", "0"], ["B", "add", "3"], ["B", "maybe_refund", "2", "If the delivery clears"]],
+    "comparison": {"highest": ["B"], "lowest": ["A"]}
+  },
+  {
+    "description": "no unconditional operand",
+    "events": [["A", "add", "0"], ["B", "maybe", "2", "If the delivery clears"]],
+    "comparison": null
+  },
+  {
+    "description": "incomplete",
+    "events": [["A", "add", "10"], ["B", "add", "6"], ["B", "unknown", null]],
+    "comparison": null
+  },
+  {
+    "description": "lower bound",
+    "events": [["A", "add", "10"], ["B", "add", "6"], ["A", "minimum", "1"]],
+    "comparison": null
+  },
+  {
+    "description": "approximate",
+    "events": [["A", "add", "10"], ["B", "add", "6"], ["A", "estimate", "1"]],
+    "comparison": null
+  },
+  {
+    "description": "six fractional digits",
+    "events": [["A", "add", "0.100002"], ["B", "add", "0.1"], ["A", "maybe_refund", "0.000001", "If the delivery clears"]],
+    "comparison": {"highest": ["A"], "lowest": ["B"]}
+  },
+  {
+    "description": "past float integer range",
+    "events": [["A", "add", "999999999999999999.000002"], ["B", "add", "999999999999999999.000000"], ["B", "maybe", "0.000001", "If the delivery clears"]],
+    "comparison": {"highest": ["A"], "lowest": ["B"]}
+  },
+  {
+    "description": "net refunds below zero",
+    "events": [["A", "refund", "7"], ["B", "refund", "5"], ["B", "maybe_refund", "1", "If the delivery clears"]],
+    "comparison": {"highest": ["B"], "lowest": ["A"]}
+  },
+  {
+    "description": "unranked single group",
+    "events": [["A", "add", "7"], ["A", "maybe", "2", "If the delivery clears"]],
+    "comparison": null
+  },
+  {
+    "description": "shared refund and addition",
+    "events": [["A", "add", "10"], ["B", "add", "6"], ["A", "maybe_refund", "2", "If the delivery clears"], ["B", "maybe", "2", "If the delivery clears"]],
+    "comparison": null
+  },
+  {
+    "description": "tie broken by refund",
+    "events": [["A", "add", "10"], ["B", "add", "10"], ["B", "maybe_refund", "1", "If the delivery clears"]],
+    "comparison": null
+  },
+  {
+    "description": "cumulative shift exceeds gap",
+    "events": [["A", "add", "10"], ["B", "add", "6"], ["B", "maybe", "3", "If the delivery clears"], ["B", "maybe", "2", "If the cancellation clears"]],
+    "comparison": null
+  }
+]

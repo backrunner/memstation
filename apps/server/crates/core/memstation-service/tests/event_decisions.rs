@@ -337,6 +337,145 @@ fn comparisons_keep_separate_group_totals_and_ties() {
     assert!(check(SUM, &lines, &data, false).is_err());
 }
 
+#[test]
+fn changing_a_calculation_requires_a_concrete_selection_of_conditions() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../../tests/eval/testdata/event_counterexamples.json"
+    ))
+    .unwrap();
+    for case in cases {
+        let query = match case["operation"].as_str().unwrap() {
+            "sum" => SUM,
+            "count" => COUNT,
+            "compare" => "Where did I spend the most money?",
+            _ => panic!("unexpected operation"),
+        };
+        let rows = case["events"].as_array().unwrap();
+        let lines = rows
+            .iter()
+            .map(|row| row[0].as_str().unwrap())
+            .collect::<Vec<_>>();
+        let events = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let mut event = entry(i + 1, lines[i], row[1].as_str().unwrap(), row[2].as_str());
+                event["group"] = row[3].clone();
+                if let Some(condition) = row.get(4) {
+                    event["condition"] = condition.clone();
+                }
+                event
+            })
+            .collect();
+        let mut data = reply(events);
+        data["unit"] = json!("units");
+        data["note"] = json!("Review uncertain entries.");
+        for reverse in [false, true] {
+            let out = check(query, &lines, &data, reverse).unwrap();
+            assert_eq!(out.get("counterexamples"), Some(&case["changes"]), "{case}");
+            assert_eq!(out["note"], data["note"]);
+            assert!(
+                out["answer"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("Review uncertain entries.")
+            );
+            data["events"].as_array_mut().unwrap().reverse();
+        }
+    }
+}
+
+#[test]
+fn conditional_totals_combine_shared_changes_before_bounding_the_result() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../../tests/eval/testdata/event_ranges.json"
+    ))
+    .unwrap();
+    for case in cases {
+        let query = match case["operation"].as_str() {
+            Some("count") => COUNT,
+            Some("sum") => SUM,
+            _ => panic!("unsupported calculation in {case}"),
+        };
+        let rows = case["events"].as_array().unwrap();
+        let lines = rows
+            .iter()
+            .map(|r| r[0].as_str().unwrap())
+            .collect::<Vec<_>>();
+        let events = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let mut event = entry(i + 1, lines[i], row[1].as_str().unwrap(), row[2].as_str());
+                if let Some(condition) = row.get(3) {
+                    event["condition"] = condition.clone();
+                }
+                event
+            })
+            .collect();
+        let mut data = reply(events);
+        data["unit"] = json!("units");
+        data["note"] = json!("Check the terms.");
+        for reverse in [false, true] {
+            let report = check(query, &lines, &data, reverse).unwrap();
+            let total = &report["totals"][0];
+            assert_eq!(
+                total.get("conditional_range"),
+                Some(&case["range"]),
+                "{case}"
+            );
+            data["events"].as_array_mut().unwrap().reverse();
+        }
+    }
+}
+
+#[test]
+fn conditional_comparisons_only_certify_invariant_extremes() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../../tests/eval/testdata/event_comparisons.json"
+    ))
+    .unwrap();
+    for case in cases {
+        let rows = case["events"].as_array().unwrap();
+        let reports = rows
+            .iter()
+            .map(|row| {
+                format!(
+                    "My {} entry for {} is {}.",
+                    row[1].as_str().unwrap(),
+                    row[0].as_str().unwrap(),
+                    row[2].as_str().unwrap_or("unresolved")
+                )
+            })
+            .collect::<Vec<_>>();
+        let lines = reports.iter().map(String::as_str).collect::<Vec<_>>();
+        let events = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let mut event = entry(i + 1, lines[i], row[1].as_str().unwrap(), row[2].as_str());
+                event["group"] = row[0].clone();
+                if let Some(condition) = row.get(3) {
+                    event["condition"] = condition.clone();
+                }
+                event
+            })
+            .collect();
+        let mut data = reply(events);
+        data["note"] = json!("Check the pending entries.");
+        let query = "Where did I spend the most money?";
+        for reverse in [false, true] {
+            let report = check(query, &lines, &data, reverse).unwrap();
+            assert_eq!(report["comparison"], case["comparison"], "{case}");
+            assert_eq!(report["events"].as_array().unwrap().len(), rows.len());
+            if rows.iter().any(|row| row.get(3).is_some()) {
+                assert!(report["answer"].as_str().unwrap().contains("If "));
+            }
+            data["events"].as_array_mut().unwrap().reverse();
+        }
+    }
+}
+
 fn clock() -> chrono::NaiveDate {
     chrono::NaiveDate::from_ymd_opt(2026, 3, 16).unwrap()
 }

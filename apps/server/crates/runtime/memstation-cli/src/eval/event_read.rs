@@ -158,6 +158,7 @@ mod tests {
         run(&args)?;
         let output: serde_json::Value = serde_json::from_slice(&fs::read(&args.out)?)?;
         assert_eq!(output["report"]["answer"], "8 USD");
+        assert_eq!(output["report"]["counterexamples"], json!([]));
         assert_eq!(output["instruction_sha256"], prep["instruction_sha256"]);
         #[cfg(unix)]
         {
