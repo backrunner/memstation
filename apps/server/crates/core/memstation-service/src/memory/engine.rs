@@ -5,12 +5,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::visibility::SourceAccess;
 use chrono::{DateTime, NaiveDate, Utc};
 use memstation_domain::{
     ContentBlock, ContentBlockType, DomainError, DomainResult, EmbeddingInput,
     EntityRecallDiagnostics, FactLineage, InjectionResult, KeywordMatch,
     MEMORY_CONTEXT_BLOCK_METADATA_KEY, MEMORY_RELATION_MENTIONS_ENTITY,
-    MEMORY_SYNTHETIC_TURN_METADATA_KEY, MemoryDocument, MemoryType, MessageRole, Mode,
+    MEMORY_SYNTHETIC_TURN_METADATA_KEY, MemoryDocument, MemoryType, MessageRole, Mode, RecallPath,
     RelationQuery, SearchInput, SearchResult, ToolDefinition, UnifiedMessage, UnifiedRequest,
     extract_doc_category, extract_doc_topics, metadata_string, normalize_category_filter,
     normalize_topics, personal_workspace_id, validate_relation_mode,
@@ -41,8 +42,39 @@ use super::source_turns::{apply_turn_support, turn_support};
 use super::timeline::{SourceKey, source_key};
 
 mod openings;
+pub(super) mod summary;
 
 const MAX_RANKED_POOL: usize = 128;
+
+// Repository traversal and the enclosing recall have separate deadlines.
+// Discard partial results on either timeout. Other failures must propagate.
+async fn recall_with_budget<T>(
+    budget: Duration,
+    read: impl Future<Output = DomainResult<T>>,
+) -> DomainResult<Option<T>> {
+    let deadline = tokio::time::Instant::now() + budget;
+    match tokio::time::timeout_at(deadline, read).await {
+        Err(_) | Ok(Err(DomainError::RelationTimeout)) => Ok(None),
+        Ok(Ok(_)) if tokio::time::Instant::now() >= deadline => Ok(None),
+        Ok(result) => result.map(Some),
+    }
+}
+
+// Only the current traversal can supply edges, a winning path or a timeout.
+fn apply_graph_evidence(doc: &mut MemoryDocument, path: Option<&RecallPath>, timed_out: bool) {
+    doc.related.clear();
+    doc.metadata.remove("recall_path");
+    doc.metadata.remove("summary_support");
+    doc.metadata.remove("graph_timeout");
+    if timed_out {
+        doc.metadata
+            .insert("graph_timeout".into(), Value::Bool(true));
+    } else if let Some(path) = path
+        && let Ok(value) = serde_json::to_value(path)
+    {
+        doc.metadata.insert("recall_path".into(), value);
+    }
+}
 
 // Keep the bounded, already-ranked pool available to the evidence packer.
 // Move the tail instead of cloning potentially long source segments.
@@ -265,9 +297,24 @@ impl MemoryEngine {
     /// Full diagnostic search supporting ablation variants.
     pub async fn search_with_variant(
         &self,
-        mut input: SearchInput,
+        input: SearchInput,
         variant: SearchVariant,
     ) -> DomainResult<DebugSearchResult> {
+        self.search_scoped(input, variant, SourceAccess::Granted)
+            .await
+    }
+
+    pub(super) async fn search_scoped(
+        &self,
+        mut input: SearchInput,
+        variant: SearchVariant,
+        visibility: SourceAccess,
+    ) -> DomainResult<DebugSearchResult> {
+        if !visibility.granted()
+            && (input.include_segments || input.memory_types.contains(&MemoryType::Segment))
+        {
+            return Err(DomainError::AccessDenied);
+        }
         let started = Instant::now();
         let mut timings = SearchTimings::default();
 
@@ -325,7 +372,11 @@ impl MemoryEngine {
         let flags = variant.flags();
         let recall_limit = self.candidate_recall_limit(&input);
         let repo_types = repo_search_types(&input);
-        let vec_types = vector_allowed_types(&input);
+        let vec_types = if visibility.granted() {
+            vector_allowed_types(&input)
+        } else {
+            repo_types.clone()
+        };
 
         // Parallel cold-start recall across all 4 independent channels.
         let kw_fut = async {
@@ -502,6 +553,7 @@ impl MemoryEngine {
         let mut related_map = HashMap::new();
         let mut paths = HashMap::new();
         let mut graph_degraded = false;
+        let mut summary_edges = None;
 
         if flags.use_relations {
             let mut rel_cfg = self.relation_recall_config();
@@ -523,23 +575,21 @@ impl MemoryEngine {
             }
             .normalized();
 
-            let relations = match tokio::time::timeout(
-                rel_query.timeout(),
-                self.repo.recall_relations(rel_query),
-            )
-            .await
-            {
-                Ok(Ok(rels)) => rels,
-                Ok(Err(err)) => return Err(err),
-                Err(_) => {
-                    graph_degraded = true;
-                    Vec::new()
-                }
-            };
-            let expanded = expand_relation_paths(&seed_scores, &relations, &rel_cfg);
+            let relations =
+                recall_with_budget(rel_query.timeout(), self.repo.recall_relations(rel_query))
+                    .await?;
+            graph_degraded = relations.is_none();
+            let expanded = expand_relation_paths(
+                &seed_scores,
+                relations.as_deref().unwrap_or_default(),
+                &rel_cfg,
+            );
             score_map = expanded.scores;
             related_map = expanded.related;
             paths = expanded.paths;
+            if matches!(rel_cfg.mode.as_str(), "neighborhood" | "evidence") {
+                summary_edges = relations;
+            }
         } else {
             score_map = seed_scores.clone();
         }
@@ -548,10 +598,19 @@ impl MemoryEngine {
         let phase = Instant::now();
 
         let candidate_node_ids: Vec<String> = score_map.keys().cloned().collect();
-        let mut docs = self
+        let projection = summary_edges
+            .is_some()
+            .then(|| summary::projection(&input.workspace_id));
+        let batch = self
             .repo
-            .list_documents_by_node_ids(&input.user_id, &input.generation_id, &candidate_node_ids)
+            .load_documents(
+                &input.user_id,
+                &input.generation_id,
+                &candidate_node_ids,
+                projection,
+            )
             .await?;
+        let mut docs = batch.documents;
         docs.retain(|doc| in_workspace_scope(doc, &input.user_id, &input.workspace_id));
 
         let mut conversation_boosts = HashMap::new();
@@ -671,16 +730,10 @@ impl MemoryEngine {
             if !rerank_eligible(&doc.node_id, &rerank_ranks, &rerank_diag) {
                 continue;
             }
-            // Only paths from this traversal may be used for live revalidation.
-            doc.metadata.remove("recall_path");
-            if let Some(path) = paths.get(&doc.node_id)
-                && let Ok(val) = serde_json::to_value(path)
-            {
-                doc.metadata.insert("recall_path".into(), val);
-            }
-            if graph_degraded {
-                doc.metadata
-                    .insert("graph_timeout".into(), Value::Bool(true));
+            let path = paths.get(&doc.node_id);
+            apply_graph_evidence(&mut doc, path, graph_degraded);
+            if let Some(related) = related_map.remove(&doc.node_id) {
+                doc.related = related;
             }
             if input.relation_mode == "conflicts" {
                 doc.metadata
@@ -742,12 +795,6 @@ impl MemoryEngine {
             doc.score = comp.semantic_score;
             doc.effective_score = comp.effective_score;
 
-            if flags.use_relations
-                && let Some(rel) = related_map.get(&doc.node_id)
-            {
-                doc.related = rel.clone();
-            }
-
             if doc.effective_score >= input.min_score {
                 components_by_id.insert(doc.id.clone(), comp);
                 memories.push(doc);
@@ -761,6 +808,17 @@ impl MemoryEngine {
                 .then_with(|| a.node_id.cmp(&b.node_id))
         });
 
+        if let Some(edges) = summary_edges {
+            summary::reinforce(
+                &mut memories,
+                &mut components_by_id,
+                &keyword_matches,
+                &edges,
+                &batch.links,
+                &input,
+                now,
+            );
+        }
         let (memories, pool) = split_ranked_pool(memories, input.top_n);
 
         timings.ranking_millis = phase.elapsed().as_secs_f64() * 1000.0;
@@ -979,13 +1037,12 @@ impl MemoryEngine {
             Ok(())
         };
 
-        match tokio::time::timeout(timeout, fut).await {
-            Ok(Ok(())) => {
+        match recall_with_budget(timeout, fut).await? {
+            Some(()) => {
                 out.diagnostics.latency_ms = started.elapsed().as_millis() as i64;
                 Ok(out)
             }
-            Ok(Err(err)) => Err(err),
-            Err(_) => Ok(EntityRecallOutput {
+            None => Ok(EntityRecallOutput {
                 diagnostics: EntityRecallDiagnostics {
                     status: "timed_out".into(),
                     latency_ms: started.elapsed().as_millis() as i64,
@@ -1086,7 +1143,7 @@ impl MemoryEngine {
         let mut components_by_id = HashMap::new();
         for candidate in candidates {
             let mut doc = candidate.document;
-            doc.metadata.remove("recall_path");
+            apply_graph_evidence(&mut doc, None, false);
             if !rerank_eligible(&doc.node_id, &rerank_ranks, &rerank_diag) {
                 continue;
             }
@@ -1232,7 +1289,7 @@ impl MemoryEngine {
         let mut components = HashMap::new();
         for candidate in candidates {
             let mut d = candidate.document;
-            d.metadata.remove("recall_path");
+            apply_graph_evidence(&mut d, None, false);
             if !rerank_eligible(&d.node_id, &rerank_ranks, &rerank_diag) {
                 continue;
             }
@@ -1483,6 +1540,33 @@ impl MemoryEngine {
         docs: &[MemoryDocument],
         opts: &EvidenceOptions,
     ) -> DomainResult<(EvidencePacket, Vec<MemoryDocument>)> {
+        Self::assemble_evidence(input, docs, opts, self.sources.as_deref()).await
+    }
+
+    /// Pack a verified retrieval against a caller-owned, authorized source
+    /// projection. The held reader cannot trigger a second retrieval.
+    pub async fn prepare_evidence_from_reader(
+        input: &SearchInput,
+        docs: &[MemoryDocument],
+        opts: &EvidenceOptions,
+        reader: &dyn SourceContextReader,
+    ) -> DomainResult<EvidencePacket> {
+        Self::assemble_evidence(input, docs, opts, Some(reader))
+            .await
+            .map(|(packet, _)| packet)
+    }
+
+    async fn assemble_evidence(
+        input: &SearchInput,
+        docs: &[MemoryDocument],
+        opts: &EvidenceOptions,
+        reader: Option<&dyn SourceContextReader>,
+    ) -> DomainResult<(EvidencePacket, Vec<MemoryDocument>)> {
+        if opts.neighbor_turns > 2 {
+            return Err(DomainError::Validation(
+                "source radius exceeds two turns".into(),
+            ));
+        }
         if docs.iter().any(|doc| {
             input.user_id.trim().is_empty()
                 || input.workspace_id.trim().is_empty()
@@ -1495,7 +1579,7 @@ impl MemoryEngine {
         let mut packet = EvidencePacket::default();
         let mut source_docs: Vec<MemoryDocument> = Vec::new();
 
-        if let Some(reader) = &self.sources {
+        if let Some(reader) = reader {
             let max_anchors = if opts.max_anchors == 0 {
                 16
             } else {
@@ -1648,7 +1732,15 @@ impl MemoryEngine {
     /// (`recall_memory`, `get_key_memory`, optional `write_key_memory`) when `req.mode == Mode::Inject`.
     pub async fn inject(
         &self,
+        req: UnifiedRequest,
+    ) -> DomainResult<(UnifiedRequest, InjectionResult)> {
+        self.inject_scoped(req, SourceAccess::Granted).await
+    }
+
+    pub(crate) async fn inject_scoped(
+        &self,
         mut req: UnifiedRequest,
+        visibility: SourceAccess,
     ) -> DomainResult<(UnifiedRequest, InjectionResult)> {
         if req.mode != Mode::Inject {
             return Ok((req, InjectionResult::default()));
@@ -1668,7 +1760,7 @@ impl MemoryEngine {
             query: query.clone(),
             top_n: 8,
             include_conversation: false,
-            include_segments: true,
+            include_segments: visibility.granted(),
             min_score: 0.0,
             ..Default::default()
         };
@@ -1678,19 +1770,22 @@ impl MemoryEngine {
             query: query.clone(),
             top_n: 3,
             include_conversation: false,
-            include_segments: true,
+            include_segments: visibility.granted(),
             memory_types: vec![MemoryType::KeyMemory],
             min_score: 0.0,
             ..Default::default()
         };
 
         let (general_res, key_res) = tokio::join!(
-            self.search_with_variant(general_input.clone(), SearchVariant::Full),
-            self.search(key_input)
+            self.search_scoped(general_input.clone(), SearchVariant::Full, visibility),
+            self.search_scoped(key_input, SearchVariant::Full, visibility)
         );
-        let general_debug = general_res?;
-        let key_result = key_res?;
-        let general_result = general_debug.result;
+        let mut general_debug = general_res?;
+        let mut key_result = key_res?.result;
+        let mut general_result = general_debug.result;
+        visibility.filter(&mut general_debug.candidates);
+        visibility.filter(&mut general_result.memories);
+        visibility.filter(&mut key_result.memories);
 
         let eligible = merge_injection_memories(&general_result.memories, &key_result.memories)
             .into_iter()
@@ -2032,6 +2127,97 @@ fn source_anchor_sequences(doc: &MemoryDocument) -> Vec<i32> {
 mod tests {
     use super::*;
     use memstation_domain::MessageSource;
+
+    #[tokio::test]
+    async fn graph_deadlines_preserve_the_direct_signal_without_partial_paths() {
+        let cases: Value = serde_json::from_str(include_str!(
+            "../../../../../tests/eval/testdata/graph_evidence.json"
+        ))
+        .unwrap();
+        for case in cases["deadline_cases"].as_array().unwrap() {
+            let expires = case["expires"].as_str().unwrap();
+            let timeout = Duration::from_millis(2);
+            let query = RelationQuery {
+                node_ids: vec!["seed".into()],
+                timeout_ms: if expires == "store" { 2 } else { 1000 },
+                ..Default::default()
+            };
+            let read = memstation_store::walk_relations(query, |_| async {
+                if expires != "neither" {
+                    std::future::pending::<()>().await;
+                }
+                Ok(Vec::new())
+            });
+            let budget = if expires == "engine" {
+                timeout
+            } else {
+                Duration::from_secs(1)
+            };
+            let edges = recall_with_budget(budget, read).await.unwrap();
+            assert_eq!(edges.is_none(), case["graph_timeout"].as_bool().unwrap());
+            let seeds = HashMap::from([("seed".into(), case["direct_score"].as_f64().unwrap())]);
+            let expanded = expand_relation_paths(
+                &seeds,
+                edges.as_deref().unwrap_or_default(),
+                &RelationRecallConfig::default(),
+            );
+            assert_eq!(expanded.scores, seeds);
+            assert!(expanded.related.is_empty());
+            assert!(expanded.paths.is_empty());
+            let mut doc = MemoryDocument::default();
+            doc.metadata.insert("graph_timeout".into(), json!(true));
+            doc.metadata.insert("recall_path".into(), json!("stale"));
+            doc.related
+                .push(memstation_domain::RelatedMemory::default());
+            apply_graph_evidence(&mut doc, expanded.paths.get("seed"), edges.is_none());
+            assert!(doc.related.is_empty());
+            assert_eq!(
+                doc.metadata.get("graph_timeout"),
+                case["graph_timeout"]
+                    .as_bool()
+                    .unwrap()
+                    .then_some(&Value::Bool(true))
+            );
+            assert!(!doc.metadata.contains_key("recall_path"));
+        }
+    }
+
+    #[tokio::test]
+    async fn recall_deadlines_do_not_mask_repository_or_permission_errors() {
+        let ready = std::future::ready(Ok(()));
+        assert_eq!(recall_with_budget(Duration::ZERO, ready).await, Ok(None));
+        for error in [
+            DomainError::AccessDenied,
+            DomainError::Unavailable("relation traversal timed out".into()),
+            DomainError::Internal("read failure".into()),
+        ] {
+            let read = std::future::ready(Err::<(), _>(error.clone()));
+            assert_eq!(
+                recall_with_budget(Duration::from_secs(1), read).await,
+                Err(error)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_parent_also_drops_the_relation_read() {
+        let (sender, mut receiver) = tokio::sync::oneshot::channel();
+        let read = async move {
+            std::future::pending::<()>().await;
+            let _ = sender.send(());
+            Ok(())
+        };
+        let request = recall_with_budget(Duration::from_secs(10), read);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(2), request)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            receiver.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+    }
 
     #[test]
     fn the_clock_and_text_come_from_the_same_user_message() {

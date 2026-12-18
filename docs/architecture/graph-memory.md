@@ -4,7 +4,9 @@ MemStation retains PostgreSQL, `MemoryNode`, `MemoryRelation` and the `VectorSto
 
 ## Bounded traversal
 
-Online retrieval defaults to two hops, 24 edges per node, 256 total edges, 128 candidate nodes and a 150 ms graph-fetch budget. The SQL repository applies directional adjacency limits before returning rows. Direct seeds are sorted and capped by the node budget first; the same budget then separately limits the neighbours expansion may add, so a full seed set cannot block expansion. A graph timeout retains direct retrieval and marks returned records with `metadata.graph_timeout`; parent request cancellation still cancels the request.
+Online retrieval defaults to two hops, 24 edges per node, 256 total edges, 128 candidate nodes and a 150 ms graph-fetch budget. The SQL repository applies directional adjacency limits before returning rows. Direct seeds are sorted and capped by the node budget first. The same budget separately limits the neighbours expansion may add, so a full seed set cannot block expansion.
+
+If either the repository traversal or the enclosing graph read times out, retrieval keeps direct hits, discards partial paths and marks the returned records with `metadata.graph_timeout`. A successful traversal with no edges leaves this flag unset. Only the current request can supply the flag, `metadata.recall_path` and the `related` list. Access denials and other repository errors propagate. Cancelling the parent request cancels the read.
 
 The workspace search has no private partition grant. Before applying edge limits, both stores check that the source and destination are readable in the requested workspace and generation. An unversioned Key Memory can participate across generations. A private or invalidated endpoint cannot act as a bridge, appear in a related record or consume a slot. The same scope applies to conversation companions before reranking. Before returning results, the service checks the live visibility of every node on a winning path, including intermediates outside the final result set. Stored metadata cannot supply a recall path.
 
@@ -22,6 +24,30 @@ Invalid or nonpositive budgets fall back to safe defaults. Existing hop configur
 Search accepts `relation_mode`: `neighborhood` (default), `evidence`, `dependencies`, `dependents`, `conflicts`, or `entity_mentions`. Dependency and causal relations preserve their direction. Conflict mode can recall contradictory evidence; ordinary neighborhood expansion does not promote contradictions, replacements or superseded facts. Edge confidence and a bounded-neighborhood degree penalty affect graph contribution. The strongest path wins, preventing repeated derivations from accumulating artificial corroboration. `metadata.recall_path` exposes the seed, traversed nodes, relation IDs/types and contribution. Ranking continues through the existing importance and time-decay scorer.
 
 A path competes at its full contribution against the direct match and entity signal. Increasing a direct match cannot weaken the same path. A hop propagates its starting scores and provenance together. If a path improves another seed, only the following hop can propagate that improvement. A genuine reranker score, including zero, still controls final relevance when available.
+
+## Summary support
+
+An unambiguous lead summary can help one current fact that already matched
+the question. The [scorer](reranking.md#summary-support) checks the positive
+graph walk against direct links read along with the candidate documents.
+Both endpoints must be active and visible to the workspace. The store
+checks the same user and generation, with the usual public Key Memory
+exception. It returns up to two incident links per candidate summary.
+The second establishes ambiguity. Their order has no effect on scoring.
+
+Only a sole outgoing `derived_from` edge that also passed traversal can
+supply a citation. In either direction a contradiction, replacement,
+supersession or another derivation prevents the bonus, even below the walk's
+weight cutoff. A summary with none of those links can support a single
+same-conversation fact when `include_conversation` is enabled and the
+content check passes. This check never traverses an extra edge or adds
+another candidate. Historical queries and timed-out walks skip it.
+
+`metadata.summary_support` identifies the summary node, method, weight,
+score and, for citations, relation ID. The engine clears stored copies
+before scoring. The search service verifies the summary and links again
+when it rechecks visibility. If the summary has changed or its original
+support no longer holds, the service drops the dependent result.
 
 ## Historical facts
 
@@ -74,4 +100,7 @@ Aliases match normalized exact query text, and extracted query names when entity
 
 Storage contract tests run against both in-memory and PostgreSQL repositories and cover high-degree graphs, direction, budgets, user/generation isolation, cancellation, ambiguous/cyclic aliases, revocation, historical knowledge, late arrivals and manual corrections. Engine tests cover timeout fallback and historical hydration isolation. Grounding tests cover exact spans and shared source identity. Manager fixture E2E covers historical filters and mapping review/revocation.
 
-The native evaluation dataset now includes historical validity, a scoped Chinese alias, contradictory evidence and a high-degree node. Run `scripts/eval/run-memory-smoke.sh` locally to export per-query results, score components, aggregate metrics and failures. The deterministic smoke run observed zero wrong-user, negative and stale-fact leakage, but no positive aggregate relation-expansion gain. This verifies execution and provides diagnostics; it is not evidence of improved semantic recall or production latency. Provider-embedding evaluation and production-scale load measurement remain separate work.
+The [local evaluation guide](../../apps/server/tests/eval/README.md) covers
+the deterministic smoke suite and the reduced variants. Compare both
+per-query ranks and aggregate metrics at fixed inputs. Measure provider
+embeddings and production latency separately.

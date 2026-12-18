@@ -59,25 +59,16 @@ where
     let mut discovered: usize = 0;
     let mut out: Vec<MemoryRelation> = Vec::new();
 
-    for _hop in 0..q.max_hops {
+    'hops: for _hop in 0..q.max_hops {
         if frontier.is_empty() {
             break;
         }
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Err(DomainError::Unavailable(
-                "relation traversal timed out".into(),
-            ));
+        if tokio::time::Instant::now() >= deadline {
+            return Err(DomainError::RelationTimeout);
         }
-        let remaining = deadline - now;
-        let mut edges = match tokio::time::timeout(remaining, fetch(frontier.clone())).await {
-            Ok(res) => res?,
-            Err(_) => {
-                return Err(DomainError::Unavailable(
-                    "relation traversal timed out".into(),
-                ));
-            }
-        };
+        let mut edges = tokio::time::timeout_at(deadline, fetch(frontier.clone()))
+            .await
+            .map_err(|_| DomainError::RelationTimeout)??;
 
         edges.sort_by(|a, b| {
             let av = a.weight * a.confidence();
@@ -120,7 +111,7 @@ where
                 break;
             }
             if out.len() >= q.max_edges {
-                return Ok(out);
+                break 'hops;
             }
         }
 
@@ -129,5 +120,82 @@ where
         frontier = next_frontier;
     }
 
+    // A synchronous fetch or a large last hop may finish without yielding.
+    if tokio::time::Instant::now() >= deadline {
+        return Err(DomainError::RelationTimeout);
+    }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    fn first_edge() -> MemoryRelation {
+        MemoryRelation {
+            src_node_id: "anchor".into(),
+            dst_node_id: "neighbor".into(),
+            weight: 1.0,
+            ..Default::default()
+        }
+    }
+
+    async fn check_late_first_fetch(edges: Vec<MemoryRelation>) {
+        let query = RelationQuery {
+            node_ids: vec!["anchor".into()],
+            timeout_ms: 10,
+            max_hops: 2,
+            ..Default::default()
+        };
+        let completed = Cell::new(false);
+        let read = walk_relations(query, |ids| {
+            assert_eq!(ids, ["anchor"], "a late result must not seed another hop");
+            async {
+                tokio::task::yield_now().await;
+                completed.set(true);
+                Ok(edges.clone())
+            }
+        });
+        // Start the read before advancing. The next poll sees both the
+        // completed read and an elapsed deadline, even on a busy machine.
+        let (result, ()) =
+            tokio::join!(biased; read, tokio::time::advance(Duration::from_millis(11)));
+        assert!(completed.get());
+        assert_eq!(result, Err(DomainError::RelationTimeout));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_empty_fetch_is_not_a_successful_traversal() {
+        check_late_first_fetch(Vec::new()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_overdue_first_fetch_cannot_start_another_hop() {
+        check_late_first_fetch(vec![first_edge()]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_second_hop_never_returns_the_first_hop() {
+        let query = RelationQuery {
+            node_ids: vec!["anchor".into()],
+            timeout_ms: 10,
+            max_hops: 2,
+            ..Default::default()
+        };
+        let second_hop = &Cell::new(false);
+        let result = walk_relations(query, |ids| async move {
+            if ids == ["anchor"] {
+                Ok(vec![first_edge()])
+            } else {
+                assert_eq!(ids, ["neighbor"]);
+                second_hop.set(true);
+                std::future::pending().await
+            }
+        })
+        .await;
+        assert!(second_hop.get());
+        assert_eq!(result.unwrap_err(), DomainError::RelationTimeout);
+    }
 }

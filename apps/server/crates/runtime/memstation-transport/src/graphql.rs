@@ -53,6 +53,15 @@ fn current_user_id(ctx: &Context<'_>) -> String {
     "admin".into()
 }
 
+#[test]
+fn relation_timeout_preserves_graphql_unavailable_code() {
+    let error = map_gql_error(DomainError::RelationTimeout);
+    assert_eq!(
+        error.extensions.unwrap().get("code"),
+        Some(&async_graphql::Value::from("memory_unavailable"))
+    );
+}
+
 fn map_gql_error(err: DomainError) -> Error {
     let code = match &err {
         DomainError::AccessDenied => "access_denied",
@@ -63,7 +72,7 @@ fn map_gql_error(err: DomainError) -> Error {
         DomainError::Validation(_) => "invalid_request",
         DomainError::Unauthorized(_) => "unauthorized",
         DomainError::RateLimited(_) => "rate_limited",
-        DomainError::Unavailable(_) => "memory_unavailable",
+        DomainError::Unavailable(_) | DomainError::RelationTimeout => "memory_unavailable",
         DomainError::MemoryTaskObsolete => "obsolete",
         DomainError::Internal(_) => "internal_error",
     };

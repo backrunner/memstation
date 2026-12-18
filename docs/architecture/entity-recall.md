@@ -92,6 +92,10 @@ States include `ablation`, `no_entities`, `complete`, `unavailable`,
 mutable live entity index. Matches appear in record metadata as `matched_entities`;
 the debug score breakdown retains `entity_score` separately from keyword/vector
 and relation contributions. The recall trace flags entity-channel degradation.
+When the entity budget expires or the associated relation traversal times out,
+the engine discards partial entity matches and reports `timed_out`. Independent
+lexical and vector signals remain available. Access denials and other repository
+failures still propagate.
 
 Actual local query calls are recorded as `entity.query.extract`, with the
 configured strategy and local model revision, and appear in workspace **Usage**.

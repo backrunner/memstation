@@ -18,7 +18,9 @@
 
 HTTP Header 同名多值和非法受众 JSON 均拒绝。gRPC 使用小写同名 metadata；授权先于读取，消息中的昵称、role、metadata 和任意 workspace/actor 文本不授予权限。候选在 top-k 之前按空间、分区和查询条件过滤；精排后重读来源/记录与当前授权。Admin 私有读取需要显式 partition，记录审计。
 
-成员 Actor 与 Agent 权限分别建模；外部 Actor 身份由管理员绑定的 Integration 命名空间映射。相同人物跨空间不产生共享查询权限。独立记忆查询只读当前范围；`GET /api/v1/capabilities` 不枚举别的空间。
+成员 Actor 与 Agent 权限分别建模。外部身份由管理员绑定的 Integration 命名空间映射，显示名不参与授权。客户端不能凭相同人名跨空间查询。`GET /api/v1/capabilities` 只列出当前范围。
+
+只授予 `memory.read` 时，Agent 可以检索派生记录和来源版本标识。要读取原文片段或引用正文，还须授予 `sources.read`。显式请求片段而缺少原文权限时返回 403，单独查询不可见的记录返回 404。网关注入、工具检索和详情使用相同边界。已批准的派生记录本身仍可能包含原文中的信息，需按内容敏感性授予读取权限。
 
 ## 数据面接口
 
@@ -29,7 +31,7 @@ HTTP Header 同名多值和非法受众 JSON 均拒绝。gRPC 使用小写同名
 | `POST /api/v1/conversations` | `events.write` | 201 窗口；body 为 workspace/integration/external_space/thread/partition |
 | `GET /api/v1/conversations/{id}` | `events.write` | 窗口 ID、stream、revision 和状态 |
 | `POST /api/v1/conversations/{id}/finalize` | `events.write` | `{"expected_revision":n}`；202，重复版本封存幂等 |
-| `GET /api/v1/ingestions/{id}` | `events.write` | 连续水位、generation、阶段、重试、DLQ；accepted 不表示 embedding 完成 |
+| `GET /api/v1/ingestions/{id}` | `events.write` + 当前集成授权 | 返回同用户、工作区和分区下的连续水位、generation、阶段与失败状态 |
 | `POST /api/v1/memory/search` | `memory.read` | query、subject_actor_ids、date_from/date_to、top_n 等已有过滤；返回 records 和 trace |
 | `GET /api/v1/memory/records/{node_id}` | `memory.read` | 节点对应业务记录及 generation/revision；隐藏的 ID 返回 404 |
 | `GET /api/v1/sources/{message_id}` | `sources.read` | 当前有效 revision 的正文、主体和引用；失效正文不可读取 |
@@ -49,7 +51,7 @@ HTTP Header 同名多值和非法受众 JSON 均拒绝。gRPC 使用小写同名
 
 ## 事件、来源与窗口
 
-管理员先配置 Integration、外部空间绑定、观察 Agent 和允许的事件类型。一次 batch 只能使用一个 Workspace、Integration、来源流和 partition。
+管理员先配置 Integration、外部空间绑定、观察 Agent 和允许的事件类型。每批事件显式指定已授权的工作区、集成和外部空间，同一批次共用来源流。当前外部观察入口只接受工作区受众，非空 `partition_id` 会被拒绝。获取窗口、封存窗口和读取回执都复核集成授权。同工作区的其他 Agent 不能仅凭窗口或回执 ID 读取处理状态。
 
 ```json
 {
@@ -69,30 +71,32 @@ HTTP Header 同名多值和非法受众 JSON 均拒绝。gRPC 使用小写同名
 }
 ```
 
-`parts.type` 当前为 text/quote/mention。quote 可以带 `author`（同 speaker 结构）或 `source`；mention 使用已验证 `actor_id`，或在声明 `external_actor_mentions` 的服务中通过 `author:{kind:"human"|"bot",external_id,display_name?}` 按当前 Integration 命名空间解析首次出现的成员。两种身份同时提供时必须一致；不允许客户端自行计算内部 ID。`reply_to` 使用 SourceRef。未知作者保持 `kind:unknown`，不能提供伪 Actor。已知 quote source 必须在同空间和可读分区内，引用文本和原作者从可信来源校验，不能用 A 的昵称把 B 的事实归给 A。尚未摄取的引用须等待来源就绪，不能猜测跨空间 ID。
+`parts.type` 支持 `text`、`quote`、`mention` 和 `media`。引用和提及保留类型标记，提供的引用文字属于本条观察的输入。结构校验并不构成被引用人身份或引文真实性的证明。`reply_to` 和引用来源使用 SourceRef。带媒体的观察还要通过相应的类型和工作区检查。原文回放只在显式声明的文字或图片描述范围内计分。
 
 `/memory/records/{id}` 的 Node ID 是不透明字符串，客户端按单个路径段 URL 编码；服务端恰好解码一次，不以冒号、百分号或其他字符推断 ID 结构。访问仍按 Workspace/partition 授权。
 
 SourceRef 是 `workspace_id/message_id/revision/part_index/span`。span 为单个内容块内 Unicode code point 的 `[start,end)`，不是 UTF-8 字节或 JavaScript UTF-16 索引。模型抽取使用有效原文片段，并验证 subject_actor_ids；原话、引用和 model_inference/human_attestation 通过 support_kind 区分。
 
-消息身份不包含观察 Agent。相同 Integration 的多个观察者重投同 event ID + payload 返回 duplicate；同键不同 payload 整批 409，没有部分提交。每批 1–100 个事件，至多 64 个 parts/事件、64 KiB/part、1 MiB 文本；HTTP 整体 2 MiB。source revision 单调，旧编辑不倒退当前投影。删除先于创建会留下 tombstone，迟到消息不复活。
+以集成和来源消息 ID 识别外部消息。使用稳定的 `Idempotency-Key` 重发同一批次可取回原回执。同键不同内容返回 409，整批拒绝。每批 1 至 100 个事件，每个事件至多 64 个内容块。单块文字最多 64 KiB，批次文字及媒体描述总计最多 1 MiB，HTTP 请求体最多 2 MiB。来源版本单调递增，先收到删除也会留下墓碑。
 
 `message.edited` 提供新的完整投影和 event_id。`message.deleted` 不带正文，事务直接失效源与派生记录；不依赖语义模型可用性。bot speaker 必须携带 `delivery_status:"confirmed"` 和 `delivery_receipt`；草稿、unknown 发送和内部计划不能作为 utterance。工具/人工观察通过 candidate 提议，不伪造群消息。
 
 同一事件换批次键重投时，重复项沿用首次分配的消息 ID 和序号，不推进水位。同一消息的同一版本不能使用不同事件 ID 重写。已删除消息不再接受正文覆盖。文档写入会复核显式来源的空间、分区、版本和内容块，来源失效后拒绝旧任务重新写入。索引水位不得超过已接收水位。
 
-窗口默认 5 分钟空闲或 100 条消息封存，还受 `MEMSTATION_INGESTION_WINDOW_BUDGET` 约束；目前预算采用包含结构字段的 UTF-8 序列化字节上界，保守限制模型输入，而非宣称精确 tokenizer 计数。封存后的新消息进入新窗口。编辑/撤回会隔离旧窗口，剩余有效来源进入修复窗口重新验证。
+窗口空闲 5 分钟、达到 100 条消息或触发 `MEMSTATION_INGESTION_WINDOW_BUDGET` 时封存。预算按序列化后的 UTF-8 字节计算。也可以先获取窗口的当前版本，再用 `expected_revision` 显式封存。封存和 outbox 写入在同一事务中完成。编辑或撤回会隔离旧窗口，将仍有效的消息交给修复窗口。
 
 ```json
 {
   "id":"receipt-id","workspace_id":"ws-group-a","stream_id":"stream-id",
   "generation_id":"generation-id","accepted_sequence":12,"indexed_sequence":8,
-  "status":"processing","stage":"analysis.generate","retry_count":0,"dead_letter":false,
+  "status":"processing","stage":"analysis.extract","retry_count":0,"dead_letter":false,
   "events":[{"event_id":"event-9001","status":"accepted","message_id":"internal-source-id","sequence":12,"conversation_id":"window-id"}]
 }
 ```
 
-水位是 stream + partition + generation 下连续完成的前缀，不能跨过失败任务。状态为 accepted/processing/complete/failed；故障包含 next_retry_at、failure_code、dead_letter。重试退避从 5 秒指数增长、上限 1 小时；DLQ 在管理端重放原任务 ID。来源过期的任务终态为 skipped，不继续重试。最新原消息可通过授权 source 读取，不需等异步索引。
+HTTP 202 表示事件已接收。按同一 `stream_id`、分区和 `generation_id` 检查 `status=complete`、`stage=indexed` 及 `indexed_sequence >= accepted_sequence`，再发起依赖这些记忆的检索。水位按连续前缀推进。后续窗口先完成时，早期失败仍会阻塞进度。检查 `retry_count`、`next_retry_at`、`failure_code` 和 `dead_letter` 定位失败。原文权限允许即时查询有效消息。
+
+切换到重建的索引前，服务复核所有仍有效的已封存观察窗口及其向量版本。切换后重新读取回执，使用新的代号。片段只绑定实际覆盖的消息范围。节点 ID、窗口 ID 和来源消息 ID 各有独立语义，不能从一类 ID 拼接另一类 ID。
 
 ## 记忆、检索与生命周期
 
@@ -109,6 +113,8 @@ candidate 的 kind 为 fact/preference/event/relationship/group_habit/summary/in
 forget/retract 首先阻断源、派生节点、发布副本和相关导出；后台清理向量、关系、别名、快照、附件和缓存。多来源记录先整体隔离，剩余来源重新抽取后才恢复。Actor 删除清除该范围贡献及不用的展示名/外部身份，保留其他空间或分区仍使用的身份。迟到 worker、索引重建和恢复都检查权威失效状态。
 
 ## 管理与 transport
+
+`GET /api/admin/config` 的只读字段 `semantic_episodes_enabled` 表示当前服务加载的语义事件策略。外部评测会将该字段与声明的策略核对。
 
 HTTP 管理根为 `/api/admin/workspaces/{workspace}/lifecycle`：records/sources/ingestions/candidates/review、publications/retract、forget、exports、operations、usage/reconcile、overview、jobs/{id}/replay、capabilities、generations/rebuild/activate/discard。Integration、partition 和 Agent/grant 在 `/api/admin/workspaces/{workspace}` 下。全部复用业务 service，管理登录采用服务端 session。
 

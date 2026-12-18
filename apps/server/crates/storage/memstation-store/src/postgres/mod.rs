@@ -19,7 +19,7 @@ use sqlx::{PgPool, Row};
 
 /// Production PostgreSQL repository implementation backed by `sqlx::PgPool`.
 ///
-/// Uses runtime `sqlx::query` calls matching all 36 SQL migrations in `apps/server/migrations/`.
+/// Uses runtime `sqlx::query` calls matching the versioned SQL in `apps/server/migrations/`.
 #[derive(Debug, Clone)]
 pub struct PostgresStore {
     pool: PgPool,

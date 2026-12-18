@@ -94,6 +94,16 @@ impl From<DomainError> for ApiError {
     }
 }
 
+#[test]
+fn relation_timeout_preserves_http_unavailable_codes() {
+    let response = map_domain_error(DomainError::RelationTimeout);
+    assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.code, "unavailable");
+    let lifecycle = map_lifecycle_error(DomainError::RelationTimeout);
+    assert_eq!(lifecycle.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(lifecycle.code, "memory_unavailable");
+}
+
 pub fn map_domain_error(err: DomainError) -> ApiError {
     match err {
         DomainError::Validation(msg) => ApiError::bad_request("invalid_request", msg),
@@ -111,6 +121,7 @@ pub fn map_domain_error(err: DomainError) -> ApiError {
         DomainError::RateLimited(msg) => {
             ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", msg)
         }
+        DomainError::RelationTimeout => ApiError::unavailable("unavailable", err.to_string()),
         DomainError::Unavailable(msg) => ApiError::unavailable("unavailable", msg),
         DomainError::MemoryTaskObsolete => ApiError::conflict("obsolete", err.to_string()),
         DomainError::Internal(msg) => ApiError::internal("internal_error", msg),
@@ -154,6 +165,9 @@ pub fn map_lifecycle_error(err: DomainError) -> ApiError {
             ApiError::conflict("revision_conflict", "record changed; reload before saving")
         }
         DomainError::Conflict(msg) => ApiError::conflict("idempotency_conflict", msg),
+        DomainError::RelationTimeout => {
+            ApiError::unavailable("memory_unavailable", err.to_string())
+        }
         DomainError::Unavailable(msg) => ApiError::unavailable("memory_unavailable", msg),
         other => map_domain_error(other),
     }

@@ -90,12 +90,15 @@ impl LifecycleService {
         if !access.allows(CAPABILITY_MEMORY_READ) {
             return Err(DomainError::AccessDenied);
         }
-        let doc = self
+        let mut doc = self
             .memories
             .get_document(&access.user_id, id, kind)
             .await?;
         let ws = access.effective_workspace();
-        if doc.workspace_id != ws || (!access.is_admin && doc.partition_id != access.partition_id) {
+        if doc.workspace_id != ws
+            || doc.partition_id != access.partition_id
+            || !crate::memory::visibility::SourceAccess::from_access(access).project(&mut doc)
+        {
             return Err(DomainError::AccessNotFound);
         }
         Ok(doc)

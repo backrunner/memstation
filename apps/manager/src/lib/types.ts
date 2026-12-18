@@ -631,6 +631,7 @@ export interface LocalRerankStatus {
 }
 
 export interface AdminConfigPayload extends Record<string, unknown> {
+  readonly semantic_episodes_enabled?: boolean;
   providers?: ProviderSummary[];
   provider_sets?: ProviderSetPayload;
   database?: DatabaseConfigSnapshot;

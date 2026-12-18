@@ -9,13 +9,12 @@ use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use memstation_domain::{
-    AIUsageQuery, AccessContext, AuditEvent, CAPABILITY_EVENTS_WRITE, CAPABILITY_MEMORY_READ,
-    CandidateInput, ConversationWindow, DomainError, ForgetSelector, IngestBatch, KeyMemory,
-    MemoryDocument, MemoryJob, MemoryType, SearchInput, TimeTier, WindowInput, WorkspacePage,
-    validate_relation_mode,
+    AIUsageQuery, AccessContext, AuditEvent, CAPABILITY_MEMORY_READ, CandidateInput, DomainError,
+    ForgetSelector, IngestBatch, KeyMemory, MemoryDocument, MemoryType, SearchInput, TimeTier,
+    WindowInput, WorkspacePage, validate_relation_mode,
 };
-use memstation_service::{RecallWatermarkReader, effective_capabilities};
-use memstation_store::{ConversationFinalizeInput, KeyMemoryQuery};
+use memstation_service::effective_capabilities;
+use memstation_store::KeyMemoryQuery;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -153,28 +152,31 @@ pub async fn memory_search_handler(
     let result = state
         .services
         .memory
-        .search(SearchInput {
-            workspace_id: access.effective_workspace(),
-            user_id: access.user_id,
-            generation_id: body.generation_id.trim().to_string(),
-            query: body.query,
-            query_id: body.query_id,
-            top_n: if body.top_n == 0 { 10 } else { body.top_n },
-            include_conversation: body.include_conversation,
-            include_segments: body.include_segments,
-            memory_types,
-            time_tiers,
-            date_from,
-            date_to,
-            min_score: body.min_score,
-            as_of,
-            known_at,
-            relation_mode: body.relation_mode,
-            entity_scope: body.entity_scope,
-            subject_actor_ids: body.subject_actor_ids,
-            categories: body.categories,
-            topics: body.topics,
-        })
+        .search_authorized(
+            &access,
+            SearchInput {
+                workspace_id: access.effective_workspace(),
+                user_id: access.user_id.clone(),
+                generation_id: body.generation_id.trim().to_string(),
+                query: body.query,
+                query_id: body.query_id,
+                top_n: if body.top_n == 0 { 10 } else { body.top_n },
+                include_conversation: body.include_conversation,
+                include_segments: body.include_segments,
+                memory_types,
+                time_tiers,
+                date_from,
+                date_to,
+                min_score: body.min_score,
+                as_of,
+                known_at,
+                relation_mode: body.relation_mode,
+                entity_scope: body.entity_scope,
+                subject_actor_ids: body.subject_actor_ids,
+                categories: body.categories,
+                topics: body.topics,
+            },
+        )
         .await
         .map_err(map_lifecycle_error)?;
 
@@ -664,7 +666,10 @@ pub async fn get_window_handler(
     ProxyAuth(access): ProxyAuth,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let window = get_window_by_id(&state, &access, &id)
+    let window = state
+        .services
+        .ingestion
+        .get_window(&access, &id)
         .await
         .map_err(map_lifecycle_error)?;
     Ok((StatusCode::OK, no_store_headers(), Json(window)))
@@ -685,7 +690,9 @@ pub async fn finalize_window_handler(
 ) -> Result<impl IntoResponse, ApiError> {
     let Json(body) = payload
         .map_err(|_| ApiError::bad_request("invalid_request", "invalid finalize payload"))?;
-    finalize_window_by_id(&state, &access, &id, body.expected_revision)
+    state
+        .services
+        .finalize_window(&access, &id, body.expected_revision)
         .await
         .map_err(map_lifecycle_error)?;
     Ok((
@@ -693,136 +700,6 @@ pub async fn finalize_window_handler(
         no_store_headers(),
         Json(json!({ "status": "accepted" })),
     ))
-}
-
-pub async fn get_window_by_id(
-    state: &AppState,
-    access: &AccessContext,
-    window_id: &str,
-) -> Result<ConversationWindow, DomainError> {
-    if !access.allows(CAPABILITY_EVENTS_WRITE) {
-        return Err(DomainError::AccessDenied);
-    }
-    let ws = access.effective_workspace();
-    if let Ok(conv) = state
-        .services
-        .conversations
-        .get_conversation(&access.user_id, window_id)
-        .await
-    {
-        if !access.is_admin && !conv.workspace_id.is_empty() && conv.workspace_id != ws {
-            return Err(DomainError::AccessNotFound);
-        }
-        let stream_id = conv
-            .metadata
-            .get("stream_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let partition_id = conv
-            .metadata
-            .get("partition_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        return Ok(ConversationWindow {
-            id: conv.conversation_id,
-            workspace_id: if conv.workspace_id.is_empty() {
-                ws
-            } else {
-                conv.workspace_id
-            },
-            partition_id,
-            stream_id,
-            revision: conv.revision.max(1),
-            status: if conv.finalize_status.is_empty() {
-                "open".into()
-            } else {
-                conv.finalize_status
-            },
-        });
-    }
-
-    let (watermarks, _) = state
-        .services
-        .ingestion
-        .watermarks(&access.user_id, &ws)
-        .await?;
-    if let Some(wm) = watermarks
-        .into_iter()
-        .find(|w| window_id == format!("conv:{}", w.stream_id) || window_id == w.stream_id)
-    {
-        return Ok(ConversationWindow {
-            id: window_id.to_string(),
-            workspace_id: ws,
-            partition_id: wm.partition_id,
-            stream_id: wm.stream_id,
-            revision: 1,
-            status: "active".into(),
-        });
-    }
-
-    Err(DomainError::AccessNotFound)
-}
-
-pub async fn finalize_window_by_id(
-    state: &AppState,
-    access: &AccessContext,
-    window_id: &str,
-    expected_revision: i64,
-) -> Result<(), DomainError> {
-    if !access.allows(CAPABILITY_EVENTS_WRITE) {
-        return Err(DomainError::AccessDenied);
-    }
-    if expected_revision < 0 {
-        return Err(DomainError::Validation(
-            "expected_revision must be >= 0".into(),
-        ));
-    }
-    let win = get_window_by_id(state, access, window_id).await?;
-    if expected_revision > 0 && win.revision != expected_revision {
-        return Err(DomainError::AccessConflict);
-    }
-    match state
-        .services
-        .conversations
-        .request_finalization(ConversationFinalizeInput {
-            user_id: access.user_id.clone(),
-            workspace_id: win.workspace_id.clone(),
-            conversation_id: window_id.to_string(),
-            finalize_status: "ended".into(),
-            reason: "explicit".into(),
-            expected_revision: (expected_revision > 0).then_some(expected_revision),
-            ..Default::default()
-        })
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(DomainError::ConversationNotFound) => {
-            let now = Utc::now();
-            let _ = state
-                .services
-                .ingestion
-                .upsert_job(MemoryJob {
-                    id: format!("job-finalize-{}", Uuid::new_v4()),
-                    queue: "default".into(),
-                    operation_id: String::new(),
-                    user_id: access.user_id.clone(),
-                    workspace_id: win.workspace_id,
-                    partition_id: win.partition_id,
-                    conversation_id: window_id.to_string(),
-                    task_type: "conversation.finalized".into(),
-                    status: "queued".into(),
-                    attempt: 0,
-                    failure_code: String::new(),
-                    next_retry_at: Some(now),
-                    generation_id: String::new(),
-                })
-                .await?;
-            Ok(())
-        }
-        Err(err) => Err(err),
-    }
 }
 
 // ---------------------------------------------------------------------------

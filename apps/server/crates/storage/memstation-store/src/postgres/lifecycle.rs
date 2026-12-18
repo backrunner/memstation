@@ -523,6 +523,7 @@ impl LifecycleRepository for PostgresStore {
             .await
             .map_err(|e| map_sqlx_err("put_tombstone begin", e))?;
         if tombstone.target_type == "source" {
+            super::ingestion::retract_window(&mut tx, &tombstone).await?;
             sqlx::query(
                 "UPDATE source_messages SET tombstoned = TRUE, content_status = 'deleted',
                     parts = '[]'::jsonb, reply_to = NULL, updated_at = NOW()
@@ -617,14 +618,17 @@ impl LifecycleRepository for PostgresStore {
 
     async fn control_overview(
         &self,
-        user_id: &str,
-        workspace_id: &str,
+        access: &memstation_domain::AccessContext,
         limit: usize,
     ) -> DomainResult<MemoryControlOverview> {
         let limit = if limit == 0 { 50 } else { limit };
-        let ws = resolve_workspace(user_id, workspace_id);
+        if !access.is_admin || access.user_id.is_empty() || access.workspace_id.is_empty() {
+            return Err(DomainError::AccessDenied);
+        }
+        let user_id = &access.user_id;
+        let ws = access.workspace_id.clone();
         let actors = self.list_workspace_actors(user_id, &ws).await?;
-        let raw_sources = self.list_source_records(user_id, &ws, limit).await?;
+        let raw_sources = self.list_source_records(access, limit).await?;
         let sources = raw_sources
             .into_iter()
             .map(|s| SourceSummary {
@@ -634,9 +638,17 @@ impl LifecycleRepository for PostgresStore {
                 status: "active".into(),
             })
             .collect();
-        let receipts = self.list_receipts(user_id, &ws, limit).await?;
+        let receipts = self.list_receipts(access, limit).await?;
         let jobs = self.list_memory_jobs(user_id, &ws, None, limit).await?;
         let operations = self.list_operations(user_id, &ws, limit).await?;
+        let jobs = jobs
+            .into_iter()
+            .filter(|j| j.partition_id == access.partition_id)
+            .collect();
+        let operations = operations
+            .into_iter()
+            .filter(|op| op.partition_id == access.partition_id)
+            .collect();
         Ok(MemoryControlOverview {
             actors,
             sources,

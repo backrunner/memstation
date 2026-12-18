@@ -30,10 +30,7 @@ use uuid::Uuid;
 use crate::http::admin::{discard_generation, record_admin_audit};
 use crate::http::admin_workspace::workspace_agent_detail;
 use crate::http::auth::parse_audience_header;
-use crate::http::memory_api::{
-    filter_key_memories, finalize_window_by_id, get_window_by_id, inspect_memory_record,
-    parse_optional_rfc3339,
-};
+use crate::http::memory_api::{filter_key_memories, inspect_memory_record, parse_optional_rfc3339};
 use crate::pb;
 use crate::pb::admin_service_server::{AdminService, AdminServiceServer};
 use crate::pb::gateway_service_server::{GatewayService, GatewayServiceServer};
@@ -224,6 +221,12 @@ async fn resolve_admin_scope(
     })
 }
 
+#[test]
+fn relation_timeout_maps_to_grpc_unavailable() {
+    let status = map_domain_status(DomainError::RelationTimeout);
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+}
+
 fn map_domain_status(err: DomainError) -> Status {
     match err {
         DomainError::Validation(msg) => Status::invalid_argument(msg),
@@ -235,6 +238,7 @@ fn map_domain_status(err: DomainError) -> Status {
         DomainError::Conflict(msg) => Status::aborted(msg),
         DomainError::AccessConflict => Status::aborted("revision conflict"),
         DomainError::RateLimited(msg) => Status::resource_exhausted(msg),
+        DomainError::RelationTimeout => Status::unavailable(err.to_string()),
         DomainError::Unavailable(msg) => Status::unavailable(msg),
         DomainError::MemoryTaskObsolete => Status::failed_precondition("memory task obsolete"),
         DomainError::Internal(msg) => Status::internal(msg),
@@ -1416,32 +1420,35 @@ impl MemoryService for MemoryGrpc {
             .state
             .services
             .memory
-            .search(SearchInput {
-                user_id: access.user_id.clone(),
-                workspace_id: access.effective_workspace(),
-                generation_id: req.generation_id,
-                query: req.query,
-                query_id: String::new(),
-                top_n: if req.top_n > 0 {
-                    req.top_n as usize
-                } else {
-                    10
+            .search_authorized(
+                &access,
+                SearchInput {
+                    user_id: access.user_id.clone(),
+                    workspace_id: access.effective_workspace(),
+                    generation_id: req.generation_id,
+                    query: req.query,
+                    query_id: String::new(),
+                    top_n: if req.top_n > 0 {
+                        req.top_n as usize
+                    } else {
+                        10
+                    },
+                    include_conversation: req.include_conversation,
+                    include_segments: req.include_segments,
+                    memory_types,
+                    time_tiers,
+                    date_from: ts_to_dt(req.date_from),
+                    date_to: ts_to_dt(req.date_to),
+                    min_score: req.min_score,
+                    as_of: ts_to_dt(req.as_of),
+                    known_at: ts_to_dt(req.known_at),
+                    relation_mode: req.relation_mode,
+                    entity_scope: req.entity_scope,
+                    subject_actor_ids: req.subject_actor_ids,
+                    categories: req.categories,
+                    topics: req.topics,
                 },
-                include_conversation: req.include_conversation,
-                include_segments: req.include_segments,
-                memory_types,
-                time_tiers,
-                date_from: ts_to_dt(req.date_from),
-                date_to: ts_to_dt(req.date_to),
-                min_score: req.min_score,
-                as_of: ts_to_dt(req.as_of),
-                known_at: ts_to_dt(req.known_at),
-                relation_mode: req.relation_mode,
-                entity_scope: req.entity_scope,
-                subject_actor_ids: req.subject_actor_ids,
-                categories: req.categories,
-                topics: req.topics,
-            })
+            )
             .await
             .map_err(map_domain_status)?;
 
@@ -1904,7 +1911,11 @@ impl MemoryDataService for MemoryDataGrpc {
         )
         .await?;
         let req = request.into_inner();
-        let win = get_window_by_id(&self.state, &access, &req.id)
+        let win = self
+            .state
+            .services
+            .ingestion
+            .get_window(&access, &req.id)
             .await
             .map_err(map_domain_status)?;
         Ok(Response::new(window_to_pb(&win)))
@@ -1923,10 +1934,16 @@ impl MemoryDataService for MemoryDataGrpc {
         )
         .await?;
         let req = request.into_inner();
-        finalize_window_by_id(&self.state, &access, &req.id, req.expected_revision)
+        self.state
+            .services
+            .finalize_window(&access, &req.id, req.expected_revision)
             .await
             .map_err(map_domain_status)?;
-        let win = get_window_by_id(&self.state, &access, &req.id)
+        let win = self
+            .state
+            .services
+            .ingestion
+            .get_window(&access, &req.id)
             .await
             .map_err(map_domain_status)?;
         Ok(Response::new(window_to_pb(&win)))

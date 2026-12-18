@@ -172,6 +172,7 @@ impl ProviderAdapter for MockProviderAdapter {
 
 struct TestEnv {
     state: Arc<AppState>,
+    store: Arc<InMemoryStore>,
     router: axum::Router,
     full_api_key: String,
     readonly_api_key: String,
@@ -385,6 +386,7 @@ async fn setup_env() -> TestEnv {
 
     TestEnv {
         state,
+        store,
         router,
         full_api_key: full_plaintext,
         readonly_api_key: ro_plaintext,
@@ -571,6 +573,10 @@ async fn http_admin_cookie_lifecycle_config_queues_and_cors() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(cfg_before.is_object());
+    assert_eq!(
+        cfg_before["semantic_episodes_enabled"],
+        env.state.services.analysis.semantic_episodes_enabled()
+    );
 
     let (status, _, cfg_after) = send_json(
         &env.router,
@@ -830,6 +836,211 @@ async fn http_gateway_protocols_sync_sse_and_capabilities() {
     assert!(anthropic_sse.contains("event: message_stop"));
 }
 
+async fn source_access_env() -> (TestEnv, Value) {
+    let env = setup_env().await;
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../tests/eval/testdata/source_access.json"
+    ))
+    .unwrap();
+    let generation = env
+        .state
+        .services
+        .generations
+        .ensure_active("admin", &env.workspace_id)
+        .await
+        .unwrap()
+        .generation_id;
+    for (id, kind) in [("derived", MemoryType::Fact), ("raw", MemoryType::Segment)] {
+        let quote = fixture["raw"].as_str().unwrap().to_owned();
+        env.store
+            .store_document(MemoryDocument {
+                id: id.into(),
+                node_id: format!("node:{id}"),
+                generation_id: generation.clone(),
+                user_id: "admin".into(),
+                workspace_id: env.workspace_id.clone(),
+                conversation_id: "workshop".into(),
+                memory_type: kind,
+                content: fixture[id].as_str().unwrap().to_owned(),
+                metadata: [("excerpt".to_string(), json!(quote))].into(),
+                evidences: vec![memstation_domain::MemoryEvidence {
+                    excerpt_text: quote,
+                    ..Default::default()
+                }],
+                status: "active".into(),
+                importance: 1.0,
+                decay_factor: 1.0,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    (env, fixture)
+}
+
+#[tokio::test]
+async fn source_access_is_checked_for_search_and_inspection() {
+    let (env, fixture) = source_access_env().await;
+    let ro = format!("Bearer {}", env.readonly_api_key);
+    let full = format!("Bearer {}", env.full_api_key);
+    for body in [
+        json!({"query":fixture["query"],"include_segments":true}),
+        json!({"query":fixture["query"],"memory_types":["segment"]}),
+    ] {
+        let (status, _, _) = send_json(
+            &env.router,
+            Method::POST,
+            "/api/v1/memory/search",
+            &[("authorization", &ro)],
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, _, hidden) = send_json(
+        &env.router,
+        Method::GET,
+        "/api/v1/memory/records/raw",
+        &[("authorization", &ro)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(
+        !hidden
+            .to_string()
+            .contains(fixture["hidden"].as_str().unwrap())
+    );
+    for (key, has_sources) in [(&ro, false), (&full, true)] {
+        let (status, _, doc) = send_json(
+            &env.router,
+            Method::GET,
+            "/api/v1/memory/records/derived",
+            &[("authorization", key)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(doc["content"], fixture["derived"]);
+        assert_eq!(
+            doc.to_string()
+                .contains(fixture["hidden"].as_str().unwrap()),
+            has_sources
+        );
+        let (status, _, result) = send_json(
+            &env.router,
+            Method::POST,
+            "/api/v1/memory/search",
+            &[("authorization", key)],
+            Some(json!({"query":fixture["query"],"include_segments":has_sources})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            result["memories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "derived")
+        );
+        assert_eq!(
+            result
+                .to_string()
+                .contains(fixture["hidden"].as_str().unwrap()),
+            has_sources
+        );
+    }
+    let service = MemoryGrpc::new(env.state.clone());
+    let req = pb::SearchRequest {
+        query: fixture["query"].as_str().unwrap().into(),
+        include_segments: true,
+        ..Default::default()
+    };
+    let err = service
+        .search(with_bearer(req, &env.readonly_api_key))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+    let inspect = MemoryDataGrpc::new(env.state.clone());
+    let err = inspect
+        .inspect(with_bearer(
+            pb::RecordRequest {
+                id: "raw".into(),
+                ..Default::default()
+            },
+            &env.readonly_api_key,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
+}
+
+#[tokio::test]
+async fn source_access_follows_the_gateway_and_managed_recall_tool() {
+    let (env, fixture) = source_access_env().await;
+    let services = &env.state.services;
+    let full = services
+        .api_keys
+        .authenticate_raw(&env.full_api_key)
+        .await
+        .unwrap();
+    let mut narrow = full.clone();
+    narrow
+        .capabilities
+        .retain(|s| s != memstation_domain::CAPABILITY_SOURCES_READ);
+    let call = UnifiedMessage {
+        role: MessageRole::Assistant,
+        tool_calls: vec![memstation_domain::ToolCall {
+            id: "recall".into(),
+            name: "recall_memory".into(),
+            arguments: json!({"query":fixture["query"]}),
+        }],
+        ..Default::default()
+    };
+    for (principal, allowed) in [(&narrow, false), (&full, true)] {
+        let req = UnifiedRequest {
+            user_id: principal.user_id.clone(),
+            workspace_id: env.workspace_id.clone(),
+            agent_id: principal.agent_id.clone(),
+            mode: memstation_domain::Mode::Inject,
+            inject_context: true,
+            model: "gpt-4o-mini".into(),
+            memory_persist: Some(false),
+            source_retain: Some(false),
+            messages: vec![UnifiedMessage {
+                role: MessageRole::User,
+                text: fixture["query"].as_str().unwrap().into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let result = services
+            .tool_runtime
+            .execute(Some(principal), &req, &call)
+            .await
+            .unwrap();
+        assert!(result[0].text.contains("registration"));
+        assert_eq!(
+            result[0].text.contains(fixture["hidden"].as_str().unwrap()),
+            allowed
+        );
+        let (_, injection) = services.gateway.proxy(Some(principal), req).await.unwrap();
+        assert!(
+            injection
+                .search
+                .memories
+                .iter()
+                .any(|doc| doc.id == "derived")
+        );
+        assert_eq!(
+            serde_json::to_string(&injection.search)
+                .unwrap()
+                .contains(fixture["hidden"].as_str().unwrap()),
+            allowed
+        );
+    }
+}
+
 #[tokio::test]
 async fn http_memory_data_plane_ingestion_lifecycle_and_workspace_admin() {
     let env = setup_env().await;
@@ -1015,13 +1226,62 @@ async fn http_memory_data_plane_ingestion_lifecycle_and_workspace_admin() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(progress["id"], receipt_id);
+    assert_ne!(progress["status"], "complete");
 
+    let (status, _, updated) = send_json(
+        &env.router,
+        Method::GET,
+        &format!("/api/v1/conversations/{window_id}"),
+        &[("authorization", &full_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["stream_id"], receipt["stream_id"]);
+    assert_eq!(receipt["events"][0]["conversation_id"], window_id);
+    let revision = updated["revision"].as_i64().unwrap();
+    let (status, _, _) = send_json(
+        &env.router,
+        Method::POST,
+        &format!("/api/v1/conversations/{window_id}/finalize"),
+        &[("authorization", &full_auth)],
+        Some(json!({ "expected_revision": revision })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let pending = memstation_store::OutboxRepository::pending(
+        env.store.as_ref(),
+        Utc::now() + chrono::Duration::seconds(1),
+        100,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        pending
+            .iter()
+            .filter(|e| e.aggregate_id == window_id
+                && e.event_type == memstation_worker::EVENT_CONVERSATION_FINALIZED)
+            .count(),
+        1,
+        "accepted event windows must reach the real Worker outbox"
+    );
+    assert!(revision > got_win["revision"].as_i64().unwrap());
     let (status, _, _) = send_json(
         &env.router,
         Method::POST,
         &format!("/api/v1/conversations/{window_id}/finalize"),
         &[("authorization", &full_auth)],
         Some(json!({ "expected_revision": got_win["revision"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, _, _) = send_json(
+        &env.router,
+        Method::POST,
+        &format!("/api/v1/conversations/{window_id}/finalize"),
+        &[("authorization", &full_auth)],
+        Some(json!({ "expected_revision": revision })),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);

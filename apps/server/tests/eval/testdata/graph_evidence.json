@@ -1,6 +1,13 @@
 {
   "visible_weight": 0.8,
   "restricted_weight": 1.0,
+  "below_traversal_weight": 0.01,
   "expected_contribution": 0.28,
-  "direct_scores": [0.0, 0.08, 0.15, 0.27, 0.4]
+  "stale_neighbor": "detached",
+  "direct_scores": [0.0, 0.08, 0.15, 0.27, 0.4],
+  "deadline_cases": [
+    { "expires": "engine", "direct_score": 0.4, "graph_timeout": true },
+    { "expires": "store", "direct_score": 0.4, "graph_timeout": true },
+    { "expires": "neither", "direct_score": 0.4, "graph_timeout": false }
+  ]
 }

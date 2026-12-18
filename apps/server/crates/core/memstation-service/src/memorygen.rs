@@ -64,12 +64,7 @@ impl MemoryGenerationService {
 
     /// Deterministic initial generation identifier for a workspace scope.
     pub fn current_generation_id(workspace_id: &str) -> String {
-        let ws = workspace_id.trim();
-        if ws.is_empty() {
-            "gen-default".into()
-        } else {
-            format!("gen-{ws}-v1")
-        }
+        MemoryGeneration::initial_id(workspace_id)
     }
 
     pub async fn ensure_active(
@@ -278,9 +273,9 @@ impl MemoryGenerationService {
             .ok_or_else(|| {
                 DomainError::NotFound(format!("generation not found: {generation_id}"))
             })?;
-        if generation.status == "failed" {
+        if !generation.can_activate() {
             return Err(DomainError::Conflict(
-                "cannot activate a failed generation".into(),
+                "generation is incomplete or has failed sources".into(),
             ));
         }
         self.repo

@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::memory::visibility::SourceAccess;
 use chrono::{DateTime, Utc};
 use memstation_domain::{
     AccessContext, AuditEvent, CAPABILITY_FILES_READ, CAPABILITY_GATEWAY, CAPABILITY_MEMORY_EDIT,
@@ -142,7 +143,7 @@ impl ToolRuntime {
 
         let args = call.arguments.as_object();
         match call.name.as_str() {
-            "recall_memory" => self.recall_memory(req, args).await,
+            "recall_memory" => self.recall_memory(access, req, args).await,
             "get_key_memory" => self.get_key_memory(req, args).await,
             "write_key_memory" => self.write_key_memory(req, args).await,
             other => Err(DomainError::Validation(format!(
@@ -153,6 +154,7 @@ impl ToolRuntime {
 
     async fn recall_memory(
         &self,
+        access: Option<&AccessContext>,
         req: &UnifiedRequest,
         args: Option<&serde_json::Map<String, Value>>,
     ) -> DomainResult<Value> {
@@ -174,29 +176,31 @@ impl ToolRuntime {
         let categories = arg_string_list(args, "categories");
         let topics = arg_string_list(args, "topics");
 
-        let result = self
-            .memory
-            .search(SearchInput {
-                workspace_id: req.workspace_id.clone(),
-                user_id: req.user_id.clone(),
-                query,
-                top_n,
-                include_conversation: false,
-                include_segments: true,
-                memory_types,
-                time_tiers,
-                date_from,
-                date_to,
-                min_score: 0.0,
-                as_of,
-                known_at,
-                relation_mode: arg_str(args, "relation_mode"),
-                entity_scope: arg_str(args, "entity_scope"),
-                categories,
-                topics,
-                ..Default::default()
-            })
-            .await?;
+        let input = SearchInput {
+            workspace_id: req.workspace_id.clone(),
+            user_id: req.user_id.clone(),
+            query,
+            top_n,
+            include_conversation: false,
+            include_segments: access
+                .is_none_or(|ctx| ctx.allows(memstation_domain::CAPABILITY_SOURCES_READ)),
+            memory_types,
+            time_tiers,
+            date_from,
+            date_to,
+            min_score: 0.0,
+            as_of,
+            known_at,
+            relation_mode: arg_str(args, "relation_mode"),
+            entity_scope: arg_str(args, "entity_scope"),
+            categories,
+            topics,
+            ..Default::default()
+        };
+        let result = match access {
+            Some(ctx) => self.memory.search_authorized(ctx, input).await?,
+            None => self.memory.search(input).await?,
+        };
 
         let items: Vec<Value> = result
             .memories
@@ -499,7 +503,11 @@ impl GatewayService {
         }
 
         let injection = if req.mode == Mode::Inject {
-            let (injected_req, inj) = self.memory_engine.inject(req).await?;
+            let visibility = match access {
+                Some(ctx) => SourceAccess::for_search(ctx, &req.user_id, &req.workspace_id)?,
+                None => SourceAccess::Granted,
+            };
+            let (injected_req, inj) = self.memory_engine.inject_scoped(req, visibility).await?;
             req = injected_req;
             inj
         } else {

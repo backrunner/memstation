@@ -3002,6 +3002,7 @@ impl BenchmarkHarness {
                 .map_err(|e| anyhow!("store document {}: {e}", doc.id))?;
             vectors
                 .upsert_embedding(VectorUpsert {
+                    node_revision: doc.revision.max(1),
                     embedding_id: format!("emb:{}", doc.node_id),
                     user_id: doc.user_id.clone(),
                     workspace_id: doc.workspace_id.clone(),
@@ -4709,6 +4710,7 @@ pub async fn run_store_load(args: &EvalStoreLoadArgs) -> Result<StoreLoadReport>
                         .map_err(|e| anyhow!("store doc {id}: {e}"))?;
                     pg_vectors
                         .upsert_embedding(VectorUpsert {
+                            node_revision: 1,
                             embedding_id: format!("emb:{node_id}"),
                             user_id: owner,
                             workspace_id: ws,

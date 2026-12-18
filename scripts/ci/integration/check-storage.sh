@@ -11,11 +11,14 @@ tests=(
   tests::postgres_unified_fact_bm25_and_halfvec_2560_hnsw_contract
   postgres_graph_excludes_hidden_endpoints_before_limits
   postgres_measurement_matches_respect_scope_and_exact_weight
+  dialogue::postgres_scoped_follow_up
+  summary::postgres_summary_support
+  observed::postgres_observed_stream_waits_for_indexed_prefix
   queue::delivery_tests::redis_delivery_recovery
 )
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
-cargo test --locked --workspace --lib --test measurement_lookup --test graph_scope -- --ignored --exact "${tests[@]}" --test-threads=1 | tee "$log"
+cargo test --locked --workspace --lib --test measurement_lookup --test graph_scope --test injection_user_turns --test scoring_rerank_memory_tests --test worker_integration -- --ignored --exact "${tests[@]}" --test-threads=1 | tee "$log"
 for test_name in "${tests[@]}"; do
   grep -Fq "test $test_name ... ok" "$log" || { echo "Missing live test $test_name" >&2; exit 1; }
 done

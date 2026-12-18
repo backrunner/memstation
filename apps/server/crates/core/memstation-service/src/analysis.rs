@@ -363,6 +363,9 @@ impl AnalysisService {
         if (!input.conversation.user_id.is_empty() && input.conversation.user_id != user_id)
             || (!input.conversation.conversation_id.is_empty()
                 && input.conversation.conversation_id != conv_id)
+            || (!input.workspace_id.trim().is_empty()
+                && !input.conversation.workspace_id.trim().is_empty()
+                && input.workspace_id.trim() != input.conversation.workspace_id.trim())
         {
             return Err(DomainError::Validation(
                 "memory source scope mismatch".into(),
@@ -376,6 +379,17 @@ impl AnalysisService {
             personal_workspace_id(user_id)
         };
 
+        let scope = ExtractionScope {
+            user_id,
+            workspace_id: &workspace_id,
+            generation_id: &input.generation_id,
+            conversation_id: conv_id,
+            observed: input
+                .conversation
+                .messages
+                .iter()
+                .any(|m| m.source.is_some()),
+        };
         let all_sources = build_sources(&input.conversation);
         if all_sources.iter().all(|s| s.context_only) {
             return Ok(AnalysisResult::default());
@@ -447,10 +461,7 @@ impl AnalysisService {
                 |extracted| {
                     let mut trial = state.clone();
                     apply_extraction_batch(
-                        user_id,
-                        &workspace_id,
-                        &input.generation_id,
-                        conv_id,
+                        scope,
                         &batch_sources,
                         &input.existing_facts,
                         &policy,
@@ -520,18 +531,50 @@ struct ExtractionState {
     generic_count: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct ExtractionScope<'a> {
+    user_id: &'a str,
+    workspace_id: &'a str,
+    generation_id: &'a str,
+    conversation_id: &'a str,
+    observed: bool,
+}
+
+impl ExtractionScope<'_> {
+    fn entity_id(self, kind: &str, name: &str) -> String {
+        // Matching by canonical name is a retrieval operation. An observed
+        // window must own its evidence so a later edit can retire just that
+        // occurrence. Use an unambiguous tuple even for names containing '|'.
+        let key = json!([
+            self.user_id,
+            self.workspace_id,
+            kind.trim().to_lowercase(),
+            name,
+            self.observed.then_some(self.conversation_id),
+        ]);
+        let digest = Sha256::digest(key.to_string().as_bytes());
+        memstation_domain::MemoryGeneration::scoped_id(
+            self.generation_id,
+            format!("entity:{}", hex::encode(&digest[..16])),
+        )
+    }
+}
+
 fn apply_extraction_batch(
-    user_id: &str,
-    workspace_id: &str,
-    generation_id: &str,
-    conversation_id: &str,
+    scope: ExtractionScope<'_>,
     batch: &[AnalysisSource],
     existing_facts: &[MemoryDocument],
     policy: &MemoryWritePolicy,
     extracted: &ExtractionBatch,
     state: &mut ExtractionState,
 ) -> DomainResult<()> {
+    let ExtractionScope {
+        user_id,
+        workspace_id,
+        generation_id,
+        conversation_id,
+        ..
+    } = scope;
     let mut node_by_key: HashMap<String, String> = HashMap::new();
     let mut omitted_keys: HashSet<String> = HashSet::new();
 
@@ -603,8 +646,11 @@ fn apply_extraction_batch(
             "{conversation_id}|{}|{}",
             fact.key, fact.item.content
         ));
-        doc.id = format!("fact:{conversation_id}:{}:{rev_hash}", fact.key);
-        doc.node_id = format!("node:fact:{conversation_id}:{}:{rev_hash}", fact.key);
+        doc.id = memstation_domain::MemoryGeneration::scoped_id(
+            generation_id,
+            format!("fact:{conversation_id}:{}:{rev_hash}", fact.key),
+        );
+        doc.node_id = format!("node:{}", doc.id);
         let group_id = canonical_fact_lineage_group_id(user_id, &fact.key);
         doc.metadata
             .insert("lineage_group_id".into(), Value::String(group_id));
@@ -632,8 +678,11 @@ fn apply_extraction_batch(
             batch,
         )?;
         if state.result.impression.is_none() {
-            doc.id = format!("impression:{conversation_id}");
-            doc.node_id = format!("node:impression:{conversation_id}");
+            doc.id = memstation_domain::MemoryGeneration::scoped_id(
+                generation_id,
+                format!("impression:{conversation_id}"),
+            );
+            doc.node_id = format!("node:{}", doc.id);
             node_by_key.insert("impression".into(), doc.node_id.clone());
             state.result.impression = Some(doc);
         } else {
@@ -679,7 +728,7 @@ fn apply_extraction_batch(
                 ));
             }
             let canonical_key = item.canonical_name.trim().to_lowercase();
-            let ent_hash = short_hash(&format!("{user_id}|{canonical_key}"));
+            doc.id = scope.entity_id(&item.entity_kind, &canonical_key);
             doc.metadata
                 .insert("title".into(), Value::String(item.canonical_name.clone()));
             doc.metadata.insert(
@@ -692,16 +741,18 @@ fn apply_extraction_batch(
             );
             doc.metadata
                 .insert("canonical_key".into(), Value::String(canonical_key));
-            doc.id = format!("entity:{ent_hash}");
-            doc.node_id = format!("node:entity:{ent_hash}");
+            doc.node_id = format!("node:{}", doc.id);
         } else {
             let item_hash = short_hash(&format!(
                 "{user_id}|{}|{conversation_id}|{}",
                 item.memory_type.as_str(),
                 item.item.content
             ));
-            doc.id = format!("{}:{item_hash}", item.memory_type.as_str());
-            doc.node_id = format!("node:{}:{item_hash}", item.memory_type.as_str());
+            doc.id = memstation_domain::MemoryGeneration::scoped_id(
+                generation_id,
+                format!("{}:{item_hash}", item.memory_type.as_str()),
+            );
+            doc.node_id = format!("node:{}", doc.id);
         }
 
         if !policy.enable_generic_items || state.generic_count >= policy.max_generic_items {
@@ -748,8 +799,11 @@ fn apply_extraction_batch(
                 .insert("time_anchor".into(), Value::String(ep.time_anchor.clone()));
         }
         let ep_hash = short_hash(&format!("{conversation_id}|{}|{}", ep.key, ep.item.content));
-        doc.id = format!("episode:{ep_hash}");
-        doc.node_id = format!("node:episode:{ep_hash}");
+        doc.id = memstation_domain::MemoryGeneration::scoped_id(
+            generation_id,
+            format!("episode:{ep_hash}"),
+        );
+        doc.node_id = format!("node:{}", doc.id);
 
         if let Some(prev) = node_by_key.get(&ep.key)
             && prev != &doc.node_id

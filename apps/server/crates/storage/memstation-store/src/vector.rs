@@ -196,14 +196,26 @@ impl VectorStore for PgVectorStore {
         let category = normalize_category_filter(&input.category);
         let topics = normalize_topics(input.topics.iter());
 
-        sqlx::query(
+        // Lock and recheck the live revision as part of this write. A source edit,
+        // deletion or generation change can race the embedding provider.
+        let written = sqlx::query(
             r#"
+            WITH live AS (
+                UPDATE memory_nodes
+                SET embedding_status = 'ready', embedding_revision = revision, updated_at = NOW()
+                WHERE user_id = $2 AND workspace_id = $3 AND id = $4 AND node_type = $5
+                  AND (generation_id = $6 OR (generation_id = '' AND node_type = 'key_memory'))
+                  AND partition_id = $13 AND revision = $14
+                  AND access_status IN ('active', 'current')
+                RETURNING id
+            )
             INSERT INTO memory_embeddings (
                 embedding_id, user_id, workspace_id, node_id, node_type,
                 generation_id, embedding_version, embedding_model, content_hash,
                 category, topics, vector, created_at, updated_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::vector, NOW(), NOW())
+            SELECT $1, $2, $3, id, $5, $6, $7, $8, $9, $10, $11, $12::vector, NOW(), NOW()
+              FROM live
             ON CONFLICT (user_id, node_id, embedding_version) DO UPDATE SET
                 workspace_id = EXCLUDED.workspace_id,
                 node_type = EXCLUDED.node_type,
@@ -228,23 +240,15 @@ impl VectorStore for PgVectorStore {
         .bind(&category)
         .bind(&topics)
         .bind(&literal)
+        .bind(&input.partition_id)
+        .bind(input.node_revision)
         .execute(&self.pool)
         .await
         .map_err(|e| DomainError::Internal(format!("pgvector upsert_embedding: {e}")))?;
 
-        sqlx::query(
-            r#"
-            UPDATE memory_nodes
-            SET embedding_status = 'ready', updated_at = NOW()
-            WHERE user_id = $1 AND workspace_id = $2 AND id = $3
-            "#,
-        )
-        .bind(&input.user_id)
-        .bind(&workspace_id)
-        .bind(&input.node_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| DomainError::Internal(format!("pgvector mark node ready: {e}")))?;
+        if written.rows_affected() != 1 {
+            return Err(DomainError::MemoryTaskObsolete);
+        }
 
         Ok(())
     }
@@ -312,7 +316,7 @@ impl VectorStore for PgVectorStore {
         qb.push(
             "JOIN memory_nodes n ON n.id = e.node_id AND n.user_id = e.user_id \
              AND n.workspace_id = e.workspace_id AND n.embedding_status = 'ready' \
-             AND n.access_status = 'active' ",
+             AND n.access_status IN ('active', 'current') ",
         );
         qb.push("WHERE e.user_id = ");
         qb.push_bind(input.user_id.clone());
@@ -1097,7 +1101,21 @@ impl VectorStore for InMemoryVectorStore {
         if input.embedding_id.is_empty() {
             input.embedding_id = format!("emb:{key}");
         }
-        self.items.insert(key, input);
+        match self.items.entry(key) {
+            dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                let prior = entry.get();
+                if prior.node_revision > input.node_revision
+                    || prior.node_type != input.node_type
+                    || prior.partition_id != input.partition_id
+                {
+                    return Err(DomainError::MemoryTaskObsolete);
+                }
+                entry.insert(input);
+            }
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                entry.insert(input);
+            }
+        }
         Ok(())
     }
 
@@ -1270,6 +1288,47 @@ mod tests {
         assert!((cosine_similarity(&[1.0, 0.0], &[-1.0, 0.0]) + 1.0).abs() < 1e-9);
         assert_eq!(cosine_similarity(&[1.0, 0.0], &[1.0]), 0.0);
         assert_eq!(cosine_similarity(&[0.0, 0.0], &[1.0, 0.0]), 0.0);
+    }
+
+    #[tokio::test]
+    async fn late_writes_do_not_overwrite_a_newer_vector() {
+        let store = InMemoryVectorStore::new();
+        let current = VectorUpsert {
+            node_revision: 3,
+            user_id: "u1".into(),
+            workspace_id: "w".into(),
+            generation_id: "g".into(),
+            node_id: "n".into(),
+            node_type: MemoryType::Segment,
+            vector: vec![1.0, 0.0],
+            ..Default::default()
+        };
+        store.upsert_embedding(current.clone()).await.unwrap();
+        for node_revision in [0, 1, 2] {
+            assert!(matches!(
+                store
+                    .upsert_embedding(VectorUpsert {
+                        node_revision,
+                        vector: vec![0.0, 1.0],
+                        ..current.clone()
+                    })
+                    .await,
+                Err(DomainError::MemoryTaskObsolete)
+            ));
+        }
+        let items = store
+            .search_similar(VectorSearchInput {
+                user_id: "u1".into(),
+                workspace_id: "w".into(),
+                generation_id: "g".into(),
+                query_vector: current.vector,
+                top_k: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert!((items[0].score - 1.0).abs() < 1e-6);
     }
 
     #[tokio::test]

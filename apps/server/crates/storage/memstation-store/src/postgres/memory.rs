@@ -19,13 +19,72 @@ use crate::lexical::{
     build_key_memory_search_payload, build_search_index_payload, canonical_fact_lineage_group_id,
     ensure_fact_lineage_metadata, extract_query_terms, revision_seq_from_metadata,
 };
-use crate::models::{EntityNameMatch, KeyMemoryQuery, LexicalSearchInput, MemoryKeywordRecord};
+use crate::models::{
+    DocumentBatch, EntityNameMatch, KeyMemoryQuery, LexicalSearchInput, LinkProjection,
+    MemoryKeywordRecord,
+};
 use crate::postgres::{
     PostgresStore, decode_json, decode_json_map, get_col, map_sqlx_err, resolve_workspace,
 };
 use crate::traits::MemoryRepository;
 
 impl PostgresStore {
+    async fn attach_observed_sources(
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        doc: &mut MemoryDocument,
+    ) -> DomainResult<()> {
+        if doc.conversation_id.is_empty() {
+            return Ok(());
+        }
+        let rows=sqlx::query(
+            "SELECT c.user_id,c.workspace_id,c.partition_id,c.finalize_status,l.source_message_id,
+                l.source_revision,jsonb_array_length(s.parts) AS parts,cs.start_sequence,cs.end_sequence
+             FROM conversations c
+             LEFT JOIN conversation_segments cs ON cs.id=$2 AND cs.user_id=c.user_id AND cs.conversation_id=c.id
+                AND cs.generation_id=$3 AND cs.content=$4
+             LEFT JOIN ingestion_window_sources l ON l.user_id=c.user_id AND l.workspace_id=c.workspace_id
+                AND l.conversation_id=c.id
+             LEFT JOIN source_messages s ON s.user_id=l.user_id AND s.workspace_id=l.workspace_id
+                AND s.id=l.source_message_id AND s.revision=l.source_revision
+                AND s.stream_id=c.ingestion_stream_id AND s.content_status='active' AND NOT s.tombstoned
+             WHERE c.id=$1 AND c.ingestion_stream_id IS NOT NULL
+             ORDER BY l.sequence_num FOR SHARE OF c"
+        ).bind(&doc.conversation_id).bind(&doc.id).bind(&doc.generation_id).bind(&doc.content).fetch_all(&mut **tx).await
+            .map_err(|e|map_sqlx_err("lock observed document window",e))?;
+        let segment = match rows.first() {
+            Some(r) if doc.memory_type == MemoryType::Segment => {
+                get_col::<Option<i32>>(r, "start_sequence")?
+                    .zip(get_col::<Option<i32>>(r, "end_sequence")?)
+            }
+            _ => None,
+        };
+        let mut links = Vec::with_capacity(rows.len());
+        for r in rows {
+            if get_col::<String>(&r, "user_id")? != doc.user_id
+                || get_col::<String>(&r, "workspace_id")? != doc.workspace_id
+                || get_col::<String>(&r, "partition_id")? != doc.partition_id
+                || matches!(
+                    get_col::<String>(&r, "finalize_status")?.as_str(),
+                    "active" | "invalidated"
+                )
+            {
+                return Err(DomainError::AccessConflict);
+            }
+            let parts = get_col::<Option<i32>>(&r, "parts")?
+                .filter(|n| *n > 0)
+                .ok_or(DomainError::AccessConflict)?;
+            links.push(crate::ingestion::windows::Link {
+                message_id: get_col(&r, "source_message_id")?,
+                revision: get_col(&r, "source_revision")?,
+                parts,
+            });
+        }
+        if !links.is_empty() {
+            crate::ingestion::windows::attach_links(doc, &links, segment)?;
+        }
+        Ok(())
+    }
+
     async fn upsert_memory_node_tx(
         tx: &mut sqlx::Transaction<'_, Postgres>,
         doc: &MemoryDocument,
@@ -41,7 +100,7 @@ impl PostgresStore {
             &doc.status
         };
 
-        sqlx::query(
+        let affected = sqlx::query(
             r#"
             INSERT INTO memory_nodes (
                 id, user_id, workspace_id, partition_id, generation_id, node_type, entity_id,
@@ -63,8 +122,15 @@ impl PostgresStore {
                 subject_actor_ids = EXCLUDED.subject_actor_ids,
                 source_refs = EXCLUDED.source_refs,
                 source_conversation_id = EXCLUDED.source_conversation_id,
+                embedding_status = 'pending',
                 revision = memory_nodes.revision + 1,
                 updated_at = NOW()
+            WHERE memory_nodes.user_id = EXCLUDED.user_id AND memory_nodes.workspace_id = EXCLUDED.workspace_id
+                AND memory_nodes.partition_id = EXCLUDED.partition_id AND memory_nodes.node_type = EXCLUDED.node_type
+                AND memory_nodes.entity_id = EXCLUDED.entity_id
+                AND (memory_nodes.source_conversation_id = EXCLUDED.source_conversation_id OR NOT EXISTS (
+                    SELECT 1 FROM conversations c WHERE c.id = memory_nodes.source_conversation_id
+                      AND c.ingestion_stream_id IS NOT NULL))
             "#,
         )
         .bind(&doc.node_id)
@@ -86,6 +152,9 @@ impl PostgresStore {
         .execute(&mut **tx)
         .await
         .map_err(|e| map_sqlx_err("upsert memory_nodes", e))?;
+        if affected.rows_affected() != 1 {
+            return Err(DomainError::AccessConflict);
+        }
         Ok(())
     }
 
@@ -343,6 +412,7 @@ impl PostgresStore {
 
         // Serialize document creation against source edits. Both paths lock the
         // source before its dependent nodes, so a stale worker cannot restore it.
+        Self::attach_observed_sources(tx, &mut doc).await?;
         let refs = serde_json::to_value(&doc.source_refs)
             .map_err(|_| DomainError::Validation("invalid source references".into()))?;
         if !doc.source_refs.is_empty() {
@@ -569,7 +639,7 @@ impl PostgresStore {
                     .unwrap_or(0) as i32;
                 let content_hash = metadata_string(&doc.metadata, "content_hash");
 
-                sqlx::query(
+                let written = sqlx::query(
                     r#"
                     INSERT INTO conversation_segments (
                         id, generation_id, user_id, conversation_id, segment_index,
@@ -583,6 +653,9 @@ impl PostgresStore {
                         content_hash = EXCLUDED.content_hash,
                         metadata = EXCLUDED.metadata,
                         updated_at = NOW()
+                    WHERE conversation_segments.user_id=EXCLUDED.user_id
+                        AND conversation_segments.conversation_id=EXCLUDED.conversation_id
+                        AND conversation_segments.generation_id=EXCLUDED.generation_id
                     "#,
                 )
                 .bind(&doc.id)
@@ -599,6 +672,9 @@ impl PostgresStore {
                 .execute(&mut **tx)
                 .await
                 .map_err(|e| map_sqlx_err("upsert conversation_segments", e))?;
+                if written.rows_affected() != 1 {
+                    return Err(DomainError::AccessConflict);
+                }
             }
             MemoryType::KeyMemory => {
                 let key = {
@@ -1063,22 +1139,57 @@ impl MemoryRepository for PostgresStore {
         rows.iter().map(Self::decode_unified_doc_row).collect()
     }
 
-    async fn list_documents_by_node_ids(
+    async fn load_documents(
         &self,
         user_id: &str,
         generation_id: &str,
         node_ids: &[String],
-    ) -> DomainResult<Vec<MemoryDocument>> {
+        projection: Option<LinkProjection<'_>>,
+    ) -> DomainResult<DocumentBatch> {
         if node_ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok(DocumentBatch::default());
         }
         let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(Self::UNIFIED_DOCS_CTE);
-        qb.push(" SELECT * FROM all_docs WHERE user_id = ");
+        qb.push(" SELECT d.*");
+        if let Some(p) = &projection {
+            // The traversal mode and weight cutoff must not hide another
+            // direct link. Stop once uniqueness is disproven. The correlated
+            // lookup runs only on requested nodes of the projected type.
+            qb.push(", CASE WHEN d.node_type = ")
+                .push_bind(p.memory_type.as_str());
+            qb.push(r#" THEN to_jsonb(ARRAY(
+                SELECT jsonb_build_object(
+                    'id', r.id, 'user_id', r.user_id, 'workspace_id', d.workspace_id,
+                    'generation_id', r.generation_id, 'relation_type', r.relation_type,
+                    'src_node_id', r.src_node_id, 'dst_node_id', r.dst_node_id,
+                    'weight', r.weight, 'created_at', r.created_at,
+                    'metadata', CASE WHEN r.metadata ? 'confidence'
+                        THEN jsonb_build_object('confidence',r.metadata->'confidence')
+                        ELSE '{}'::jsonb END
+                )
+                FROM memory_relations r
+                JOIN memory_nodes peer ON peer.user_id = r.user_id
+                  AND peer.id = CASE WHEN r.src_node_id = d.node_id THEN r.dst_node_id ELSE r.src_node_id END
+                WHERE r.user_id = d.user_id AND r.generation_id = d.generation_id
+                  AND (r.src_node_id = d.node_id OR r.dst_node_id = d.node_id)
+                  AND peer.workspace_id = d.workspace_id AND peer.partition_id = ''
+                  AND peer.access_status IN ('active','current')
+                  AND (peer.generation_id = r.generation_id OR
+                       (peer.generation_id = '' AND peer.node_type = 'key_memory'))
+                  AND r.relation_type = ANY("#);
+            qb.push_bind(p.relation_types);
+            qb.push(") LIMIT 2)) END AS incident_links");
+        }
+        qb.push(" FROM all_docs d WHERE user_id = ");
         qb.push_bind(user_id);
         if !generation_id.trim().is_empty() {
             qb.push(" AND (generation_id = ");
             qb.push_bind(generation_id);
             qb.push(" OR (generation_id = '' AND node_type = 'key_memory'))");
+        }
+        if let Some(p) = &projection {
+            qb.push(" AND d.workspace_id = ").push_bind(p.workspace_id);
+            qb.push(" AND d.partition_id = '' AND d.status IN ('active','current')");
         }
         qb.push(" AND node_id IN (");
         let mut sep = qb.separated(", ");
@@ -1091,8 +1202,20 @@ impl MemoryRepository for PostgresStore {
             .build()
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| map_sqlx_err("list_documents_by_node_ids", e))?;
-        rows.iter().map(Self::decode_unified_doc_row).collect()
+            .map_err(|e| map_sqlx_err("load_documents", e))?;
+        let mut batch = DocumentBatch::default();
+        for row in &rows {
+            let doc = Self::decode_unified_doc_row(row)?;
+            if projection
+                .as_ref()
+                .is_some_and(|p| p.memory_type == doc.memory_type)
+            {
+                let links: sqlx::types::Json<Vec<MemoryRelation>> = get_col(row, "incident_links")?;
+                batch.links.insert(doc.node_id.clone(), links.0);
+            }
+            batch.documents.push(doc);
+        }
+        Ok(batch)
     }
 
     async fn list_documents_by_conversation(
@@ -2109,6 +2232,8 @@ impl MemoryRepository for PostgresStore {
                 decay_factor = EXCLUDED.decay_factor,
                 activity_at = EXCLUDED.activity_at,
                 time_tier = EXCLUDED.time_tier,
+                embedding_status = 'pending',
+                revision = memory_nodes.revision + 1,
                 updated_at = NOW()
             "#,
         )

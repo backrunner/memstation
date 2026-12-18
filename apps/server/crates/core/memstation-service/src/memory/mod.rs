@@ -17,6 +17,7 @@ pub mod service;
 mod source_turns;
 mod timeline;
 mod user_turns;
+pub(crate) mod visibility;
 
 pub use engine::{DebugSearchResult, MemoryEngine, SearchTimings, SeedAdmissionDiagnostics};
 pub use evidence::{

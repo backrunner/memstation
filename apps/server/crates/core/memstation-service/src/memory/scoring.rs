@@ -79,6 +79,8 @@ pub struct ScoreComponents {
     pub conversation_boost: f64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub source_turn_score: f64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub summary_score: f64,
     pub semantic_score: f64,
     pub importance_weight: f64,
     pub time_decay: f64,
@@ -201,6 +203,7 @@ pub fn score_document_at(
         supersession_boost: supersession,
         conversation_boost: conversation,
         source_turn_score: 0.0,
+        summary_score: 0.0,
         semantic_score,
         importance_weight,
         time_decay: decay,

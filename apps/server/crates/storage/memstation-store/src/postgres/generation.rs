@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use memstation_domain::{
-    DomainError, DomainResult, MemoryGeneration, MessageRole, Mode, Protocol, Provider,
-    UnifiedMessage, decode_stored_tool_result, stored_tool_result_payload,
+    DomainError, DomainResult, MemoryGeneration, Mode, Protocol, Provider,
+    stored_tool_result_payload,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -68,7 +68,7 @@ impl MemoryGenerationRepository for PostgresStore {
             return decode_generation(&row);
         }
 
-        let gen_id = format!("gen:current:{ws}");
+        let gen_id = MemoryGeneration::initial_id(&ws);
         let row = sqlx::query(
             r#"
             INSERT INTO memory_generations (
@@ -246,6 +246,28 @@ impl MemoryGenerationRepository for PostgresStore {
             .await
             .map_err(|e| map_sqlx_err("activate_generation begin", e))?;
 
+        // Match the delivery lock order. The checks and the switch must observe
+        // the same generation and the same finalized windows.
+        let streams:Vec<String>=sqlx::query_scalar(
+            "SELECT id FROM memory_streams WHERE user_id=$1 AND workspace_id=$2 ORDER BY id FOR UPDATE")
+            .bind(user_id).bind(&ws).fetch_all(&mut *tx).await
+            .map_err(|e|map_sqlx_err("lock streams for generation activation",e))?;
+        let row = sqlx::query(
+            "SELECT * FROM memory_generations WHERE user_id=$1 AND workspace_id=$2 AND generation_id=$3 FOR UPDATE")
+            .bind(user_id).bind(&ws).bind(generation_id).fetch_optional(&mut *tx).await
+            .map_err(|e|map_sqlx_err("lock generation for activation",e))?
+            .ok_or_else(||DomainError::NotFound(format!("generation {generation_id} not found")))?;
+        let target = decode_generation(&row)?;
+        if target.is_active {
+            return Ok(target);
+        }
+        if !target.can_activate() {
+            return Err(DomainError::Conflict(
+                "generation is incomplete or has failed sources".into(),
+            ));
+        }
+        super::ingestion::progress::activate(&mut tx, user_id, &ws, generation_id, &streams)
+            .await?;
         sqlx::query(
             "UPDATE memory_generations SET is_active = FALSE, updated_at = NOW() WHERE user_id = $1 AND workspace_id = $2 AND is_active = TRUE AND generation_id <> $3",
         )
@@ -344,6 +366,20 @@ impl MemoryGenerationRepository for PostgresStore {
             .begin()
             .await
             .map_err(|e| map_sqlx_err("put_source_snapshot begin", e))?;
+        let status: Option<String> = sqlx::query_scalar(
+            "SELECT finalize_status FROM conversations
+             WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND ingestion_stream_id IS NOT NULL
+             FOR SHARE",
+        )
+        .bind(&snapshot.conversation_id)
+        .bind(&snapshot.user_id)
+        .bind(&snapshot.workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("check observed snapshot", e))?;
+        if matches!(status.as_deref(), Some("active" | "invalidated")) {
+            return Err(DomainError::MemoryTaskObsolete);
+        }
 
         let row = sqlx::query(
             r#"
@@ -400,12 +436,13 @@ impl MemoryGenerationRepository for PostgresStore {
                 INSERT INTO memory_source_messages (
                     id, snapshot_id, user_id, workspace_id, partition_id, conversation_id,
                     snapshot_version, sequence_num, role, content_blocks, text_content,
-                    tool_calls, tool_result, provider_payload, created_at, updated_at
+                    tool_calls, tool_result, provider_payload, message_source, created_at, updated_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW(), NOW())
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW(), NOW())
                 ON CONFLICT (snapshot_id, sequence_num) DO UPDATE SET
                     text_content = EXCLUDED.text_content,
                     content_blocks = EXCLUDED.content_blocks,
+                    message_source = EXCLUDED.message_source,
                     updated_at = NOW()
                 "#,
             )
@@ -423,6 +460,7 @@ impl MemoryGenerationRepository for PostgresStore {
             .bind(&calls)
             .bind(&result)
             .bind(&payload)
+            .bind(msg.source.as_ref().map(sqlx::types::Json))
             .execute(&mut *tx)
             .await
             .map_err(|e| map_sqlx_err("put_source_snapshot message", e))?;
@@ -452,7 +490,7 @@ impl MemoryGenerationRepository for PostgresStore {
                    mode, finalize_status, content_status, metadata, usage,
                    message_count, message_parts, part_artifacts, created_at, updated_at
             FROM memory_source_snapshots
-            WHERE user_id = $1 AND workspace_id = $2 AND conversation_id = $3
+            WHERE user_id = $1 AND workspace_id = $2 AND conversation_id = $3 AND content_status <> 'source_invalidated'
             ORDER BY snapshot_version DESC
             LIMIT 1
             "#,
@@ -471,38 +509,24 @@ impl MemoryGenerationRepository for PostgresStore {
         let msg_rows = sqlx::query(
             r#"
             SELECT role, content_blocks, COALESCE(text_content, '') AS text_content,
-                   tool_calls, tool_result, provider_payload
+                   tool_calls, tool_result, provider_payload, message_source
             FROM memory_source_messages
-            WHERE snapshot_id = $1
+            WHERE snapshot_id = $1 AND user_id = $2 AND workspace_id = $3 AND conversation_id = $4
             ORDER BY sequence_num ASC
             "#,
         )
         .bind(&snapshot_id)
+        .bind(user_id)
+        .bind(&ws)
+        .bind(conversation_id)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| map_sqlx_err("get_latest_source_snapshot messages", e))?;
 
-        let mut messages = Vec::with_capacity(msg_rows.len());
-        for m in msg_rows {
-            let role_s: String = get_col(&m, "role")?;
-            let blocks: Value = get_col(&m, "content_blocks")?;
-            let calls: Value = get_col(&m, "tool_calls")?;
-            let result: Value = get_col(&m, "tool_result")?;
-            let payload: Value = get_col(&m, "provider_payload")?;
-            let mut tr = Vec::new();
-            if let Some(decoded) = decode_stored_tool_result(&result) {
-                tr.push(decoded);
-            }
-            messages.push(UnifiedMessage {
-                source: None,
-                role: MessageRole::parse(&role_s),
-                text: get_col(&m, "text_content")?,
-                blocks: decode_json(blocks),
-                tool_calls: decode_json(calls),
-                tool_results: tr,
-                metadata: decode_json_map(payload),
-            });
-        }
+        let messages = msg_rows
+            .iter()
+            .map(super::conversation::decode_message)
+            .collect::<DomainResult<Vec<_>>>()?;
 
         let fmt: String = get_col(&r, "request_format")?;
         let prov: String = get_col(&r, "upstream_provider")?;

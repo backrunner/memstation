@@ -74,6 +74,9 @@ impl MemoryTaskAuthority for StoreTaskAuthority {
             {
                 Ok(conv) => {
                     let conv_ws = effective_workspace(&conv.user_id, &conv.workspace_id);
+                    if conv.finalize_status == "invalidated" {
+                        return Err(DomainError::MemoryTaskObsolete);
+                    }
                     if conv.user_id != scope.user_id || conv_ws != scope.workspace_id {
                         return Err(DomainError::AccessDenied);
                     }

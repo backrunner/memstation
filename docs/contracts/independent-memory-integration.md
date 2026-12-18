@@ -4,7 +4,10 @@ MemStation 支持独立事件摄取、异步巩固、授权检索和来源生命
 
 ## 升级与初始化
 
-1. 保留数据库、配置和当前独立删除清单的备份。暂停写入并依次运行版本化迁移；本次新增 `202610250002` 至 `202610250014`，不使用运行时自动建表。旧记录只保留在原 Personal Workspace，不推断群、昵称或人物归属。
+1. 保留数据库、配置和当前独立删除清单的备份。暂停写入和后台处理，按顺序执行[版本化迁移](../../apps/server/migrations/)。不要从群名或昵称推断历史记录的归属。
+   - [消息来源迁移](../../apps/server/migrations/202612180001_message_source.sql)给原文和快照添加可空的来源字段。旧行保留原值，客户端元数据不能作为可信来源回填。
+   - [摄取窗口迁移](../../apps/server/migrations/202612180002_ingestion_windows.sql)保存流绑定、完成进度和跳过状态。历史会话不会自动归入新流。通过事件回执分别核对接受和索引进度。
+   - 要让旧索引采用按窗口隔离的实体标识，请从可信原文[重建索引](../architecture/memory-processing.md#observed-windows)，核对覆盖和版本后再切换。保留上一代用于回滚。
 2. 为 serve、worker、scheduler 配置同一数据库、Redis 和独立删除清单路径。Compose 已为这些角色共享 `deletion-journal` volume；它必须独立于数据库备份的恢复时间点。
 3. 当前阶段只支持当前数据契约，不提供旧部署的自动迁移或兼容读取。新部署使用空数据库执行版本化迁移和 `memstation seed`；备份恢复必须保留原独立删除日志，并运行 `memstation seed --verify-recovery`。删除日志缺失时拒绝恢复就绪，不通过初始化开关绕过。
 4. 启动 serve、worker、scheduler。恢复屏障未通过时数据面和 worker 保持不可用；capabilities 返回 `memory-disabled`，不会用临时内存仓库冒充可持久化服务。

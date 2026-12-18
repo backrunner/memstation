@@ -47,6 +47,9 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
 
+#[path = "worker_integration/observed.rs"]
+mod observed;
+
 /// Deterministic mock LLM returning grounded JSON payloads for summary & analysis batches.
 struct MockMemoryLlm {
     supersede_fact_id: Option<String>,
@@ -816,6 +819,45 @@ async fn memory_generation_rebuild_replays_snapshots_and_activates_generation() 
         .await
         .unwrap();
     assert!(!hits.is_empty());
+
+    // Generated memories, mentions, relations and vectors also have to
+    // coexist with the next materialization of the exact same input.
+    let (another, _) = generations
+        .create_rebuild(CreateRebuildInput {
+            user_id: "u-rebuild".into(),
+            workspace_id: conv.workspace_id.clone(),
+            scope: "workspace".into(),
+            embedding_model: "mock-embed-v3".into(),
+            activate_on_success: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    runtime.drain(50).await.unwrap();
+    let old = store
+        .list_documents_by_conversation(
+            "u-rebuild",
+            &final_gen.generation_id,
+            &conv.conversation_id,
+            true,
+        )
+        .await
+        .unwrap();
+    let new = store
+        .list_documents_by_conversation(
+            "u-rebuild",
+            &another.generation_id,
+            &conv.conversation_id,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(old.len() >= 5);
+    assert_eq!(old.len(), new.len());
+    assert!(
+        new.iter()
+            .all(|b| old.iter().all(|a| a.id != b.id && a.node_id != b.node_id))
+    );
 }
 
 #[tokio::test]

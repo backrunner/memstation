@@ -1,7 +1,70 @@
 //! Shared identities and update rules for external source streams.
+pub(crate) mod progress;
+pub(crate) mod windows;
 use memstation_domain::{DomainError, DomainResult, EventAcceptance, access_id};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+
+pub(crate) fn authorize(
+    observer: crate::Observer<'_>,
+    partition: &str,
+    allowed: &[String],
+    events: &[memstation_domain::SourceEvent],
+) -> DomainResult<()> {
+    // Integration events have no private output audience proof.
+    if observer.user_id.is_empty()
+        || observer.agent_id.is_empty()
+        || !partition.is_empty()
+        || allowed.is_empty()
+        || events.iter().any(|ev| !allowed.contains(&ev.event_type))
+    {
+        return Err(DomainError::AccessDenied);
+    }
+    Ok(())
+}
+
+pub(crate) fn namespace(user: &str, integration: &str) -> String {
+    access_id("ns", &format!("{user}:{integration}"))
+}
+
+/// A display label is never an identity. An external service can only
+/// introduce actors in its own namespace, separate from local agents.
+pub(crate) fn speaker(
+    user: &str,
+    namespace: &str,
+    event: &memstation_domain::SourceEvent,
+) -> DomainResult<Option<crate::ActorRecord>> {
+    let Some(who) = &event.speaker else {
+        return Ok(None);
+    };
+    let kind = match who.kind.as_str() {
+        "human" => "human",
+        "bot" => "agent",
+        "unknown" if who.actor_id.is_empty() && who.external_id.is_empty() => return Ok(None),
+        _ => return Err(DomainError::AccessDenied),
+    };
+    if who.external_id.trim().is_empty() {
+        return Err(DomainError::AccessDenied);
+    }
+    let id = access_id(
+        "external",
+        &serde_json::json!([user, namespace, who.external_id]).to_string(),
+    );
+    if !who.actor_id.is_empty() && who.actor_id != id {
+        return Err(DomainError::AccessDenied);
+    }
+    let now = chrono::Utc::now();
+    Ok(Some(crate::ActorRecord {
+        id,
+        user_id: user.to_owned(),
+        kind: kind.into(),
+        display_name: who.display_name.clone(),
+        status: "active".into(),
+        revision: 1,
+        created_at: now,
+        updated_at: now,
+    }))
+}
 
 pub(crate) fn payload_hash(payload: &impl Serialize) -> DomainResult<String> {
     let raw = serde_json::to_vec(payload)

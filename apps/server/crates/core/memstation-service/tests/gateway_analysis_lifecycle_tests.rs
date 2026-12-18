@@ -471,6 +471,79 @@ async fn gateway_proxy_multi_round_tools_audit_and_finalization() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn canonical_entities_keep_their_workspace_and_observed_provenance() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../tests/eval/testdata/observed_entities.json"
+    ))
+    .unwrap();
+    let cases = fixture["cases"].as_array().unwrap();
+    let responses = cases.iter().map(|c| Ok(json!({
+        "items":[{
+            "key":"cedar", "type":"entity", "title":fixture["quote"],
+            "status":"active", "entity_kind":c["kind"], "canonical_name":fixture["quote"],
+            "content":fixture["statement"], "importance":1.0, "decay_factor":1.0, "confidence":0.9,
+            "quotes":[{"source_id":"msg-1","text":fixture["quote"]}]
+        }]
+    }))).collect();
+    let service = AnalysisService::new(Arc::new(ScriptedLlm::new(responses)), false);
+    let mut identities = Vec::new();
+    for case in cases {
+        let workspace = case["workspace"].as_str().unwrap();
+        let id = case["conversation"].as_str().unwrap();
+        let result = service
+            .analyze_conversation(&AnalysisInput {
+                conversation: ConversationRecord {
+                    workspace_id: workspace.into(),
+                    user_id: "owner".into(),
+                    conversation_id: id.into(),
+                    messages: vec![UnifiedMessage {
+                        role: MessageRole::User,
+                        text: fixture["statement"].as_str().unwrap().into(),
+                        source: case["observed"].as_bool().unwrap().then(|| {
+                            memstation_domain::MessageSource {
+                                message_id: format!("message-{id}"),
+                                speaker_actor_id: "participant".into(),
+                                occurred_at: "2026-02-07T10:00:00Z".into(),
+                            }
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                generation_id: memstation_domain::MemoryGeneration::initial_id(workspace),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.generic_items.len(), 1);
+        let doc = &result.generic_items[0];
+        assert_eq!(doc.conversation_id, id);
+        assert_eq!(doc.workspace_id, workspace);
+        assert_eq!(doc.metadata["canonical_name"], fixture["quote"]);
+        identities.push((doc.id.clone(), doc.node_id.clone()));
+    }
+    for (left, lhs) in cases.iter().enumerate() {
+        for (right, rhs) in cases.iter().enumerate() {
+            let merge = lhs["identity"] == rhs["identity"];
+            assert_eq!(
+                identities[left].0 == identities[right].0,
+                merge,
+                "{} vs {}",
+                lhs["name"],
+                rhs["name"]
+            );
+            assert_eq!(
+                identities[left].1 == identities[right].1,
+                merge,
+                "{} vs {}",
+                lhs["name"],
+                rhs["name"]
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn analysis_service_grounding_correction_supersession_and_kv_prefix_order() {
     let existing_fact = MemoryDocument {
         id: "fact-prev-city".into(),
@@ -712,6 +785,7 @@ async fn ingestion_lifecycle_deletion_journal_memorygen_and_multimodal() {
             kind: "slack".into(),
             external_space_id: "C-1".into(),
             agent_id: "a-1".into(),
+            allowed_event_types: vec!["message.created".into()],
             ..Default::default()
         })
         .await
@@ -944,11 +1018,20 @@ async fn ingestion_lifecycle_deletion_journal_memorygen_and_multimodal() {
         .unwrap();
     assert_eq!(sources.len(), 1);
     assert!(!rebuilt.is_active);
-    let activated = gen_svc
-        .activate_generation("u1", &ws.id, &rebuilt.generation_id)
-        .await
-        .unwrap();
-    assert!(activated.is_active);
+    assert!(matches!(
+        gen_svc
+            .activate_generation("u1", &ws.id, &rebuilt.generation_id)
+            .await,
+        Err(memstation_domain::DomainError::Conflict(_))
+    ));
+    assert_eq!(
+        gen_svc
+            .ensure_active("u1", &ws.id)
+            .await
+            .unwrap()
+            .generation_id,
+        active1.generation_id
+    );
     assert!(
         publisher
             .tasks

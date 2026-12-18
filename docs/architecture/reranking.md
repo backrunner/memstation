@@ -183,7 +183,7 @@ Historical validity, explicit time filters and authorization still run before ra
 Without a configured model, or when inference fails validation, bounded hybrid
 relevance combines dense and BM25 lexical agreement (`primary + (1 - primary) * secondary * 0.50`
 when both channels fire, preserving single-channel scores when only one fires) then takes
-`clamp(max(direct, entity, graph, source_turn_score), 0, 1)` with the same bounded
+`clamp(max(direct, entity, graph, source_turn_score, summary_score), 0, 1)` with the same bounded
 secondary factors. Invalid batches preserve the first-stage scores.
 Components identify `relevance_v1` or `hybrid_v2` according to the signal
 actually used.
@@ -204,6 +204,30 @@ workspace, partition, generation, conversation and positive source revision.
 Superseded records and ambiguous positions are excluded. The calculation
 uses original direct scores for one hop. It performs no additional reads
 and leaves validated model scores, including zero, unchanged.
+
+### Summary support
+
+In a current neighborhood or evidence search, a summary must lead by both
+direct relevance and final score, match at least two query terms and have
+[unambiguous live support](graph-memory.md#summary-support). Only an already
+eligible fact with positive direct relevance can benefit. The check runs
+after the minimum score filter and before the final result limit.
+
+Let `d` be the fact's direct relevance. Let `s` be the smaller of the
+summary's direct relevance and its final score divided by the fact's
+importance, decay and freshness multiplier. For a unique citation, `r`
+is edge weight times confidence. For a unique conversation match, `r`
+is the existing fact companion factor. Only one applies. The component
+`summary_score = d + d × (s − d) × r` is recorded only if it raises relevance.
+The fact stays behind the summary. A validated reranker result takes
+precedence, including a score of zero.
+
+The same-conversation test requires a content term in the question, summary
+and fact. When another current lexical fact hit uses that term, it must share
+an adjacent content term with the proposed fact, or that cue is discarded.
+The auxiliary comparison reads at most 12 KiB across these texts. If they
+exceed the budget, the original order stands. This check establishes topic
+overlap. It cannot establish that two claims are true or describe one event.
 
 ## Candidate selection and evaluation
 

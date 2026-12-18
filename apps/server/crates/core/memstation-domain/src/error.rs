@@ -22,6 +22,8 @@ pub enum DomainError {
     Unauthorized(String),
     #[error("rate limited: {0}")]
     RateLimited(String),
+    #[error("relation traversal timed out")]
+    RelationTimeout,
     #[error("unavailable: {0}")]
     Unavailable(String),
     #[error("internal error: {0}")]

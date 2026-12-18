@@ -230,7 +230,10 @@ impl IdentityRepository for PostgresStore {
             FROM actors a
             LEFT JOIN workspace_members wm
               ON wm.user_id = a.user_id AND wm.workspace_id = $2 AND wm.actor_id = a.id
-            WHERE a.user_id = $1
+            WHERE a.user_id = $1 AND a.status = 'active'
+              AND (wm.status = 'active' OR NOT EXISTS (
+                SELECT 1 FROM actor_identities ai WHERE ai.user_id = a.user_id AND ai.actor_id = a.id
+              ))
             ORDER BY a.id ASC
             "#,
         )
@@ -513,7 +516,7 @@ impl IdentityRepository for PostgresStore {
         if integration.id.is_empty() {
             integration.id = Uuid::new_v4().to_string();
         }
-        let namespace_id = access_id("ns", &format!("{}:{}", integration.user_id, integration.id));
+        let namespace_id = crate::ingestion::namespace(&integration.user_id, &integration.id);
         let allowed =
             serde_json::to_value(&integration.allowed_event_types).unwrap_or_else(|_| json!([]));
 

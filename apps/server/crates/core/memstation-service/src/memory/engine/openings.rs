@@ -127,7 +127,12 @@ impl MemoryEngine {
         }
         let ids: Vec<_> = anchors
             .iter()
-            .map(|a| format!("node:segment:{}", segment_id(a.source.conversation, 0)))
+            .map(|a| {
+                format!(
+                    "node:segment:{}",
+                    segment_id(generation, a.source.conversation, 0)
+                )
+            })
             .collect();
         let mut docs = self
             .repo
@@ -173,7 +178,7 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     fn fragment(source: &str, seq: i32) -> MemoryDocument {
-        let id = segment_id(source, seq);
+        let id = segment_id("current", source, seq);
         let text = format!("user: past visit {seq}");
         let mut doc = MemoryDocument {
             node_id: format!("node:segment:{id}"),
@@ -215,7 +220,7 @@ mod tests {
             ..Default::default()
         };
         let mut overlap = fragment("a", 5);
-        overlap.id = segment_id("a", 6);
+        overlap.id = segment_id("current", "a", 6);
         overlap.node_id = format!("node:segment:{}", overlap.id);
         overlap.metadata.insert("segment_index".into(), json!(6));
         let mut docs = [

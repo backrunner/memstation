@@ -669,6 +669,9 @@ async fn processing_service_in_process_extraction_and_hybrid_promotion() {
 //    live revalidation, watermarks, key-memory cache, and inject()
 // ---------------------------------------------------------------------------
 
+#[path = "scoring_rerank_memory_tests/summary.rs"]
+mod summary;
+
 struct StaticTestEmbedder;
 
 #[async_trait]
@@ -688,11 +691,80 @@ impl Embedder for StaticTestEmbedder {
 }
 
 #[tokio::test]
+async fn graph_evidence_keeps_direct_hits_independent_of_the_entity_deadline() {
+    struct PendingEntities;
+
+    #[async_trait]
+    impl QueryEntityExtractor for PendingEntities {
+        async fn extract_query_entities(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> DomainResult<memstation_service::QueryEntities> {
+            std::future::pending().await
+        }
+    }
+
+    let store = Arc::new(InMemoryStore::new());
+    let input = SearchInput {
+        user_id: "observer".into(),
+        workspace_id: personal_workspace_id("observer"),
+        generation_id: "field".into(),
+        ..Default::default()
+    };
+    store
+        .store_document(MemoryDocument {
+            id: "north".into(),
+            node_id: "north".into(),
+            workspace_id: input.workspace_id.clone(),
+            user_id: input.user_id.clone(),
+            generation_id: input.generation_id.clone(),
+            memory_type: MemoryType::Fact,
+            content: "Reported azimuth".into(),
+            metadata: [
+                ("graph_timeout".into(), json!(true)),
+                ("recall_path".into(), json!("stale")),
+            ]
+            .into(),
+            importance: 1.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let engine = MemoryEngine::new(store.clone(), None, None)
+        .with_entity_extractor(Arc::new(PendingEntities), Duration::from_millis(3));
+    let service = MemoryService::new(Arc::new(engine), store);
+    let listing = service.search(input.clone()).await.unwrap();
+    let hit = service
+        .search(SearchInput {
+            query: "azimuth".into(),
+            ..input
+        })
+        .await
+        .unwrap();
+    for response in [&listing, &hit] {
+        assert_eq!(response.memories.len(), 1);
+        let doc = &response.memories[0];
+        assert_eq!(doc.id, "north");
+        assert!(!doc.metadata.contains_key("graph_timeout"));
+        assert!(!doc.metadata.contains_key("recall_path"));
+    }
+    let diagnostics = hit.entity_recall.unwrap();
+    assert_eq!(diagnostics.status, "timed_out");
+    assert_eq!(diagnostics.matched_nodes, 0);
+    let trace = hit.recall_trace.unwrap();
+    assert!(trace.degraded);
+    assert_eq!(trace.failure_code, "entity_recall_timed_out");
+}
+
+#[tokio::test]
 async fn graph_evidence_preserves_the_stronger_signal_when_a_neighbor_is_also_a_seed() {
     #[derive(serde::Deserialize)]
     struct Case {
         visible_weight: f64,
         expected_contribution: f64,
+        stale_neighbor: String,
         direct_scores: Vec<f32>,
     }
     let case: Case = serde_json::from_str(include_str!(
@@ -725,6 +797,11 @@ async fn graph_evidence_preserves_the_stronger_signal_when_a_neighbor_is_also_a_
                 generation_id: input.generation_id.clone(),
                 memory_type: MemoryType::Fact,
                 content: format!("Report from {id}"),
+                metadata: [("graph_timeout".into(), json!(true))].into(),
+                related: vec![memstation_domain::RelatedMemory {
+                    node_id: case.stale_neighbor.clone(),
+                    ..Default::default()
+                }],
                 importance: 1.0,
                 decay_factor: 1.0,
                 ..Default::default()
@@ -782,6 +859,26 @@ async fn graph_evidence_preserves_the_stronger_signal_when_a_neighbor_is_also_a_
             .search_with_variant(input.clone(), SearchVariant::Full)
             .await
             .unwrap();
+        for response in [&control, &full] {
+            assert!(!response.result.memories.is_empty());
+            for doc in &response.result.memories {
+                assert!(!doc.metadata.contains_key("graph_timeout"));
+                assert!(doc.related.iter().all(|r| r.node_id != case.stale_neighbor));
+            }
+        }
+        assert!(
+            control
+                .result
+                .memories
+                .iter()
+                .all(|doc| doc.related.is_empty())
+        );
+        assert!(
+            full.result
+                .memories
+                .iter()
+                .any(|doc| doc.id == "north" && doc.related.iter().any(|r| r.node_id == "south"))
+        );
         let c = &full.components["south"];
         let expected = case.expected_contribution.max(direct);
         assert!(
@@ -857,7 +954,15 @@ async fn graph_evidence_rechecks_the_whole_path_after_reranking() {
             assert_eq!(ids, HashSet::from(["seed", "bridge", "leaf", "stable"]));
             let mut seed = self.seed.clone();
             seed.partition_id = "restricted".into();
-            self.store.store_document(seed).await?;
+            assert!(matches!(
+                self.store.store_document(seed).await,
+                Err(DomainError::AccessConflict)
+            ));
+            // An ordinary write cannot move a node to another partition.
+            // Retire the seed without removing any edge during reranking.
+            let mut invalidated = self.seed.clone();
+            invalidated.status = "source_invalidated".into();
+            self.store.store_document(invalidated).await?;
             Ok(input
                 .documents
                 .iter()

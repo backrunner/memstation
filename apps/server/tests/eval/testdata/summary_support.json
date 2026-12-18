@@ -1,0 +1,41 @@
+{
+  "query": "winter orchard irrigation",
+  "anchor": "Review winter orchard irrigation and drainage options",
+  "detail": "Valve B opens at dawn",
+  "overlap": "Orchard valve B opens at dawn",
+  "competitor": "A different field needs new piping",
+  "detail_similarity": 0.68,
+  "competitor_similarity": 0.78,
+  "expected_head": ["overview", "valve"],
+  "cases": [
+    { "name": "citation", "link": "derived_from", "support": "derived_from" },
+    { "name": "shared", "same": true, "expand": true, "overlap": true, "support": "conversation" },
+    { "name": "both", "same": true, "expand": true, "overlap": true, "link": "derived_from", "support": "derived_from" },
+    { "name": "off", "same": true, "overlap": true },
+    { "name": "elsewhere", "expand": true, "overlap": true },
+    { "name": "incidental", "same": true, "expand": true },
+    { "name": "multiple", "same": true, "expand": true, "overlap": true, "second": true },
+    { "name": "several links", "link": "derived_from", "second": true },
+    { "name": "unconfirmed", "link": "derived_from", "rejected": true },
+    { "name": "reverse", "link": "derived_from", "reverse": true },
+    { "name": "reverse with overlap", "link": "derived_from", "reverse": true, "same": true, "expand": true, "overlap": true },
+    { "name": "shared word in another subject", "same": true, "expand": true, "overlap": true, "other": "Orchard trees were pruned" },
+    { "name": "contested detail on the same subject", "same": true, "expand": true, "overlap": true, "other": "Both orchard valves closed at noon", "support": "conversation" },
+    { "name": "rejected edge with overlap", "link": "derived_from", "rejected": true, "same": true, "expand": true, "overlap": true },
+    { "name": "contradiction", "link": "contradicts" },
+    { "name": "mention", "link": "mentions_entity" },
+    { "name": "expired", "link": "derived_from", "expired": true },
+    { "name": "ambiguous", "link": "derived_from", "tie": true },
+    { "name": "override", "link": "derived_from", "ranked": true }
+  ],
+  "limits": [
+    { "name": "retired summary", "link": "derived_from", "retired": true },
+    { "name": "oversized conversation", "same": true, "expand": true, "overlap": true, "padding": 16384 },
+    { "name": "overlap with a contradiction", "link": "contradicts", "same": true, "expand": true, "overlap": true },
+    { "name": "outgoing supersession", "link": "supersedes", "same": true, "expand": true, "overlap": true },
+    { "name": "conflicting citation", "link": "derived_from", "conflict": true },
+    { "name": "extra citation below graph minimum", "link": "derived_from", "weak": "derived_from" },
+    { "name": "conflict below graph minimum", "link": "derived_from", "weak": "contradicts" },
+    { "name": "only citation below graph minimum", "same": true, "expand": true, "overlap": true, "weak": "derived_from" }
+  ]
+}

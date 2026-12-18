@@ -41,10 +41,7 @@ impl MemoryControlService {
             return Err(DomainError::AccessDenied);
         }
         let limit = if limit == 0 || limit > 100 { 50 } else { limit };
-        let ws = access.effective_workspace();
-        self.lifecycle
-            .control_overview(&access.user_id, &ws, limit)
-            .await
+        self.lifecycle.control_overview(access, limit).await
     }
 
     pub async fn replay_job(&self, access: &AccessContext, job_id: &str) -> DomainResult<()> {

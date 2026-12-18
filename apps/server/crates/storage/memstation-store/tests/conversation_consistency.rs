@@ -1,7 +1,7 @@
 use chrono::{Duration, Utc};
 use memstation_domain::{
-    Agent, ConversationRecord, DomainError, MessageRole, OutboxEvent, UnifiedMessage,
-    UnifiedResponse, UsageRecord, UserRecord, personal_workspace_id,
+    Agent, ConversationRecord, DomainError, MessageRole, MessageSource, OutboxEvent,
+    UnifiedMessage, UnifiedResponse, UsageRecord, UserRecord, personal_workspace_id,
 };
 use memstation_domain::{CandidateInput, MemoryDocument, MemoryType, SourceRef};
 use memstation_domain::{IngestBatch, Integration, SourceEvent, SourcePart};
@@ -9,10 +9,13 @@ use memstation_store::{
     ConversationFinalizeInput, ConversationRepository, IdentityRepository, InMemoryStore,
     OutboxRepository, PostgresStore, UserRepository, default_migrations_dir, run_migrations,
 };
-use memstation_store::{IngestionRepository, LifecycleRepository, MemoryRepository};
+use memstation_store::{
+    IngestionRepository, LifecycleRepository, MemoryGenerationRepository, MemoryRepository,
+    MemorySourceSnapshot, PgVectorStore, VectorSearchInput, VectorStore, VectorUpsert,
+};
 
 async fn check_exchange(
-    store: &(impl ConversationRepository + OutboxRepository),
+    store: &(impl ConversationRepository + OutboxRepository + MemoryGenerationRepository),
     uid: &str,
     agent: &str,
 ) {
@@ -40,7 +43,22 @@ async fn check_exchange(
         ..Default::default()
     };
 
+    // Typed provenance must survive both insert and update. Arbitrary provider
+    // metadata with a similar name is never a substitute for it.
+    let origin = MessageSource {
+        message_id: "opaque-message".into(),
+        speaker_actor_id: "opaque-speaker".into(),
+        occurred_at: "2026-11-30T23:58:02.123+08:00".into(),
+    };
+    conv.messages.push(UnifiedMessage {
+        role: MessageRole::Assistant,
+        text: "reply".into(),
+        metadata: [("source".into(), serde_json::json!({"message_id":"forged"}))].into(),
+        ..Default::default()
+    });
     for revision in 0..=1 {
+        conv.messages[0].source = (revision == 0).then(|| origin.clone());
+        conv.messages[1].source = (revision == 1).then(|| origin.clone());
         conv.expected_revision = Some(revision);
         let (a, b) = tokio::join!(
             store.persist_exchange(conv.clone()),
@@ -54,6 +72,27 @@ async fn check_exchange(
             ),
             "{a:?} {b:?}"
         );
+        let loaded = store.get_conversation(uid, &id).await.unwrap();
+        store
+            .put_source_snapshot(MemorySourceSnapshot {
+                user_id: uid.into(),
+                workspace_id: ws.clone(),
+                conversation_id: id.clone(),
+                snapshot_version: loaded.revision as i32,
+                messages: conv.messages.clone(),
+                message_count: conv.messages.len() as i32,
+                content_status: "active".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let retained = store
+            .get_latest_source_snapshot(uid, &ws, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.messages, conv.messages);
+        assert_eq!(loaded.messages, conv.messages);
     }
     let stored = store.get_conversation(uid, &id).await.unwrap();
     assert_eq!(stored.revision, 2);
@@ -198,14 +237,136 @@ async fn postgres_exchange_consistency() {
         store.get_conversation(&uid, &failed_id).await,
         Err(DomainError::ConversationNotFound)
     ));
-    check_sources(&store, &uid).await;
+    let retired = check_sources(&store, &uid).await;
+    let vectors = PgVectorStore::new(store.pool().clone());
+    let vector_for = |doc: &MemoryDocument| VectorUpsert {
+        user_id: uid.clone(),
+        workspace_id: doc.workspace_id.clone(),
+        partition_id: doc.partition_id.clone(),
+        generation_id: doc.generation_id.clone(),
+        node_id: doc.node_id.clone(),
+        node_type: doc.memory_type.clone(),
+        node_revision: doc.revision,
+        vector: vec![1.0, 0.0, 0.0],
+        ..Default::default()
+    };
+    // An edit outside the excerpt has retired its entire observed window.
+    // A runner may have already finished embedding the old content.
+    let late = vectors.upsert_embedding(vector_for(&retired)).await;
+    assert!(
+        matches!(late, Err(DomainError::MemoryTaskObsolete)),
+        "{late:?}"
+    );
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM memory_embeddings WHERE node_id = $1")
+            .bind(&retired.node_id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+
+    let mut active = MemoryDocument {
+        user_id: uid.clone(),
+        workspace_id: retired.workspace_id,
+        generation_id: retired.generation_id,
+        id: format!("rev-doc-{uid}"),
+        node_id: format!("rev-node-{uid}"),
+        memory_type: MemoryType::Impression,
+        content: "Earlier version".into(),
+        revision: 1,
+        ..Default::default()
+    };
+    store.store_document(active.clone()).await.unwrap();
+    let original = vector_for(&active);
+    vectors.upsert_embedding(original.clone()).await.unwrap();
+    let search = || {
+        vectors.search_similar(VectorSearchInput {
+            user_id: uid.clone(),
+            workspace_id: active.workspace_id.clone(),
+            generation_id: active.generation_id.clone(),
+            query_vector: original.vector.clone(),
+            top_k: 4,
+            ..Default::default()
+        })
+    };
+    assert_eq!(search().await.unwrap().len(), 1);
+    active.content = "Updated version".into();
+    store.store_document(active.clone()).await.unwrap();
+    assert!(
+        search().await.unwrap().is_empty(),
+        "the old embedding must stop matching as soon as the text changes"
+    );
+    for stale in [
+        original.clone(),
+        VectorUpsert {
+            node_revision: 2,
+            partition_id: "other".into(),
+            ..original.clone()
+        },
+        VectorUpsert {
+            node_revision: 2,
+            generation_id: "other".into(),
+            ..original.clone()
+        },
+    ] {
+        assert!(matches!(
+            vectors.upsert_embedding(stale).await,
+            Err(DomainError::MemoryTaskObsolete)
+        ));
+    }
+    assert!(search().await.unwrap().is_empty());
+    let fresh = VectorUpsert {
+        node_revision: 2,
+        vector: vec![0.0, 1.0, 0.0],
+        ..original.clone()
+    };
+    vectors.upsert_embedding(fresh).await.unwrap();
+    assert!(matches!(
+        vectors.upsert_embedding(original.clone()).await,
+        Err(DomainError::MemoryTaskObsolete)
+    ));
+    assert!(search().await.unwrap()[0].score.abs() < 1e-6);
 }
 
 async fn check_sources(
-    store: &(impl IdentityRepository + IngestionRepository + MemoryRepository + LifecycleRepository),
+    store: &(
+         impl IdentityRepository
+         + IngestionRepository
+         + MemoryRepository
+         + LifecycleRepository
+         + ConversationRepository
+         + OutboxRepository
+     ),
     uid: &str,
-) {
+) -> MemoryDocument {
     let ws = personal_workspace_id(uid);
+    store
+        .ensure_personal_workspace(uid, "Reporter")
+        .await
+        .unwrap();
+    let granted = store
+        .create_agent(
+            Agent {
+                user_id: uid.to_owned(),
+                name: "Observer".into(),
+                ..Default::default()
+            },
+            vec!["events.write".into()],
+        )
+        .await
+        .unwrap();
+    let view = memstation_domain::AccessContext {
+        user_id: uid.into(),
+        workspace_id: ws.clone(),
+        agent_id: granted.agent.id.clone(),
+        capabilities: vec![memstation_domain::CAPABILITY_SOURCES_READ.into()],
+        ..Default::default()
+    };
+    let scope = memstation_store::Observer {
+        user_id: uid,
+        agent_id: &granted.agent.id,
+        window_bytes: 8192,
+    };
     let integration = store
         .create_integration(Integration {
             user_id: uid.into(),
@@ -213,6 +374,10 @@ async fn check_sources(
             name: "Test".into(),
             kind: "chat".into(),
             external_space_id: "room".into(),
+            agent_id: granted.agent.id.clone(),
+            allowed_event_types: ["message.created", "message.edited", "message.deleted"]
+                .map(String::from)
+                .into(),
             ..Default::default()
         })
         .await
@@ -250,8 +415,8 @@ async fn check_sources(
     };
     let create = event("create", "m", 1, "initial");
     let (a, b) = tokio::join!(
-        store.ingest_batch(uid, "observer-a", batch(vec![create.clone()])),
-        store.ingest_batch(uid, "observer-b", batch(vec![create.clone()])),
+        store.ingest_batch(scope, "observer-a", batch(vec![create.clone()])),
+        store.ingest_batch(scope, "observer-b", batch(vec![create.clone()])),
     );
     let (a, b) = (a.unwrap(), b.unwrap());
     assert_eq!(a.accepted_sequence, 1);
@@ -259,28 +424,53 @@ async fn check_sources(
     assert_ne!(a.events[0].status, b.events[0].status);
     assert_eq!(a.events[0].message_id, b.events[0].message_id);
     let source_id = &a.events[0].message_id;
+    let seen = store
+        .get_conversation(uid, &a.events[0].conversation_id)
+        .await
+        .unwrap();
+    assert_eq!(seen.messages.len(), 1);
+    assert_eq!(
+        seen.messages[0].source.as_ref().unwrap().message_id,
+        *source_id
+    );
+    assert_eq!(seen.messages[0].text, "initial");
+    assert!(matches!(
+        store
+            .ingest_batch(
+                memstation_store::Observer {
+                    agent_id: "ungranted",
+                    ..scope
+                },
+                "denied",
+                batch(vec![create.clone()])
+            )
+            .await,
+        Err(DomainError::AccessDenied)
+    ));
     let mut other = batch(vec![create]);
     other.partition_id = "different".into();
     assert!(matches!(
-        store.ingest_batch(uid, "other", other).await,
-        Err(DomainError::Conflict(_))
+        store.ingest_batch(scope, "other", other).await,
+        Err(DomainError::AccessDenied)
     ));
     let conflict = batch(vec![
         event("new", "n", 1, "rollback"),
         event("create", "m", 1, "changed"),
     ]);
     assert!(matches!(
-        store.ingest_batch(uid, "conflict", conflict).await,
+        store.ingest_batch(scope, "conflict", conflict).await,
         Err(DomainError::Conflict(_))
     ));
     assert_eq!(
-        store
-            .list_source_records(uid, &ws, 100)
-            .await
-            .unwrap()
-            .len(),
+        store.list_source_records(&view, 100).await.unwrap().len(),
         1
     );
+    let after = store
+        .get_conversation(uid, &seen.conversation_id)
+        .await
+        .unwrap();
+    assert_eq!(after.messages, seen.messages);
+    assert_eq!(after.revision, seen.revision);
     let linked = |revision| MemoryDocument {
         id: format!("derived-{uid}-{revision}"),
         node_id: format!("node-derived-{uid}-{revision}"),
@@ -296,6 +486,37 @@ async fn check_sources(
         }],
         ..Default::default()
     };
+    let finalize = ConversationFinalizeInput {
+        user_id: uid.to_owned(),
+        workspace_id: ws.clone(),
+        conversation_id: seen.conversation_id.clone(),
+        expected_revision: Some(seen.revision),
+        finalize_status: "ended".into(),
+        reason: "explicit".into(),
+        ..Default::default()
+    };
+    assert!(
+        store
+            .request_finalization(finalize.clone(), finalize.event())
+            .await
+            .unwrap()
+    );
+    let generated = MemoryDocument {
+        conversation_id: seen.conversation_id.clone(),
+        id: format!("automatic-{uid}"),
+        node_id: format!("node-automatic-{uid}"),
+        source_refs: vec![],
+        ..linked(1)
+    };
+    store.store_document(generated.clone()).await.unwrap();
+    assert_eq!(
+        store
+            .get_document(uid, &generated.id, MemoryType::Fact)
+            .await
+            .unwrap()
+            .source_refs,
+        linked(1).source_refs
+    );
     store.store_document(linked(1)).await.unwrap();
     store
         .get_document(uid, &linked(1).id, MemoryType::Fact)
@@ -307,32 +528,22 @@ async fn check_sources(
     ]);
     assert_eq!(
         store
-            .ingest_batch(uid, "edits", edit)
+            .ingest_batch(scope, "edits", edit)
             .await
             .unwrap()
             .accepted_sequence,
         3
     );
-    store
-        .advance_stream_indexed(uid, &ws, &a.stream_id, 3, "current")
-        .await
-        .unwrap();
-    store
-        .advance_stream_indexed(uid, &ws, &a.stream_id, 2, "stale")
-        .await
-        .unwrap();
-    assert!(
-        store
-            .advance_stream_indexed(uid, &ws, &a.stream_id, 4, "future")
-            .await
-            .is_err()
-    );
     let marks = store.list_stream_watermarks(uid, &ws).await.unwrap();
     assert_eq!(marks.len(), 1);
-    assert_eq!(marks[0].generation_id, "current");
-    assert_eq!(marks[0].indexed, 3);
+    assert_eq!(marks[0].accepted, 3);
+    assert_eq!(
+        marks[0].indexed, 0,
+        "edits and accepted-but-stale versions cannot skip pending work"
+    );
+    assert!(marks[0].generation_id.is_empty());
     let current = store
-        .get_source_record(uid, &ws, source_id)
+        .get_source_record(&view, source_id)
         .await
         .unwrap()
         .unwrap();
@@ -348,12 +559,25 @@ async fn check_sources(
         store.store_document(linked(1)).await,
         Err(DomainError::AccessConflict)
     ));
+    assert!(
+        store
+            .get_document(uid, &generated.id, MemoryType::Fact)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        store.store_document(generated).await,
+        Err(DomainError::AccessConflict)
+    ));
     store.store_document(linked(3)).await.unwrap();
     let deletion = batch(vec![
         event("del", "m", 4, ""),
         event("del2", "missing", 2, ""),
     ]);
-    store.ingest_batch(uid, "deletion", deletion).await.unwrap();
+    store
+        .ingest_batch(scope, "deletion", deletion)
+        .await
+        .unwrap();
     assert!(matches!(
         store
             .get_document(uid, &linked(3).id, MemoryType::Fact)
@@ -380,24 +604,24 @@ async fn check_sources(
         event("late", "missing", 1, "late"),
         event("later", "m", 5, "late edit"),
     ]);
-    store.ingest_batch(uid, "late", late).await.unwrap();
+    store.ingest_batch(scope, "late", late).await.unwrap();
     assert!(
         store
-            .get_source_record(uid, &ws, source_id)
+            .get_source_record(&view, source_id)
             .await
             .unwrap()
             .is_none()
     );
     assert!(
         store
-            .list_source_records(uid, &ws, 100)
+            .list_source_records(&view, 100)
             .await
             .unwrap()
             .is_empty()
     );
     let live = store
         .ingest_batch(
-            uid,
+            scope,
             "retractable",
             batch(vec![event("fresh", "fresh", 1, "fresh")]),
         )
@@ -423,13 +647,198 @@ async fn check_sources(
         })
         .await
         .unwrap();
-    assert!(
+    assert!(store.get_source_record(&view, id).await.unwrap().is_none());
+    assert!(matches!(
         store
-            .get_source_record(uid, &ws, id)
+            .get_conversation(uid, &live.events[0].conversation_id)
+            .await,
+        Err(DomainError::ConversationNotFound)
+    ));
+
+    // Explicit API-budget pressure is measured with the real serialized
+    // message including the structured source. Each of these fits alone.
+    let bounded = memstation_store::Observer {
+        window_bytes: 520,
+        ..scope
+    };
+    let mut two = batch(vec![
+        event("limit-a", "limit-a", 1, &"x".repeat(190)),
+        event("limit-b", "limit-b", 1, &"y".repeat(190)),
+    ]);
+    two.thread_id = "byte-limit".into();
+    let split = store
+        .ingest_batch(bounded, "limit", two.clone())
+        .await
+        .unwrap();
+    let first = &split.events[0].conversation_id;
+    let second = &split.events[1].conversation_id;
+    assert_ne!(first, second);
+    assert_eq!(
+        store
+            .get_conversation(uid, first)
             .await
             .unwrap()
-            .is_none()
+            .finalize_status,
+        "ended"
     );
+    let active = store.get_conversation(uid, second).await.unwrap();
+    assert_eq!(active.finalize_status, "active");
+    let deadlines = store
+        .list_timed_out_conversations(Utc::now() + Duration::seconds(10), 100)
+        .await
+        .unwrap();
+    assert!(
+        !deadlines.iter().any(|c| c.conversation_id == *second),
+        "event windows have a separate five minute deadline"
+    );
+    assert!(matches!(
+        store.persist_exchange(active.clone()).await,
+        Err(DomainError::AccessConflict)
+    ));
+    assert_eq!(
+        store
+            .ingest_batch(bounded, "limit", two.clone())
+            .await
+            .unwrap()
+            .events,
+        split.events
+    );
+    two.events = vec![
+        event("extra", "extra", 1, "extra"),
+        event("long", "long", 1, &"z".repeat(600)),
+    ];
+    assert!(matches!(
+        store.ingest_batch(bounded, "overflow", two).await,
+        Err(DomainError::Validation(_))
+    ));
+    assert_eq!(
+        store.get_conversation(uid, second).await.unwrap().messages,
+        active.messages
+    );
+    assert_eq!(
+        store
+            .pending(Utc::now() + Duration::seconds(1), 1000)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|out| &out.aggregate_id == first)
+            .count(),
+        1
+    );
+    let mut hundred = batch(
+        (0..100)
+            .map(|index| {
+                let name = format!("count-{index}");
+                event(&name, &name, 1, "source")
+            })
+            .collect(),
+    );
+    hundred.thread_id = "count-limit".into();
+    let counted = store
+        .ingest_batch(
+            memstation_store::Observer {
+                window_bytes: 100000,
+                ..scope
+            },
+            "count",
+            hundred,
+        )
+        .await
+        .unwrap();
+    let window = &counted.events[0].conversation_id;
+    assert!(counted.events.iter().all(|e| &e.conversation_id == window));
+    let closed = store.get_conversation(uid, window).await.unwrap();
+    assert_eq!(closed.messages.len(), 100);
+    let segment_id = format!("part-{uid}");
+    let part = memstation_domain::ConversationSegment {
+        id: segment_id.clone(),
+        user_id: uid.into(),
+        conversation_id: window.clone(),
+        generation_id: "gen".into(),
+        segment_index: 1,
+        start_sequence: 8,
+        end_sequence: 11,
+        message_count: 4,
+        content: "user: source\nuser: source\nuser: source\nuser: source".into(),
+        ..Default::default()
+    };
+    store
+        .replace_segments(uid, window, "gen", vec![part.clone()])
+        .await
+        .unwrap();
+    let doc = MemoryDocument {
+        id: segment_id,
+        node_id: format!("part-node-{uid}"),
+        generation_id: "gen".into(),
+        user_id: uid.into(),
+        workspace_id: ws.clone(),
+        conversation_id: window.clone(),
+        memory_type: MemoryType::Segment,
+        content: part.content.clone(),
+        ..Default::default()
+    };
+    store.store_document(doc.clone()).await.unwrap();
+    let saved = store
+        .get_document_in_generation(uid, "gen", &doc.id, MemoryType::Segment)
+        .await
+        .unwrap();
+    assert_eq!(
+        saved
+            .source_refs
+            .iter()
+            .map(|r| r.message_id.as_str())
+            .collect::<Vec<_>>(),
+        counted.events[7..11]
+            .iter()
+            .map(|e| e.message_id.as_str())
+            .collect::<Vec<_>>()
+    );
+    let mut mismatched = doc.clone();
+    mismatched.content.push_str(" altered");
+    assert!(store.store_document(mismatched).await.is_err());
+    let mut forged = doc.clone();
+    forged.source_refs = vec![saved.source_refs[0].clone()];
+    assert!(store.store_document(forged).await.is_err());
+    let mut replacement = batch(vec![event(
+        "change-away",
+        "count-37",
+        2,
+        "edit outside excerpt",
+    )]);
+    replacement.thread_id = "count-limit".into();
+    store
+        .ingest_batch(
+            memstation_store::Observer {
+                window_bytes: 100000,
+                ..scope
+            },
+            "outside",
+            replacement,
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .get_document_in_generation(uid, "gen", &doc.id, MemoryType::Segment)
+            .await
+            .is_err()
+    );
+    let mut detached = doc.clone();
+    detached.conversation_id.clear();
+    assert!(store.store_document(detached).await.is_err());
+    assert!(store.store_document(doc).await.is_err());
+    assert_eq!(closed.finalize_status, "ended");
+    assert_eq!(
+        store
+            .pending(Utc::now() + Duration::seconds(1), 1000)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|out| &out.aggregate_id == window)
+            .count(),
+        1
+    );
+    saved
 }
 
 async fn check_decision(

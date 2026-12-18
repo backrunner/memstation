@@ -14,10 +14,11 @@ use memstation_domain::{
 
 use crate::models::{
     APIKeyRecord, ActorRecord, BlobObject, ConversationFinalizeInput, ConversationStateUpdate,
-    DeletionEntry, DeletionIntent, EmbeddingIndexProfile, EntityNameMatch, KeyMemoryQuery,
-    LexicalSearchInput, MemoryGenerationCarry, MemoryGenerationSource, MemoryKeywordRecord,
-    MemorySourceSnapshot, MemoryTombstone, ProviderCredentialRecord, SystemSettingRecord,
-    TokenUsageRecord, VectorSearchInput, VectorSearchResult, VectorUpsert,
+    DeletionEntry, DeletionIntent, DocumentBatch, EmbeddingIndexProfile, EntityNameMatch,
+    KeyMemoryQuery, LexicalSearchInput, LinkProjection, MemoryGenerationCarry,
+    MemoryGenerationSource, MemoryKeywordRecord, MemorySourceSnapshot, MemoryTombstone,
+    ProviderCredentialRecord, SystemSettingRecord, TokenUsageRecord, VectorSearchInput,
+    VectorSearchResult, VectorUpsert,
 };
 
 #[async_trait]
@@ -80,7 +81,22 @@ pub trait MemoryRepository: Send + Sync {
         user_id: &str,
         generation_id: &str,
         node_ids: &[String],
-    ) -> DomainResult<Vec<MemoryDocument>>;
+    ) -> DomainResult<Vec<MemoryDocument>> {
+        Ok(self
+            .load_documents(user_id, generation_id, node_ids, None)
+            .await?
+            .documents)
+    }
+
+    /// With a link projection the entire read is workspace scoped. Only
+    /// the indicated document type requests incident relation identities.
+    async fn load_documents(
+        &self,
+        user_id: &str,
+        generation_id: &str,
+        node_ids: &[String],
+        projection: Option<LinkProjection<'_>>,
+    ) -> DomainResult<DocumentBatch>;
 
     async fn list_documents_by_conversation(
         &self,
@@ -192,6 +208,8 @@ pub trait MemoryRepository: Send + Sync {
         depth: usize,
     ) -> DomainResult<Vec<MemoryRelation>>;
 
+    /// Return a complete traversal or `DomainError::RelationTimeout` when the
+    /// graph budget expires. Permission and storage errors remain distinct.
     async fn recall_relations(&self, query: RelationQuery) -> DomainResult<Vec<MemoryRelation>>;
 
     async fn replace_evidences(
@@ -246,11 +264,21 @@ pub trait ConversationRepository: Send + Sync {
         limit: usize,
     ) -> DomainResult<Vec<ConversationListItem>>;
 
+    /// Keyset page over closed, current conversations. Excludes live windows
+    /// and superseded sources. Never apply the UI's recent-history limit.
+    async fn rebuild_conversation_page(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        after: &str,
+        limit: usize,
+    ) -> DomainResult<Vec<String>>;
+
     async fn list_timed_out_conversations(
         &self,
         before: DateTime<Utc>,
         limit: usize,
-    ) -> DomainResult<Vec<ConversationRecord>>;
+    ) -> DomainResult<Vec<ConversationFinalizeInput>>;
 
     async fn replace_segments(
         &self,
@@ -392,44 +420,49 @@ pub trait OutboxRepository: Send + Sync {
 
 #[async_trait]
 pub trait IngestionRepository: Send + Sync {
+    async fn record_step(&self, step: crate::IngestionStep<'_>) -> DomainResult<()>;
+
     async fn ingest_batch(
         &self,
-        user_id: &str,
+        observer: crate::Observer<'_>,
         idempotency_key: &str,
         batch: IngestBatch,
     ) -> DomainResult<IngestionReceipt>;
 
     async fn get_receipt(
         &self,
-        user_id: &str,
-        workspace_id: &str,
+        access: &memstation_domain::AccessContext,
         receipt_id: &str,
     ) -> DomainResult<Option<IngestionReceipt>>;
 
     async fn list_receipts(
         &self,
-        user_id: &str,
-        workspace_id: &str,
+        access: &memstation_domain::AccessContext,
         limit: usize,
     ) -> DomainResult<Vec<IngestionReceipt>>;
 
     async fn open_or_get_window(
         &self,
-        user_id: &str,
+        observer: crate::Observer<'_>,
         input: WindowInput,
+    ) -> DomainResult<ConversationWindow>;
+
+    async fn observed_window(
+        &self,
+        observer: crate::Observer<'_>,
+        workspace_id: &str,
+        window_id: &str,
     ) -> DomainResult<ConversationWindow>;
 
     async fn get_source_record(
         &self,
-        user_id: &str,
-        workspace_id: &str,
+        access: &memstation_domain::AccessContext,
         source_id: &str,
     ) -> DomainResult<Option<SourceRecord>>;
 
     async fn list_source_records(
         &self,
-        user_id: &str,
-        workspace_id: &str,
+        access: &memstation_domain::AccessContext,
         limit: usize,
     ) -> DomainResult<Vec<SourceRecord>>;
 
@@ -438,15 +471,6 @@ pub trait IngestionRepository: Send + Sync {
         user_id: &str,
         workspace_id: &str,
     ) -> DomainResult<Vec<StreamWatermark>>;
-
-    async fn advance_stream_indexed(
-        &self,
-        user_id: &str,
-        workspace_id: &str,
-        stream_id: &str,
-        indexed_sequence: i64,
-        generation_id: &str,
-    ) -> DomainResult<()>;
 
     async fn upsert_memory_job(&self, job: MemoryJob) -> DomainResult<MemoryJob>;
 
@@ -563,8 +587,7 @@ pub trait LifecycleRepository: Send + Sync {
 
     async fn control_overview(
         &self,
-        user_id: &str,
-        workspace_id: &str,
+        access: &memstation_domain::AccessContext,
         limit: usize,
     ) -> DomainResult<MemoryControlOverview>;
 }

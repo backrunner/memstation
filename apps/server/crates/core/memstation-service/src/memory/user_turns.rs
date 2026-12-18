@@ -19,7 +19,7 @@ use super::timeline::{
     SourceKey, content_intact, conversation_numbers, message_time, session_time, source_key,
     speaker_number,
 };
-use crate::conversation::{UserTurnSpan, segment_id};
+use crate::conversation::{MessageSpan, segment_id};
 
 pub(super) const MAX_SUPPLEMENT_BYTES: usize = 12 * 1024;
 const HEADER: &str = "\n\nUser excerpts (conversation, date, position, replies omitted)\n";
@@ -928,7 +928,7 @@ pub(super) fn segment_index(doc: &MemoryDocument) -> Option<i32> {
         && doc.partition_id.is_empty()
         && !doc.generation_id.trim().is_empty()
         && source_key(doc).revision? > 0
-        && doc.id == segment_id(&doc.conversation_id, index)
+        && doc.id == segment_id(&doc.generation_id, &doc.conversation_id, index)
         && doc.node_id.strip_prefix("node:segment:")? == doc.id)
         .then_some(index)
 }
@@ -1524,14 +1524,14 @@ fn prioritize(turns: &mut [Turn<'_>], input: &SearchInput, terms: usize) {
 
 /// Edits can invalidate both the role and the byte boundaries. Fail closed on
 /// stale content, invalid UTF-8 offsets, overlapping spans or unknown provenance.
-pub(super) fn verified_spans(doc: &MemoryDocument) -> Vec<UserTurnSpan> {
+pub(super) fn verified_spans(doc: &MemoryDocument) -> Vec<MessageSpan> {
     let Some(raw) = doc.metadata.get("user_turn_spans") else {
         return Vec::new();
     };
     if !content_intact(doc) {
         return Vec::new();
     }
-    let Ok(spans) = Vec::<UserTurnSpan>::deserialize(raw) else {
+    let Ok(spans) = Vec::<MessageSpan>::deserialize(raw) else {
         return Vec::new();
     };
     let Some((start, end)) = doc
@@ -1917,7 +1917,7 @@ mod tests {
             doc.status = "active".into();
             doc.revision = 1;
             doc.conversation_id = format!("course-{i}");
-            doc.id = segment_id(&doc.conversation_id, 0);
+            doc.id = segment_id(&doc.generation_id, &doc.conversation_id, 0);
             doc.node_id = format!("node:segment:{}", doc.id);
         }
         let pool = ExcerptPool::new(

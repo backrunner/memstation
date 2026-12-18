@@ -18,10 +18,14 @@ use uuid::Uuid;
 use crate::memorygen::MemoryGenerationService;
 use crate::ports::RecallWatermarkReader;
 
-use super::engine::{DebugSearchResult, MemoryEngine, in_workspace_scope};
+use super::engine::{DebugSearchResult, MemoryEngine, in_workspace_scope, summary};
 use super::scoring::SearchVariant;
+use super::visibility::SourceAccess;
 
 const KEY_MEMORY_CACHE_PREFIX: &str = "keymem:";
+
+#[cfg(test)]
+mod tests;
 
 /// High-level memory service coordinating [`MemoryEngine`], [`MemoryRepository`],
 /// L1+L2 key memory caching, live revalidation, and recall watermarks.
@@ -73,7 +77,25 @@ impl MemoryService {
     /// Executes hybrid search, revalidates every returned node live against the repository
     /// (preventing deleted or concurrently mutated nodes from leaking out of caches/rerankers),
     /// and attaches `RecallTrace` with current ingestion stream watermarks.
-    pub async fn search(&self, mut input: SearchInput) -> DomainResult<SearchResult> {
+    pub async fn search(&self, input: SearchInput) -> DomainResult<SearchResult> {
+        self.search_scoped(input, SourceAccess::Granted).await
+    }
+
+    /// All public data-plane searches must carry the authenticated principal.
+    pub async fn search_authorized(
+        &self,
+        access: &memstation_domain::AccessContext,
+        input: SearchInput,
+    ) -> DomainResult<SearchResult> {
+        let visibility = SourceAccess::for_search(access, &input.user_id, &input.workspace_id)?;
+        self.search_scoped(input, visibility).await
+    }
+
+    async fn search_scoped(
+        &self,
+        mut input: SearchInput,
+        visibility: SourceAccess,
+    ) -> DomainResult<SearchResult> {
         let started = Instant::now();
         if input.subject_actor_ids.len() > 64 || input.query_id.len() > 256 {
             return Err(DomainError::AccessDenied);
@@ -90,10 +112,16 @@ impl MemoryService {
             }
         };
 
-        let (search_res, wm_res) = tokio::join!(self.engine.search(input.clone()), wm_fut);
-        let mut result = search_res?;
+        let (search_res, wm_res) = tokio::join!(
+            self.engine
+                .search_scoped(input.clone(), SearchVariant::Full, visibility),
+            wm_fut
+        );
+        let mut result = search_res?.result;
         let returned_count = result.memories.len() as i32;
         self.filter_live_search(&input, &mut result).await?;
+        visibility.filter(&mut result.memories);
+        result.total = result.memories.len();
 
         let query_id = if !input.query_id.trim().is_empty() {
             input.query_id.clone()
@@ -188,13 +216,20 @@ impl MemoryService {
         }
 
         let mut live: HashMap<String, MemoryDocument> = HashMap::new();
+        let supported = result
+            .memories
+            .iter()
+            .any(|d| d.metadata.contains_key("summary_support"));
+        let mut links = HashMap::new();
         for (gen_id, id_set) in ids_by_gen {
             let ids: Vec<String> = id_set.into_iter().collect();
+            let projection = supported.then(|| summary::projection(&workspace));
             let fetched = self
                 .repo
-                .list_documents_by_node_ids(&input.user_id, &gen_id, &ids)
+                .load_documents(&input.user_id, &gen_id, &ids, projection)
                 .await?;
-            for doc in fetched {
+            links.extend(fetched.links);
+            for doc in fetched.documents {
                 if in_workspace_scope(&doc, &input.user_id, &workspace) {
                     live.insert(doc.node_id.clone(), doc);
                 }
@@ -229,6 +264,9 @@ impl MemoryService {
                 .collect();
             doc.related = hydrated_related;
             kept.push(doc);
+        }
+        if supported {
+            summary::retain_supported(&mut kept, &links);
         }
         result.total = kept.len();
         result.memories = kept;

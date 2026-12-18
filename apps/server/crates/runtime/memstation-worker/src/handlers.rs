@@ -316,12 +316,79 @@ async fn execute_and_settle(
                 error = %err,
                 "worker task execution failed"
             );
-            queue
+            let delivery = queue
                 .nack_with_retry(&job, &err.to_string(), skip_retry)
-                .await
-                .map(|_| ())
+                .await?;
+            record_delivery(
+                services,
+                &delivery,
+                memstation_store::IngestionOutcome::Failed {
+                    retries: delivery.retried,
+                    retry_at: delivery.next_process_at,
+                    dead_letter: delivery.state == crate::queue::STATE_ARCHIVED,
+                },
+            )
+            .await
         }
     }
+}
+
+async fn record_delivery(
+    services: &WorkerServices,
+    job: &QueuedJob,
+    outcome: memstation_store::IngestionOutcome<'_>,
+) -> DomainResult<()> {
+    let Some(ingestion) = &services.ingestion else {
+        return Ok(());
+    };
+    if !matches!(
+        job.task_type.as_str(),
+        TYPE_CONVERSATION_FINALIZE
+            | TYPE_SOURCE_INDEX
+            | TYPE_SUMMARY_GENERATE
+            | TYPE_ANALYSIS_EXTRACT
+            | TYPE_EMBEDDING_GENERATE
+    ) {
+        return Ok(());
+    }
+    let field = |key: &str| {
+        job.payload
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    let user_id = field("user_id");
+    let workspace_id = field("workspace_id");
+    if user_id.is_empty() || workspace_id.is_empty() {
+        return Ok(());
+    }
+    ingestion
+        .record_step(memstation_store::IngestionStep {
+            user_id,
+            workspace_id,
+            generation_id: field("generation_id"),
+            conversation_id: field("conversation_id"),
+            node_id: field("node_id"),
+            task_type: &job.task_type,
+            outcome,
+        })
+        .await
+}
+
+async fn task_conversation(
+    services: &WorkerServices,
+    user: &str,
+    ws: &str,
+    id: &str,
+) -> DomainResult<ConversationRecord> {
+    let conv = services.conversations.get_conversation(user, id).await?;
+    if conv.user_id != user || (!ws.is_empty() && conv.workspace_id != ws) {
+        return Err(DomainError::AccessDenied);
+    }
+    if conv.finalize_status == "invalidated" {
+        return Err(DomainError::MemoryTaskObsolete);
+    }
+    Ok(conv)
 }
 
 fn is_non_retryable(err: &DomainError) -> bool {
@@ -337,7 +404,7 @@ fn is_non_retryable(err: &DomainError) -> bool {
 
 /// Core task dispatcher routing each task type to its handler.
 pub async fn dispatch_task(services: &WorkerServices, job: &QueuedJob) -> DomainResult<()> {
-    match job.task_type.as_str() {
+    let result = match job.task_type.as_str() {
         TYPE_CONVERSATION_FINALIZE => handle_conversation_finalize(services, job).await,
         TYPE_MEDIA_EXTRACT => handle_media_extract(services, job).await,
         TYPE_SOURCE_INDEX => handle_source_index(services, job).await,
@@ -356,7 +423,12 @@ pub async fn dispatch_task(services: &WorkerServices, job: &QueuedJob) -> Domain
         other => Err(DomainError::Validation(format!(
             "unsupported worker task type: {other}"
         ))),
+    };
+    result?;
+    if job.task_type != TYPE_EMBEDDING_GENERATE {
+        record_delivery(services, job, memstation_store::IngestionOutcome::Processed).await?;
     }
+    Ok(())
 }
 
 // ============================================================================
@@ -371,10 +443,13 @@ async fn handle_conversation_finalize(
     require_non_empty(&payload.user_id, "user_id")?;
     require_non_empty(&payload.conversation_id, "conversation_id")?;
 
-    let conv = services
-        .conversations
-        .get_conversation(&payload.user_id, &payload.conversation_id)
-        .await?;
+    let conv = task_conversation(
+        services,
+        &payload.user_id,
+        &payload.workspace_id,
+        &payload.conversation_id,
+    )
+    .await?;
     let ws = effective_workspace(
         &conv.user_id,
         first_non_empty(&payload.workspace_id, &conv.workspace_id),
@@ -476,10 +551,13 @@ async fn handle_media_extract(services: &WorkerServices, job: &QueuedJob) -> Dom
     require_non_empty(&payload.user_id, "user_id")?;
     require_non_empty(&payload.conversation_id, "conversation_id")?;
 
-    let conv = services
-        .conversations
-        .get_conversation(&payload.user_id, &payload.conversation_id)
-        .await?;
+    let conv = task_conversation(
+        services,
+        &payload.user_id,
+        &payload.workspace_id,
+        &payload.conversation_id,
+    )
+    .await?;
     let ws = effective_workspace(
         &conv.user_id,
         first_non_empty(&payload.workspace_id, &conv.workspace_id),
@@ -550,10 +628,13 @@ async fn handle_source_index(services: &WorkerServices, job: &QueuedJob) -> Doma
     require_non_empty(&payload.user_id, "user_id")?;
     require_non_empty(&payload.conversation_id, "conversation_id")?;
 
-    let conv = services
-        .conversations
-        .get_conversation(&payload.user_id, &payload.conversation_id)
-        .await?;
+    let conv = task_conversation(
+        services,
+        &payload.user_id,
+        &payload.workspace_id,
+        &payload.conversation_id,
+    )
+    .await?;
     if !conversation_memory_persist_enabled(&conv) {
         return Ok(());
     }
@@ -654,10 +735,13 @@ async fn handle_summary_generate(services: &WorkerServices, job: &QueuedJob) -> 
     require_non_empty(&payload.user_id, "user_id")?;
     require_non_empty(&payload.conversation_id, "conversation_id")?;
 
-    let conv = services
-        .conversations
-        .get_conversation(&payload.user_id, &payload.conversation_id)
-        .await?;
+    let conv = task_conversation(
+        services,
+        &payload.user_id,
+        &payload.workspace_id,
+        &payload.conversation_id,
+    )
+    .await?;
     let ws = effective_workspace(
         &conv.user_id,
         first_non_empty(&payload.workspace_id, &conv.workspace_id),
@@ -996,18 +1080,32 @@ async fn handle_embedding_generate(services: &WorkerServices, job: &QueuedJob) -
         )
         .await?;
 
-    let (node_type, partition_id, category, topics, content) = if let Some(doc) =
+    let mut indexed_revision = None;
+    let (node_type, partition_id, category, topics, content, node_revision) = if let Some(doc) =
         docs.into_iter().find(|d| {
             d.node_id == payload.node_id
                 && (payload.node_type.is_empty() || d.memory_type.as_str() == payload.node_type)
         }) {
         if !doc.workspace_id.is_empty() {
+            if !payload.workspace_id.is_empty() && payload.workspace_id != doc.workspace_id {
+                return Err(DomainError::AccessDenied);
+            }
             ws = doc.workspace_id.clone();
+        }
+        if !doc.source_refs.is_empty() {
+            indexed_revision = Some(doc.revision);
         }
         let text = embedding_content_for_document(&doc);
         let category = memstation_domain::extract_doc_category(&doc.metadata);
         let topics = memstation_domain::extract_doc_topics(&doc.metadata);
-        (doc.memory_type, doc.partition_id, category, topics, text)
+        (
+            doc.memory_type,
+            doc.partition_id,
+            category,
+            topics,
+            text,
+            doc.revision,
+        )
     } else if payload.node_type == MemoryType::KeyMemory.as_str() {
         let kms = services
             .memories
@@ -1026,7 +1124,14 @@ async fn handle_embedding_generate(services: &WorkerServices, job: &QueuedJob) -
         } else {
             format!("[key_memory | category: {cat}]\n{}: {}", km.key, km.value)
         };
-        (MemoryType::KeyMemory, String::new(), cat, Vec::new(), text)
+        (
+            MemoryType::KeyMemory,
+            String::new(),
+            cat,
+            Vec::new(),
+            text,
+            payload.embedding_revision,
+        )
     } else {
         tracing::info!(
             node_id = %payload.node_id,
@@ -1053,6 +1158,24 @@ async fn handle_embedding_generate(services: &WorkerServices, job: &QueuedJob) -
         })
         .await?;
 
+    if let Some(revision) = indexed_revision {
+        let live = services
+            .memories
+            .list_documents_by_node_ids(
+                &payload.user_id,
+                &gen_info.generation_id,
+                std::slice::from_ref(&payload.node_id),
+            )
+            .await?;
+        if !live.iter().any(|doc| {
+            doc.workspace_id == ws
+                && doc.node_id == payload.node_id
+                && doc.revision == revision
+                && doc.partition_id == partition_id
+        }) {
+            return Err(DomainError::MemoryTaskObsolete);
+        }
+    }
     let embedding_id = format!(
         "emb:{}:{}:v{}",
         gen_info.generation_id, payload.node_id, gen_info.embedding_version
@@ -1060,6 +1183,7 @@ async fn handle_embedding_generate(services: &WorkerServices, job: &QueuedJob) -
     vectors
         .upsert_embedding(VectorUpsert {
             embedding_id,
+            node_revision,
             user_id: payload.user_id,
             workspace_id: ws,
             partition_id,
@@ -1077,7 +1201,16 @@ async fn handle_embedding_generate(services: &WorkerServices, job: &QueuedJob) -
             content_hash,
             vector: embed_res.vector,
         })
-        .await
+        .await?;
+    if let Some(revision) = indexed_revision {
+        record_delivery(
+            services,
+            job,
+            memstation_store::IngestionOutcome::Embedded { revision },
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn handle_embedding_delete(services: &WorkerServices, job: &QueuedJob) -> DomainResult<()> {
@@ -1104,10 +1237,13 @@ async fn handle_analysis_extract(services: &WorkerServices, job: &QueuedJob) -> 
     require_non_empty(&payload.user_id, "user_id")?;
     require_non_empty(&payload.conversation_id, "conversation_id")?;
 
-    let conv = services
-        .conversations
-        .get_conversation(&payload.user_id, &payload.conversation_id)
-        .await?;
+    let conv = task_conversation(
+        services,
+        &payload.user_id,
+        &payload.workspace_id,
+        &payload.conversation_id,
+    )
+    .await?;
     let ws = effective_workspace(
         &conv.user_id,
         first_non_empty(&payload.workspace_id, &conv.workspace_id),
@@ -1624,57 +1760,65 @@ async fn handle_generation_rebuild_orchestrate(
         .list_generation_sources(&payload.user_id, &ws, &payload.generation_id)
         .await?;
 
-    // Discover & register snapshots when not pre-populated by create_rebuild.
-    if sources.is_empty() {
+    // The count is committed after discovery. On interruption restart the
+    // scan and keep every already pinned snapshot, including failed attempts.
+    if generation.source_count == 0 {
+        const PAGE: usize = 500;
+        let registered_ids: HashSet<_> =
+            sources.iter().map(|s| s.conversation_id.clone()).collect();
+        let mut after = String::new();
         let now = Utc::now();
-        let conv_ids: Vec<String> =
-            if generation.scope == "conversation" && !generation.conversation_id.is_empty() {
+        loop {
+            let page = if generation.scope == "conversation" {
                 vec![generation.conversation_id.clone()]
             } else {
                 services
                     .conversations
-                    .list_conversations(&payload.user_id, &ws, 500)
+                    .rebuild_conversation_page(&payload.user_id, &ws, &after, PAGE)
                     .await?
-                    .into_iter()
-                    .map(|item| item.conversation_id)
-                    .collect()
             };
-
-        for cid in conv_ids {
-            let snap = if let Some(existing) = gens
-                .get_latest_source_snapshot(&payload.user_id, &ws, &cid)
-                .await?
-            {
-                existing
-            } else if let Ok(conv) = services
-                .conversations
-                .get_conversation(&payload.user_id, &cid)
-                .await
-            {
-                gens.capture_source_snapshot(&conv).await?.0
-            } else {
-                continue;
-            };
-            let registered = gens
-                .put_generation_source(MemoryGenerationSource {
-                    id: Uuid::new_v4().to_string(),
-                    generation_id: generation.generation_id.clone(),
-                    user_id: payload.user_id.clone(),
-                    workspace_id: ws.clone(),
-                    partition_id: snap.partition_id,
-                    snapshot_id: snap.snapshot_id,
-                    conversation_id: snap.conversation_id,
-                    source_hash: snap.source_hash,
-                    status: "pending".into(),
-                    last_error: String::new(),
-                    created_at: now,
-                    updated_at: now,
-                    processed_at: None,
-                })
-                .await?;
-            sources.push(registered);
+            let more = page.len() == PAGE;
+            if more {
+                after.clone_from(&page[PAGE - 1]);
+            }
+            for cid in page {
+                if registered_ids.contains(&cid) {
+                    continue;
+                }
+                let snap = if let Some(existing) = gens
+                    .get_latest_source_snapshot(&payload.user_id, &ws, &cid)
+                    .await?
+                {
+                    existing
+                } else {
+                    let conv = task_conversation(services, &payload.user_id, &ws, &cid).await?;
+                    gens.capture_source_snapshot(&conv).await?.0
+                };
+                let registered = gens
+                    .put_generation_source(MemoryGenerationSource {
+                        id: Uuid::new_v4().to_string(),
+                        generation_id: generation.generation_id.clone(),
+                        user_id: payload.user_id.clone(),
+                        workspace_id: ws.clone(),
+                        partition_id: snap.partition_id,
+                        snapshot_id: snap.snapshot_id,
+                        conversation_id: snap.conversation_id,
+                        source_hash: snap.source_hash,
+                        status: "pending".into(),
+                        last_error: String::new(),
+                        created_at: now,
+                        updated_at: now,
+                        processed_at: None,
+                    })
+                    .await?;
+                sources.push(registered);
+            }
+            if !more {
+                break;
+            }
         }
-        generation.source_count = sources.len() as i32;
+        generation.source_count = i32::try_from(sources.len())
+            .map_err(|_| DomainError::Validation("too many generation sources".into()))?;
         generation = gens.update_generation(generation).await?;
     }
 
@@ -1743,9 +1887,10 @@ async fn handle_memory_rebuild_conversation(
     let mut source = sources
         .into_iter()
         .find(|s| {
-            (!payload.snapshot_id.is_empty() && s.snapshot_id == payload.snapshot_id)
-                || (!payload.conversation_id.is_empty()
-                    && s.conversation_id == payload.conversation_id)
+            !payload.snapshot_id.is_empty()
+                && s.snapshot_id == payload.snapshot_id
+                && !payload.conversation_id.is_empty()
+                && s.conversation_id == payload.conversation_id
         })
         .ok_or_else(|| {
             DomainError::NotFound(format!(
@@ -1762,21 +1907,21 @@ async fn handle_memory_rebuild_conversation(
     source.updated_at = Utc::now();
     source = gens.put_generation_source(source).await?;
 
-    let snapshot = match gens
-        .get_latest_source_snapshot(&payload.user_id, &ws, &source.conversation_id)
-        .await?
-    {
-        Some(snap) => snap,
-        None => {
-            let conv = services
-                .conversations
-                .get_conversation(&payload.user_id, &source.conversation_id)
-                .await?;
-            gens.capture_source_snapshot(&conv).await?.0
-        }
-    };
-
-    match replay_snapshot_into_generation(services, &generation, &snapshot, &ws).await {
+    let result = async {
+        let snapshot = gens
+            .get_latest_source_snapshot(&payload.user_id, &ws, &source.conversation_id)
+            .await?
+            .filter(|s| {
+                s.snapshot_id == source.snapshot_id
+                    && s.source_hash == source.source_hash
+                    && s.partition_id == source.partition_id
+                    && s.content_status == "active"
+            })
+            .ok_or(DomainError::MemoryTaskObsolete)?;
+        replay_snapshot_into_generation(services, &generation, &snapshot, &ws).await
+    }
+    .await;
+    match result {
         Ok(embedded_count) => {
             let now = Utc::now();
             source.status = "completed".into();
@@ -1808,27 +1953,22 @@ async fn replay_snapshot_into_generation(
     snapshot: &MemorySourceSnapshot,
     ws: &str,
 ) -> DomainResult<usize> {
-    let conv = ConversationRecord {
-        conversation_id: snapshot.conversation_id.clone(),
-        user_id: snapshot.user_id.clone(),
-        workspace_id: ws.to_string(),
-        agent_id: String::new(),
-        expected_revision: None,
-        revision: i64::from(snapshot.snapshot_version.max(1)),
-        request_format: snapshot.request_format.clone(),
-        provider: snapshot.upstream_provider.clone(),
-        mode: snapshot.mode.clone(),
-        finalize_status: snapshot.finalize_status.clone(),
-        summary_status: "pending".into(),
-        analysis_status: "pending".into(),
-        messages: snapshot.messages.clone(),
-        segments: Vec::new(),
-        response: None,
-        usage: snapshot.usage.clone(),
-        metadata: snapshot.metadata.clone(),
-        created_at: snapshot.created_at,
-        updated_at: snapshot.updated_at,
-    };
+    // The snapshot timestamp describes capture. The session time and the
+    // source revision must come from the matching, still authorized window.
+    let mut conv =
+        task_conversation(services, &snapshot.user_id, ws, &snapshot.conversation_id).await?;
+    if conv.messages != snapshot.messages
+        || conv.request_format != snapshot.request_format
+        || conv.provider != snapshot.upstream_provider
+        || conv.mode != snapshot.mode
+        || snapshot.message_count as usize != snapshot.messages.len()
+        || conv.finalize_status == "active"
+    {
+        return Err(DomainError::MemoryTaskObsolete);
+    }
+    let observed = conv.messages.iter().any(|m| m.source.is_some());
+    conv.segments.clear();
+    conv.response = None;
 
     let gen_info = GenerationInfo {
         generation_id: generation.generation_id.clone(),
@@ -1841,15 +1981,19 @@ async fn replay_snapshot_into_generation(
         is_active: generation.is_active,
     };
 
-    let (segments, segment_docs) =
-        index_conversation_segments(services, &conv, ws, &gen_info).await?;
-    let mut docs_to_embed: Vec<MemoryDocument> = segment_docs.clone();
-
+    let (segments, _) = index_conversation_segments(services, &conv, ws, &gen_info).await?;
     let strategy = processing_strategy(services);
-    if strategy == "lightweight" {
-        let _ =
+    let generative = if matches!(strategy, "lightweight" | "hybrid") {
+        let (promote, _) =
             run_lightweight_extraction(services, &conv, ws, &gen_info, &segments, false).await?;
-    } else if let Some(analysis) = &services.analysis {
+        strategy == "hybrid" && promote
+    } else {
+        true
+    };
+    if generative {
+        let analysis = services.analysis.as_ref().ok_or_else(|| {
+            DomainError::Unavailable("rebuild analysis service is not configured".into())
+        })?;
         let generated = analysis
             .summarize_conversation(&snapshot.user_id, &conv)
             .await?;
@@ -1866,7 +2010,6 @@ async fn replay_snapshot_into_generation(
             .memories
             .store_document(summary_doc.clone())
             .await?;
-        docs_to_embed.push(summary_doc.clone());
 
         let existing_facts = services
             .memories
@@ -1893,7 +2036,7 @@ async fn replay_snapshot_into_generation(
                 },
             })
             .await?;
-        let persisted = persist_analysis_result(
+        persist_analysis_result(
             services,
             &conv,
             ws,
@@ -1903,56 +2046,107 @@ async fn replay_snapshot_into_generation(
             analysis_res,
         )
         .await?;
-        docs_to_embed.extend(persisted);
     }
 
-    // Batch-embed and upsert directly into the target generation's vector partition.
-    let mut embedded_count = 0usize;
-    if let (Some(embedder), Some(vectors)) = (&services.embedder, &services.vectors)
-        && !docs_to_embed.is_empty()
+    // Read the committed revisions, including lightweight mentions and
+    // derived records. A short provider batch must not authorize activation.
+    let docs_to_embed = services
+        .memories
+        .list_documents_by_conversation(
+            &snapshot.user_id,
+            &gen_info.generation_id,
+            &snapshot.conversation_id,
+            true,
+        )
+        .await?;
+    if docs_to_embed.iter().any(|d| {
+        d.workspace_id != ws
+            || d.partition_id != snapshot.partition_id
+            || d.generation_id != gen_info.generation_id
+            || !matches!(d.status.as_str(), "active" | "current")
+    }) || docs_to_embed
+        .iter()
+        .filter(|d| d.memory_type == MemoryType::Segment)
+        .count()
+        != segments.len()
     {
-        let inputs: Vec<EmbeddingInput> = docs_to_embed
-            .iter()
-            .map(|doc| EmbeddingInput {
-                user_id: doc.user_id.clone(),
-                model: gen_info.embedding_model.clone(),
-                text: embedding_content_for_document(doc),
-                input_type: "document".into(),
-                dimensions: services.embedding_dimensions,
-            })
-            .collect();
-        let results = embedder.embed_batch(inputs).await?;
-        let mut upserts = Vec::with_capacity(docs_to_embed.len());
-        for (doc, emb) in docs_to_embed.iter().zip(results) {
-            let content = embedding_content_for_document(doc);
-            upserts.push(VectorUpsert {
-                embedding_id: format!(
-                    "emb:{}:{}:v{}",
-                    gen_info.generation_id, doc.node_id, gen_info.embedding_version
-                ),
-                user_id: doc.user_id.clone(),
-                workspace_id: ws.to_string(),
-                partition_id: doc.partition_id.clone(),
-                generation_id: gen_info.generation_id.clone(),
-                node_id: doc.node_id.clone(),
-                node_type: doc.memory_type.clone(),
-                category: memstation_domain::extract_doc_category(&doc.metadata),
-                topics: memstation_domain::extract_doc_topics(&doc.metadata),
-                embedding_version: gen_info.embedding_version,
-                embedding_model: if emb.model.trim().is_empty() {
-                    gen_info.embedding_model.clone()
-                } else {
-                    emb.model
-                },
-                content_hash: hex::encode(Sha256::digest(content.as_bytes())),
-                vector: emb.vector,
-            });
-        }
-        embedded_count = upserts.len();
-        vectors.upsert_embeddings_batch(upserts).await?;
+        return Err(DomainError::MemoryTaskObsolete);
     }
-
-    Ok(embedded_count)
+    if docs_to_embed.is_empty() {
+        return Ok(0);
+    }
+    let (Some(embedder), Some(vectors)) = (&services.embedder, &services.vectors) else {
+        return Err(DomainError::Unavailable(
+            "embedding service is required to rebuild a generation".into(),
+        ));
+    };
+    let inputs: Vec<EmbeddingInput> = docs_to_embed
+        .iter()
+        .map(|doc| EmbeddingInput {
+            user_id: doc.user_id.clone(),
+            model: gen_info.embedding_model.clone(),
+            text: embedding_content_for_document(doc),
+            input_type: "document".into(),
+            dimensions: services.embedding_dimensions,
+        })
+        .collect();
+    let results = embedder.embed_batch(inputs).await?;
+    if results.len() != docs_to_embed.len() {
+        return Err(DomainError::Unavailable(
+            "incomplete rebuild embedding batch".into(),
+        ));
+    }
+    let mut upserts = Vec::with_capacity(docs_to_embed.len());
+    for (doc, emb) in docs_to_embed.iter().zip(results) {
+        let content = embedding_content_for_document(doc);
+        upserts.push(VectorUpsert {
+            node_revision: doc.revision,
+            embedding_id: format!(
+                "emb:{}:{}:v{}",
+                gen_info.generation_id, doc.node_id, gen_info.embedding_version
+            ),
+            user_id: doc.user_id.clone(),
+            workspace_id: ws.to_string(),
+            partition_id: doc.partition_id.clone(),
+            generation_id: gen_info.generation_id.clone(),
+            node_id: doc.node_id.clone(),
+            node_type: doc.memory_type.clone(),
+            category: memstation_domain::extract_doc_category(&doc.metadata),
+            topics: memstation_domain::extract_doc_topics(&doc.metadata),
+            embedding_version: gen_info.embedding_version,
+            embedding_model: if emb.model.trim().is_empty() {
+                gen_info.embedding_model.clone()
+            } else {
+                emb.model
+            },
+            content_hash: hex::encode(Sha256::digest(content.as_bytes())),
+            vector: emb.vector,
+        });
+    }
+    let indexed: Vec<_> = upserts
+        .iter()
+        .map(|p| (p.node_id.clone(), p.node_revision))
+        .collect();
+    vectors.upsert_embeddings_batch(upserts).await?;
+    if observed {
+        services
+            .ingestion
+            .as_ref()
+            .ok_or_else(|| {
+                DomainError::Unavailable("rebuild progress store is not configured".into())
+            })?
+            .record_step(memstation_store::IngestionStep {
+                user_id: &snapshot.user_id,
+                workspace_id: ws,
+                generation_id: &gen_info.generation_id,
+                conversation_id: &snapshot.conversation_id,
+                node_id: "",
+                task_type: TYPE_MEMORY_REBUILD_CONVERSATION,
+                outcome: memstation_store::IngestionOutcome::Rebuilt(&indexed),
+            })
+            .await?;
+    }
+    Ok(indexed.len())
 }
 
 async fn finalize_rebuild_progress(
@@ -2463,6 +2657,7 @@ fn build_lightweight_mention_doc(
         "interpretation".into(),
         Value::String("source_mention".into()),
     );
+    metadata.insert("source_conversation_revision".into(), json!(conv.revision));
     metadata.insert("canonical_name".into(), Value::String(span.text.clone()));
     metadata.insert("canonical_key".into(), Value::String(canonical));
     metadata.insert("entity_kind".into(), Value::String(span.label.clone()));
@@ -2475,9 +2670,10 @@ fn build_lightweight_mention_doc(
         Value::String(policy_id.to_string()),
     );
 
+    let id = MemoryGeneration::scoped_id(generation_id, format!("mention:{hash}"));
     MemoryDocument {
-        id: format!("mention:{hash}"),
-        node_id: format!("node:entity:mention:{hash}"),
+        node_id: format!("node:entity:{id}"),
+        id,
         generation_id: generation_id.to_string(),
         user_id: conv.user_id.clone(),
         workspace_id: ws.to_string(),
@@ -2507,8 +2703,11 @@ fn build_summary_document(
     generated: &memstation_service::SummaryOutput,
 ) -> MemoryDocument {
     let now = Utc::now();
-    let id = format!("summary:{}:v{summary_version}", conv.conversation_id);
-    let node_id = format!("node:summary:{}:v{summary_version}", conv.conversation_id);
+    let id = MemoryGeneration::scoped_id(
+        generation_id,
+        format!("summary:{}:v{summary_version}", conv.conversation_id),
+    );
+    let node_id = format!("node:{id}");
     let mut metadata = HashMap::new();
     metadata.insert("summary_version".into(), json!(summary_version));
     metadata.insert("source_conversation_revision".into(), json!(conv.revision));
@@ -2569,7 +2768,7 @@ async fn persist_analysis_result(
 
     // 1. Facts + supersession edges.
     for mut fact in result.facts {
-        normalize_extracted_doc(&mut fact, ws, generation_id, conv.updated_at, now);
+        normalize_extracted_doc(&mut fact, ws, generation_id, conv, now);
         services.memories.store_document(fact.clone()).await?;
 
         let superseded_ids: Vec<String> = fact
@@ -2670,7 +2869,7 @@ async fn persist_analysis_result(
 
     // 2. Impression.
     if let Some(mut imp) = result.impression {
-        normalize_extracted_doc(&mut imp, ws, generation_id, conv.updated_at, now);
+        normalize_extracted_doc(&mut imp, ws, generation_id, conv, now);
         services.memories.store_document(imp.clone()).await?;
         if let Some(summary) = summary_doc {
             link_derived_from(
@@ -2697,9 +2896,9 @@ async fn persist_analysis_result(
 
     // 3. Generic items (task, procedure, event, artifact, entity, agent_action, episode).
     for mut item in result.generic_items {
-        normalize_extracted_doc(&mut item, ws, generation_id, conv.updated_at, now);
+        normalize_extracted_doc(&mut item, ws, generation_id, conv, now);
         if item.memory_type == MemoryType::Entity {
-            item = merge_canonical_entity(services, item).await;
+            item = merge_canonical_entity(services, item).await?;
         }
         services.memories.store_document(item.clone()).await?;
         let evidences = build_quote_evidences(&item, generation_id, now);
@@ -2732,7 +2931,7 @@ async fn persist_analysis_result(
 async fn merge_canonical_entity(
     services: &WorkerServices,
     mut doc: MemoryDocument,
-) -> MemoryDocument {
+) -> DomainResult<MemoryDocument> {
     let existing = services
         .memories
         .list_documents_by_node_ids(
@@ -2740,11 +2939,19 @@ async fn merge_canonical_entity(
             &doc.generation_id,
             std::slice::from_ref(&doc.node_id),
         )
-        .await
-        .unwrap_or_default();
+        .await?;
     let Some(current) = existing.into_iter().next() else {
-        return doc;
+        return Ok(doc);
     };
+    if current.user_id != doc.user_id
+        || current.workspace_id != doc.workspace_id
+        || current.partition_id != doc.partition_id
+        || current.generation_id != doc.generation_id
+        || current.memory_type != MemoryType::Entity
+        || current.id != doc.id
+    {
+        return Err(DomainError::AccessConflict);
+    }
     let merged_aliases = merge_unique_strings(
         json_string_vec(current.metadata.get("aliases")),
         json_string_vec(doc.metadata.get("aliases")),
@@ -2767,7 +2974,7 @@ async fn merge_canonical_entity(
     if current.created_at.timestamp() > 0 {
         doc.created_at = current.created_at;
     }
-    doc
+    Ok(doc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2814,14 +3021,16 @@ fn normalize_extracted_doc(
     doc: &mut MemoryDocument,
     ws: &str,
     generation_id: &str,
-    ref_time: DateTime<Utc>,
+    conv: &ConversationRecord,
     now: DateTime<Utc>,
 ) {
+    doc.metadata
+        .insert("source_conversation_revision".into(), json!(conv.revision));
     doc.workspace_id = ws.to_string();
     doc.generation_id = generation_id.to_string();
     doc.importance = clamp_importance(doc.importance);
     doc.decay_factor = clamp_decay_factor(doc.decay_factor);
-    let activity = derive_activity_at(doc.activity_at, Some(ref_time), Some(now));
+    let activity = derive_activity_at(doc.activity_at, Some(conv.updated_at), Some(now));
     doc.activity_at = Some(activity);
     doc.time_tier = classify_time_tier(Some(activity), now);
 }

@@ -544,6 +544,29 @@ pub struct MemoryGeneration {
     pub activated_at: Option<DateTime<Utc>>,
 }
 
+impl MemoryGeneration {
+    pub fn can_activate(&self) -> bool {
+        matches!(self.status.as_str(), "completed" | "activated")
+            && self.failure_count == 0
+            && self.processed_count == self.source_count
+    }
+
+    /// Shared by on-disk stores and a stateless reader of the initial generation.
+    pub fn initial_id(workspace: &str) -> String {
+        format!("gen:current:{}", workspace.trim())
+    }
+
+    /// Initial materializations own their native identifiers. Further generations
+    /// need disjoint primary keys, even when replaying identical conversations.
+    pub fn scoped_id(generation: &str, local_id: String) -> String {
+        if generation.starts_with("gen:current:") {
+            local_id
+        } else {
+            format!("g:{}:{generation}:{local_id}", generation.len())
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ProcessingPolicy {
     pub entity_recall_timeout_ms: i64,

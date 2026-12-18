@@ -10,36 +10,84 @@ use memstation_domain::{
     ContentBlockType, ConversationWindow, DomainError, DomainResult, IngestBatch, IngestionReceipt,
     MemoryJob, SourceRecord, SourceRef, StreamWatermark, WindowInput,
 };
-use memstation_store::{IngestionRepository, MediaRepository};
+use memstation_store::{IngestionRepository, MediaRepository, Observer};
 
 use crate::ports::RecallWatermarkReader;
+
+impl crate::Services {
+    pub async fn finalize_window(
+        &self,
+        access: &AccessContext,
+        window_id: &str,
+        expected_revision: i64,
+    ) -> DomainResult<()> {
+        if expected_revision < 1 {
+            return Err(DomainError::Validation(
+                "positive expected_revision required".into(),
+            ));
+        }
+        let window = self.ingestion.get_window(access, window_id).await?;
+        if window.revision != expected_revision || window.status == "invalidated" {
+            return Err(DomainError::AccessConflict);
+        }
+        self.conversations
+            .request_finalization(memstation_store::ConversationFinalizeInput {
+                user_id: access.user_id.clone(),
+                workspace_id: window.workspace_id,
+                conversation_id: window.id,
+                finalize_status: "ended".into(),
+                reason: "explicit".into(),
+                expected_revision: Some(expected_revision),
+                ..Default::default()
+            })
+            .await?;
+        Ok(())
+    }
+}
 
 /// Validates and persists external source event streams, windows, jobs, and stream watermarks.
 pub struct IngestionService {
     repo: Arc<dyn IngestionRepository>,
     media: Option<Arc<dyn MediaRepository>>,
-    window_tokens: i32,
+    window_bytes: usize,
 }
 
 impl IngestionService {
     pub fn new(
         repo: Arc<dyn IngestionRepository>,
         media: Option<Arc<dyn MediaRepository>>,
-        window_tokens: i32,
+        window_bytes: i32,
     ) -> Self {
         Self {
             repo,
             media,
-            window_tokens: if window_tokens <= 0 {
+            window_bytes: if window_bytes <= 0 {
                 8192
             } else {
-                window_tokens
+                window_bytes as usize
             },
         }
     }
 
-    pub fn window_tokens(&self) -> i32 {
-        self.window_tokens
+    fn observer<'a>(
+        &self,
+        access: &'a AccessContext,
+        workspace: &str,
+        partition: &str,
+    ) -> DomainResult<Observer<'a>> {
+        if !access.allows(CAPABILITY_EVENTS_WRITE)
+            || access.user_id.is_empty()
+            || access.agent_id.is_empty()
+            || workspace != access.workspace_id
+            || partition != access.partition_id
+        {
+            return Err(DomainError::AccessDenied);
+        }
+        Ok(Observer {
+            user_id: &access.user_id,
+            agent_id: &access.agent_id,
+            window_bytes: self.window_bytes,
+        })
     }
 
     /// Validates and idempotently ingests a batch of external source events.
@@ -49,14 +97,7 @@ impl IngestionService {
         idempotency_key: &str,
         batch: IngestBatch,
     ) -> DomainResult<IngestionReceipt> {
-        if !access.allows(CAPABILITY_EVENTS_WRITE) {
-            return Err(DomainError::AccessDenied);
-        }
-        if !access.is_admin
-            && (access.agent_id.is_empty() || batch.workspace_id != access.effective_workspace())
-        {
-            return Err(DomainError::AccessDenied);
-        }
+        let observer = self.observer(access, &batch.workspace_id, &batch.partition_id)?;
 
         validate_batch(&batch, idempotency_key)?;
 
@@ -82,7 +123,7 @@ impl IngestionService {
         }
 
         self.repo
-            .ingest_batch(&access.user_id, idempotency_key, batch)
+            .ingest_batch(observer, idempotency_key, batch)
             .await
     }
 
@@ -94,11 +135,27 @@ impl IngestionService {
         if !access.allows(CAPABILITY_EVENTS_WRITE) {
             return Err(DomainError::AccessDenied);
         }
-        let ws = access.effective_workspace();
+        validate_read_scope(access)?;
         self.repo
-            .get_receipt(&access.user_id, &ws, receipt_id)
+            .get_receipt(access, receipt_id)
             .await?
             .ok_or_else(|| DomainError::NotFound(format!("receipt not found: {receipt_id}")))
+    }
+
+    pub async fn get_window(
+        &self,
+        access: &AccessContext,
+        window_id: &str,
+    ) -> DomainResult<ConversationWindow> {
+        let observer = self.observer(access, &access.workspace_id, &access.partition_id)?;
+        let win = self
+            .repo
+            .observed_window(observer, &access.workspace_id, window_id)
+            .await?;
+        if win.partition_id != access.partition_id {
+            return Err(DomainError::AccessNotFound);
+        }
+        Ok(win)
     }
 
     pub async fn list_receipts(
@@ -109,9 +166,9 @@ impl IngestionService {
         if !access.allows(CAPABILITY_EVENTS_WRITE) {
             return Err(DomainError::AccessDenied);
         }
-        let ws = access.effective_workspace();
+        validate_read_scope(access)?;
         let limit = if limit == 0 { 50 } else { limit.min(200) };
-        self.repo.list_receipts(&access.user_id, &ws, limit).await
+        self.repo.list_receipts(access, limit).await
     }
 
     pub async fn open_window(
@@ -119,12 +176,7 @@ impl IngestionService {
         access: &AccessContext,
         input: WindowInput,
     ) -> DomainResult<ConversationWindow> {
-        if !access.allows(CAPABILITY_EVENTS_WRITE) {
-            return Err(DomainError::AccessDenied);
-        }
-        if !access.is_admin && input.workspace_id != access.effective_workspace() {
-            return Err(DomainError::AccessDenied);
-        }
+        let observer = self.observer(access, &input.workspace_id, &input.partition_id)?;
         if !valid_id(&input.workspace_id)
             || !valid_id(&input.integration_id)
             || !valid_id(&input.external_space_id)
@@ -134,7 +186,7 @@ impl IngestionService {
                 "invalid conversation window input".into(),
             ));
         }
-        self.repo.open_or_get_window(&access.user_id, input).await
+        self.repo.open_or_get_window(observer, input).await
     }
 
     pub async fn get_source(
@@ -145,9 +197,9 @@ impl IngestionService {
         if !access.allows(CAPABILITY_SOURCES_READ) {
             return Err(DomainError::AccessDenied);
         }
-        let ws = access.effective_workspace();
+        validate_read_scope(access)?;
         self.repo
-            .get_source_record(&access.user_id, &ws, source_id)
+            .get_source_record(access, source_id)
             .await?
             .ok_or_else(|| DomainError::NotFound(format!("source not found: {source_id}")))
     }
@@ -160,30 +212,9 @@ impl IngestionService {
         if !access.allows(CAPABILITY_SOURCES_READ) {
             return Err(DomainError::AccessDenied);
         }
-        let ws = access.effective_workspace();
+        validate_read_scope(access)?;
         let limit = if limit == 0 { 50 } else { limit.min(200) };
-        self.repo
-            .list_source_records(&access.user_id, &ws, limit)
-            .await
-    }
-
-    pub async fn advance_indexed(
-        &self,
-        user_id: &str,
-        workspace_id: &str,
-        stream_id: &str,
-        indexed_sequence: i64,
-        generation_id: &str,
-    ) -> DomainResult<()> {
-        self.repo
-            .advance_stream_indexed(
-                user_id,
-                workspace_id,
-                stream_id,
-                indexed_sequence,
-                generation_id,
-            )
-            .await
+        self.repo.list_source_records(access, limit).await
     }
 
     pub async fn upsert_job(&self, job: MemoryJob) -> DomainResult<MemoryJob> {
@@ -393,6 +424,16 @@ fn validate_source_ref(workspace_id: &str, r: &SourceRef) -> DomainResult<()> {
         && (span.start < 0 || span.end <= span.start)
     {
         return Err(DomainError::Validation("invalid source span".into()));
+    }
+    Ok(())
+}
+
+fn validate_read_scope(access: &AccessContext) -> DomainResult<()> {
+    if access.user_id.is_empty()
+        || access.workspace_id.is_empty()
+        || (!access.is_admin && access.agent_id.is_empty())
+    {
+        return Err(DomainError::AccessDenied);
     }
     Ok(())
 }

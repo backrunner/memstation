@@ -2,11 +2,65 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use memstation_domain::{
-    ForgetSelector, MemoryType, MessagePart, MessagePartArtifact, Mode, Protocol, Provider,
-    UnifiedMessage, UsageRecord,
+    ForgetSelector, MemoryDocument, MemoryRelation, MemoryType, MessagePart, MessagePartArtifact,
+    Mode, Protocol, Provider, UnifiedMessage, UsageRecord,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Authenticated observer and configured input ceiling, never taken from event JSON.
+#[derive(Clone, Copy, Debug)]
+pub struct Observer<'a> {
+    pub user_id: &'a str,
+    pub agent_id: &'a str,
+    pub window_bytes: usize,
+}
+
+/// An acknowledgement from the Worker. For embedding tasks the repository
+/// resolves the window from the live node, never from client metadata.
+#[derive(Clone, Copy, Debug)]
+pub struct IngestionStep<'a> {
+    pub user_id: &'a str,
+    pub workspace_id: &'a str,
+    pub generation_id: &'a str,
+    pub conversation_id: &'a str,
+    pub node_id: &'a str,
+    pub task_type: &'a str,
+    pub outcome: IngestionOutcome<'a>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum IngestionOutcome<'a> {
+    Processed,
+    /// Revisions acknowledged by the vector store for a frozen rebuild window.
+    Rebuilt(&'a [(String, i64)]),
+    Embedded {
+        revision: i64,
+    },
+    Failed {
+        retries: i32,
+        retry_at: Option<DateTime<Utc>>,
+        dead_letter: bool,
+    },
+}
+
+/// Project incident edges in the same read as their documents. Only
+/// public, active endpoints in the requested workspace are eligible.
+#[derive(Clone, Debug)]
+pub struct LinkProjection<'a> {
+    pub workspace_id: &'a str,
+    pub memory_type: MemoryType,
+    pub relation_types: &'a [&'a str],
+}
+
+#[derive(Default, Debug)]
+pub struct DocumentBatch {
+    pub documents: Vec<MemoryDocument>,
+    /// For each projected node return zero, one, or two links. Two means
+    /// ambiguous. There is no priority or ordering among the returned links.
+    /// An absent key is not proof of an empty neighborhood.
+    pub links: HashMap<String, Vec<MemoryRelation>>,
+}
 
 /// Stored API key record matching `api_keys` (including agent & workspace scope columns).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -218,6 +272,8 @@ pub struct BlobObject {
 /// Embedding vector upsert payload for `VectorStore`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct VectorUpsert {
+    /// Exact memory node revision read before embedding.
+    pub node_revision: i64,
     #[serde(default)]
     pub embedding_id: String,
     pub user_id: String,
@@ -366,6 +422,50 @@ pub struct ConversationFinalizeInput {
     pub finalize_status: String,
     #[serde(default)]
     pub reason: String,
+}
+
+/// Gateway and observed windows have separate idle clocks. Return the same
+/// cutoff the repository must check again under the finalization lock.
+pub fn observed_idle_before() -> DateTime<Utc> {
+    Utc::now() - chrono::Duration::minutes(5)
+}
+
+pub const EVENT_CONVERSATION_FINALIZED: &str = "conversation.finalized";
+
+impl ConversationFinalizeInput {
+    /// Explicit, idle and event-budget finalization share the same task contract.
+    pub fn event(&self) -> memstation_domain::OutboxEvent {
+        let now = Utc::now();
+        let mut payload = HashMap::new();
+        payload.insert("user_id".into(), Value::String(self.user_id.clone()));
+        payload.insert(
+            "workspace_id".into(),
+            Value::String(self.workspace_id.clone()),
+        );
+        payload.insert(
+            "conversation_id".into(),
+            Value::String(self.conversation_id.clone()),
+        );
+        payload.insert(
+            "finalize_status".into(),
+            Value::String(self.finalize_status.clone()),
+        );
+        payload.insert("reason".into(), Value::String(self.reason.clone()));
+
+        memstation_domain::OutboxEvent {
+            id: uuid::Uuid::new_v4().to_string(),
+            user_id: self.user_id.clone(),
+            event_type: EVENT_CONVERSATION_FINALIZED.into(),
+            aggregate_type: "conversation".into(),
+            aggregate_id: self.conversation_id.clone(),
+            payload,
+            status: "pending".into(),
+            available_at: now,
+            processed_at: None,
+            retry_count: 0,
+            created_at: now,
+        }
+    }
 }
 
 /// Input to update conversation pipeline statuses.

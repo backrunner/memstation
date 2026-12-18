@@ -7,7 +7,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use memstation_domain::{
     ConversationListItem, ConversationRecord, ConversationSegment, DomainError, DomainResult,
-    MessageRole, OutboxEvent, UnifiedRequest, UnifiedResponse, personal_workspace_id,
+    MessageRole, UnifiedRequest, UnifiedResponse, personal_workspace_id,
     strip_injected_memory_context,
 };
 use memstation_store::{ConversationFinalizeInput, ConversationRepository};
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-pub const EVENT_CONVERSATION_FINALIZED: &str = "conversation.finalized";
+pub use memstation_store::EVENT_CONVERSATION_FINALIZED;
 
 /// Manages conversation exchange persistence, finalization triggers, and outbox notifications.
 pub struct ConversationService {
@@ -244,36 +244,7 @@ impl ConversationService {
         if input.finalize_status.trim().is_empty() {
             input.finalize_status = "ended".into();
         }
-        let now = Utc::now();
-        let mut payload = HashMap::new();
-        payload.insert("user_id".into(), Value::String(input.user_id.clone()));
-        payload.insert(
-            "workspace_id".into(),
-            Value::String(input.workspace_id.clone()),
-        );
-        payload.insert(
-            "conversation_id".into(),
-            Value::String(input.conversation_id.clone()),
-        );
-        payload.insert(
-            "finalize_status".into(),
-            Value::String(input.finalize_status.clone()),
-        );
-        payload.insert("reason".into(), Value::String(input.reason.clone()));
-
-        let event = OutboxEvent {
-            id: Uuid::new_v4().to_string(),
-            user_id: input.user_id.clone(),
-            event_type: EVENT_CONVERSATION_FINALIZED.into(),
-            aggregate_type: "conversation".into(),
-            aggregate_id: input.conversation_id.clone(),
-            payload,
-            status: "pending".into(),
-            available_at: now,
-            processed_at: None,
-            retry_count: 0,
-            created_at: now,
-        };
+        let event = input.event();
         self.repo.request_finalization(input, event).await
     }
 
@@ -292,13 +263,9 @@ impl ConversationService {
         for conv in timed_out {
             let finalized = self
                 .request_finalization(ConversationFinalizeInput {
-                    user_id: conv.user_id,
-                    workspace_id: conv.workspace_id,
-                    conversation_id: conv.conversation_id,
                     finalize_status: "timeout".into(),
                     reason: "timeout".into(),
-                    idle_before: Some(before),
-                    ..Default::default()
+                    ..conv
                 })
                 .await?;
             if finalized {
@@ -334,8 +301,8 @@ impl ConversationService {
 
 /// Byte range in the rendered segment, including the original role prefix.
 /// Store the structured message boundary so quoted role labels cannot create turns.
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct UserTurnSpan {
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct MessageSpan {
     pub sequence: i32,
     pub start: usize,
     pub end: usize,
@@ -351,8 +318,12 @@ pub(crate) struct SegmentOverlap {
     pub bytes: usize,
 }
 
-pub(crate) fn segment_id(conversation_id: &str, index: i32) -> String {
-    format!("seg:{conversation_id}:{index}")
+/// Unique storage identity shared by the writer and bounded neighbor reads.
+pub fn segment_id(generation: &str, conversation_id: &str, index: i32) -> String {
+    memstation_domain::MemoryGeneration::scoped_id(
+        generation,
+        format!("seg:{conversation_id}:{index}"),
+    )
 }
 
 /// Splits a conversation's messages into deterministic overlapping segments for source indexing.
@@ -372,7 +343,7 @@ pub fn build_conversation_segments(
         lines.push((
             (idx + 1) as i32,
             format!("{}: {text}", msg.role.as_str()),
-            msg.role == MessageRole::User,
+            &msg.role,
         ));
     }
     if lines.is_empty() {
@@ -396,12 +367,13 @@ pub fn build_conversation_segments(
 
         let mut buf = String::new();
         let mut user_turns = Vec::new();
+        let mut assistant_turns = Vec::new();
         let mut prefix = None;
         let mut message_times = serde_json::Map::new();
         let mut message_speakers = serde_json::Map::new();
         let mut end_idx = start_idx;
         while end_idx < lines.len() {
-            let (sequence, line, is_user) = &lines[end_idx];
+            let (sequence, line, role) = &lines[end_idx];
             if !buf.is_empty() && buf.len() + 1 + line.len() > max_chars && end_idx > i {
                 break;
             }
@@ -431,12 +403,15 @@ pub fn build_conversation_segments(
                     message_speakers.insert(sequence.to_string(), json!(n));
                 }
             }
-            if *is_user {
-                user_turns.push(UserTurnSpan {
-                    sequence: *sequence,
-                    start,
-                    end: buf.len(),
-                });
+            let span = MessageSpan {
+                sequence: *sequence,
+                start,
+                end: buf.len(),
+            };
+            match role {
+                MessageRole::User => user_turns.push(span),
+                MessageRole::Assistant => assistant_turns.push(span),
+                MessageRole::System | MessageRole::Tool => {}
             }
             end_idx += 1;
         }
@@ -474,9 +449,12 @@ pub fn build_conversation_segments(
         if !user_turns.is_empty() {
             metadata.insert("user_turn_spans".into(), json!(user_turns));
         }
+        if !assistant_turns.is_empty() {
+            metadata.insert("assistant_turn_spans".into(), json!(assistant_turns));
+        }
 
         segments.push(ConversationSegment {
-            id: segment_id(&conv.conversation_id, seg_index),
+            id: segment_id(generation_id, &conv.conversation_id, seg_index),
             generation_id: generation_id.to_string(),
             user_id: conv.user_id.clone(),
             conversation_id: conv.conversation_id.clone(),

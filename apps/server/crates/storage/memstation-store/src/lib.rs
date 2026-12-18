@@ -702,6 +702,7 @@ mod tests {
                 kind: "slack".into(),
                 external_space_id: "C123".into(),
                 agent_id: agent_detail.agent.id.clone(),
+                allowed_event_types: vec!["message.created".into()],
                 ..Default::default()
             })
             .await
@@ -727,17 +728,22 @@ mod tests {
             }],
             ..Default::default()
         };
+        let observer = crate::Observer {
+            user_id: "u1",
+            agent_id: &agent_detail.agent.id,
+            window_bytes: 8192,
+        };
         let r1 = store
-            .ingest_batch("u1", "idem-1", batch.clone())
+            .ingest_batch(observer, "idem-1", batch.clone())
             .await
             .unwrap();
-        let r2 = store.ingest_batch("u1", "idem-1", batch).await.unwrap();
+        let r2 = store.ingest_batch(observer, "idem-1", batch).await.unwrap();
         assert_eq!(r1.id, r2.id);
         assert_eq!(r1.accepted_sequence, 1);
 
         let win = store
             .open_or_get_window(
-                "u1",
+                observer,
                 WindowInput {
                     workspace_id: project.id.clone(),
                     integration_id: integ.id.clone(),
@@ -749,15 +755,12 @@ mod tests {
             .unwrap();
         assert_eq!(win.stream_id, r1.stream_id);
 
-        store
-            .advance_stream_indexed("u1", &project.id, &r1.stream_id, 1, "gen-active")
-            .await
-            .unwrap();
         let watermarks = store
             .list_stream_watermarks("u1", &project.id)
             .await
             .unwrap();
-        assert_eq!(watermarks[0].indexed, 1);
+        assert_eq!(watermarks[0].accepted, 1);
+        assert_eq!(watermarks[0].indexed, 0);
 
         store
             .upsert_memory_job(MemoryJob {
@@ -844,7 +847,18 @@ mod tests {
             .unwrap();
         assert_eq!(retracted.status, "retracted");
 
-        let overview = store.control_overview("u1", &project.id, 20).await.unwrap();
+        let overview = store
+            .control_overview(
+                &memstation_domain::AccessContext {
+                    user_id: "u1".into(),
+                    workspace_id: project.id.clone(),
+                    is_admin: true,
+                    ..Default::default()
+                },
+                20,
+            )
+            .await
+            .unwrap();
         assert_eq!(overview.receipts.len(), 1);
         assert_eq!(overview.operations.len(), 1);
         assert_eq!(overview.jobs.len(), 1);
@@ -861,6 +875,7 @@ mod tests {
                 workspace_id: project.id.clone(),
                 embedding_model: "text-embedding-3-large".into(),
                 embedding_version: 2,
+                status: "completed".into(),
                 ..Default::default()
             })
             .await
@@ -1379,12 +1394,16 @@ mod tests {
             .await
             .expect("connect to PostgreSQL");
 
+        const EXPECTED_MIGRATIONS: usize = 40;
         let report = run_migrations(&pool, &default_migrations_dir())
             .await
-            .expect("apply all 38 migrations");
+            .expect("apply all migrations");
         assert!(
-            report.applied.len() == 38 || report.skipped.len() == 38,
-            "expected fresh 38 migrations or idempotent rerun, got applied={} skipped={}",
+            matches!(
+                (report.applied.len(), report.skipped.len()),
+                (EXPECTED_MIGRATIONS, 0) | (0, EXPECTED_MIGRATIONS)
+            ),
+            "expected {EXPECTED_MIGRATIONS} new or previously applied migrations, got applied={} skipped={}",
             report.applied.len(),
             report.skipped.len()
         );
@@ -1675,6 +1694,7 @@ mod tests {
                 user_id: uid.clone(),
                 workspace_id: ws.clone(),
                 generation_id: gen_id.into(),
+                node_revision: 1,
                 node_id: allergy_node.clone(),
                 node_type: MemoryType::Fact,
                 category: "health".into(),
@@ -1691,6 +1711,7 @@ mod tests {
                 user_id: uid.clone(),
                 workspace_id: ws.clone(),
                 generation_id: gen_id.into(),
+                node_revision: 1,
                 node_id: trip_node.clone(),
                 node_type: MemoryType::Fact,
                 category: "work".into(),

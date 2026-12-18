@@ -191,13 +191,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn discovers_all_38_server_migrations_in_chronological_order() {
+    fn discovers_all_40_server_migrations_in_chronological_order() {
         let dir = default_migrations_dir();
         let migrations = discover_migrations(&dir).expect("discover server migrations");
         assert_eq!(
             migrations.len(),
-            38,
-            "expected exactly 38 SQL migration files"
+            40,
+            "expected exactly 40 SQL migration files"
         );
 
         assert_eq!(
@@ -205,8 +205,15 @@ mod tests {
             "202603160001_init.sql"
         );
         assert_eq!(
-            migrations.last().unwrap().filename,
-            "202612100001_unified_fact_search_bm25_hnsw.sql"
+            migrations[37..]
+                .iter()
+                .map(|m| m.filename.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "202612100001_unified_fact_search_bm25_hnsw.sql",
+                "202612180001_message_source.sql",
+                "202612180002_ingestion_windows.sql"
+            ]
         );
 
         // Strictly ascending lexicographical order and non-empty SQL + 64-char SHA-256 hex checksums.

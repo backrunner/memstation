@@ -1,0 +1,70 @@
+{
+  "statement": "I mentioned Cedar at work.",
+  "quote": "Cedar",
+  "cases": [
+    {
+      "name": "gateway",
+      "workspace": "team-a",
+      "conversation": "one",
+      "kind": "project",
+      "observed": false,
+      "identity": "a"
+    },
+    {
+      "name": "gateway-merged",
+      "workspace": "team-a",
+      "conversation": "two",
+      "kind": "project",
+      "observed": false,
+      "identity": "a"
+    },
+    {
+      "name": "other-workspace",
+      "workspace": "team-b",
+      "conversation": "one",
+      "kind": "project",
+      "observed": false,
+      "identity": "b"
+    },
+    {
+      "name": "different-kind",
+      "workspace": "team-a",
+      "conversation": "two",
+      "kind": "company",
+      "observed": false,
+      "identity": "c"
+    },
+    {
+      "name": "observed",
+      "workspace": "team-a",
+      "conversation": "first",
+      "kind": "project",
+      "observed": true,
+      "identity": "d"
+    },
+    {
+      "name": "observed-retry",
+      "workspace": "team-a",
+      "conversation": "first",
+      "kind": "project",
+      "observed": true,
+      "identity": "d"
+    },
+    {
+      "name": "second-window",
+      "workspace": "team-a",
+      "conversation": "second",
+      "kind": "project",
+      "observed": true,
+      "identity": "e"
+    },
+    {
+      "name": "other-tenant",
+      "workspace": "team-b",
+      "conversation": "first",
+      "kind": "project",
+      "observed": true,
+      "identity": "f"
+    }
+  ]
+}

@@ -1693,6 +1693,10 @@ fn build_config_snapshot(state: &AppState, settings_snap: &UserSettingsSnapshot)
         serde_json::to_value(&runtime_snap).unwrap_or(Value::Null),
     );
     map.insert("runtime_meta".into(), Value::Object(runtime_meta));
+    map.insert(
+        "semantic_episodes_enabled".into(),
+        json!(state.services.analysis.semantic_episodes_enabled()),
+    );
 
     Value::Object(map)
 }

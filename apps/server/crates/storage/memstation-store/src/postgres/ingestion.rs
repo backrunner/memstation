@@ -1,3 +1,5 @@
+pub(super) mod progress;
+mod windows;
 use crate::ingestion::{self, StoredEvent, should_update_source};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -11,15 +13,65 @@ use uuid::Uuid;
 use crate::postgres::{PostgresStore, decode_json, get_col, map_sqlx_err, resolve_workspace};
 use crate::traits::IngestionRepository;
 
+/// Lock in the same order as batch observation. Retained messages from
+/// other sources are projected again before releasing the stream lock.
+pub(super) async fn retract_window(
+    conn: &mut sqlx::PgConnection,
+    target: &crate::MemoryTombstone,
+) -> DomainResult<()> {
+    let stream = sqlx::query(
+        "SELECT s.id,s.current_conversation_id,s.generation_id
+         FROM memory_streams s JOIN source_messages m ON m.stream_id=s.id
+            AND m.workspace_id=s.workspace_id AND m.user_id=s.user_id
+         WHERE m.user_id=$1 AND m.workspace_id=$2 AND m.partition_id=$3 AND m.id=$4
+            AND NOT m.tombstoned FOR UPDATE OF s",
+    )
+    .bind(&target.user_id)
+    .bind(&target.workspace_id)
+    .bind(&target.partition_id)
+    .bind(&target.target_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| map_sqlx_err("lock retracted stream", e))?;
+    let Some(row) = stream else { return Ok(()) };
+    let id: String = get_col(&row, "id")?;
+    let generation: String = get_col(&row, "generation_id")?;
+    let mut plan = windows::load(
+        conn,
+        &target.user_id,
+        &target.workspace_id,
+        &id,
+        get_col(&row, "current_conversation_id")?,
+        std::slice::from_ref(&target.target_id),
+    )
+    .await?;
+    sqlx::query("SELECT id FROM source_messages WHERE user_id=$1 AND workspace_id=$2 AND partition_id=$3 AND stream_id=$4 AND id=$5 FOR UPDATE")
+        .bind(&target.user_id).bind(&target.workspace_id).bind(&target.partition_id).bind(&id).bind(&target.target_id)
+        .fetch_one(&mut *conn).await.map_err(|e|map_sqlx_err("lock retracted source",e))?;
+    plan.retract(&target.user_id, &target.target_id)?;
+    windows::persist(conn, &target.user_id, &target.workspace_id, &id, &plan).await?;
+    sqlx::query("UPDATE memory_streams SET current_conversation_id=$2 WHERE id=$1")
+        .bind(&id)
+        .bind(&plan.current)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| map_sqlx_err("refresh current window after withdrawal", e))?;
+    progress::advance(conn, &id, &generation).await
+}
+
 #[async_trait]
 impl IngestionRepository for PostgresStore {
+    async fn record_step(&self, step: crate::IngestionStep<'_>) -> DomainResult<()> {
+        progress::record(self, step).await
+    }
     async fn ingest_batch(
         &self,
-        user_id: &str,
+        observer: crate::Observer<'_>,
         idempotency_key: &str,
         batch: IngestBatch,
     ) -> DomainResult<IngestionReceipt> {
-        let workspace_id = resolve_workspace(user_id, &batch.workspace_id);
+        let user_id = observer.user_id;
+        let workspace_id = batch.workspace_id.clone();
         let stream_id = ingestion::stream_id(
             user_id,
             &workspace_id,
@@ -42,7 +94,16 @@ impl IngestionRepository for PostgresStore {
             .map_err(|e| map_sqlx_err("ingest_batch begin", e))?;
 
         // Ensure stream exists and lock it for monotonic sequence allocation.
-        let conv_id = format!("conv:{stream_id}");
+        let namespace = windows::grant(
+            &mut tx,
+            observer,
+            &workspace_id,
+            &batch.integration_id,
+            &batch.external_space_id,
+            &batch.partition_id,
+            &batch.events,
+        )
+        .await?;
         sqlx::query(
             r#"
             INSERT INTO memory_streams (
@@ -50,7 +111,7 @@ impl IngestionRepository for PostgresStore {
                 thread_id, partition_id, accepted_sequence, indexed_sequence,
                 current_conversation_id, generation_id, created_at, updated_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 0, $8, '', NOW(), NOW())
+            VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 0, '', '', NOW(), NOW())
             -- Concurrent first writers can hit the primary key or either unique
             -- index. Resolve the exact scope under the row lock below.
             ON CONFLICT DO NOTHING
@@ -63,7 +124,6 @@ impl IngestionRepository for PostgresStore {
         .bind(&batch.external_space_id)
         .bind(&batch.thread_id)
         .bind(&batch.partition_id)
-        .bind(&conv_id)
         .execute(&mut *tx)
         .await
         .map_err(|e| map_sqlx_err("ingest_batch ensure stream", e))?;
@@ -90,7 +150,6 @@ impl IngestionRepository for PostgresStore {
 
         let actual_stream_id: String = get_col(&stream_row, "id")?;
         let mut accepted_seq: i64 = get_col(&stream_row, "accepted_sequence")?;
-        let indexed_seq: i64 = get_col(&stream_row, "indexed_sequence")?;
         let current_conv_id: String = get_col(&stream_row, "current_conversation_id")?;
         let generation_id: String = get_col(&stream_row, "generation_id")?;
 
@@ -117,29 +176,45 @@ impl IngestionRepository for PostgresStore {
                     "idempotency key reused with different payload".into(),
                 ));
             }
-            let events_json: Value = get_col(&row, "events")?;
-            let last_seq: i64 = get_col(&row, "last_sequence")?;
+            let receipt_id: String = get_col(&row, "id")?;
+            let receipt = progress::lookup(
+                &mut tx,
+                user_id,
+                &workspace_id,
+                &receipt_id,
+                &batch.partition_id,
+                Some(observer.agent_id),
+            )
+            .await?
+            .ok_or(DomainError::AccessConflict)?;
             tx.commit()
                 .await
                 .map_err(|e| map_sqlx_err("ingest_batch replay", e))?;
-            return Ok(IngestionReceipt {
-                id: get_col(&row, "id")?,
-                workspace_id,
-                stream_id: actual_stream_id,
-                partition_id: batch.partition_id,
-                generation_id,
-                accepted_sequence: last_seq,
-                indexed_sequence: indexed_seq,
-                status: "accepted".into(),
-                stage: "ingested".into(),
-                failure_code: String::new(),
-                retry_count: 0,
-                next_retry_at: None,
-                dead_letter: false,
-                events: decode_json(events_json),
-            });
+            return Ok(receipt);
         }
 
+        let ids: Vec<_> = batch
+            .events
+            .iter()
+            .map(|ev| {
+                ingestion::source_id(
+                    user_id,
+                    &workspace_id,
+                    &batch.integration_id,
+                    &ev.source_message_id,
+                )
+            })
+            .collect();
+        let mut plan = windows::load(
+            &mut tx,
+            user_id,
+            &workspace_id,
+            &actual_stream_id,
+            current_conv_id,
+            &ids,
+        )
+        .await?;
+        let mut actors = std::collections::HashMap::new();
         let mut changed_sources = Vec::new();
         let mut first_seq = accepted_seq + 1;
         let mut acceptances = Vec::with_capacity(batch.events.len());
@@ -213,6 +288,7 @@ impl IngestionRepository for PostgresStore {
             };
             let ev_payload = serde_json::to_value(ev)
                 .map_err(|_| DomainError::Validation("invalid source event".into()))?;
+            let mut conversation_id = String::new();
             if update {
                 if was_present {
                     changed_sources.push(msg_row_id.clone());
@@ -220,11 +296,19 @@ impl IngestionRepository for PostgresStore {
                 let occurred_at = DateTime::parse_from_rfc3339(ev.occurred_at.trim())
                     .map_err(|_| DomainError::Validation("invalid event timestamp".into()))?
                     .with_timezone(&Utc);
-                let speaker_actor = ev
-                    .speaker
-                    .as_ref()
-                    .map(|s| s.actor_id.as_str())
-                    .unwrap_or_default();
+                let speaker_actor = windows::observe_actor(
+                    &mut tx,
+                    user_id,
+                    &workspace_id,
+                    &namespace,
+                    ev,
+                    &mut actors,
+                )
+                .await?;
+                let entry = (ev.event_type != "message.deleted")
+                    .then(|| ingestion::windows::Entry::decode(ev, &msg_row_id, &speaker_actor))
+                    .transpose()?;
+                conversation_id = plan.observe(observer, &msg_row_id, entry)?;
                 let parts_json = serde_json::to_value(&ev.parts).unwrap_or_else(|_| json!([]));
                 let reply_json = ev
                     .reply_to
@@ -287,9 +371,9 @@ impl IngestionRepository for PostgresStore {
                     id, user_id, workspace_id, integration_id, external_event_id,
                     source_message_id, source_revision, stream_id, sequence_num,
                     event_type, payload_hash, payload, conversation_id,
-                    processing_conversation_id, operation_id, created_at, updated_at
+                    processing_conversation_id, processing_skipped, operation_id, created_at, updated_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, '', '', NOW(), NOW())
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13, $13='', '', NOW(), NOW())
                 "#,
             )
             .bind(Uuid::new_v4().to_string())
@@ -304,13 +388,13 @@ impl IngestionRepository for PostgresStore {
             .bind(&ev.event_type)
             .bind(&ev_hash)
             .bind(&ev_payload)
-            .bind(&current_conv_id)
+            .bind(&conversation_id)
             .execute(&mut *tx)
             .await
             .map_err(|e| map_sqlx_err("ingest_batch insert source_events", e))?;
 
             acceptances.push(EventAcceptance {
-                conversation_id: current_conv_id.clone(),
+                conversation_id,
                 event_id: ev.event_id.clone(),
                 message_id: msg_row_id,
                 status: "accepted".into(),
@@ -318,6 +402,7 @@ impl IngestionRepository for PostgresStore {
             });
         }
 
+        windows::persist(&mut tx, user_id, &workspace_id, &actual_stream_id, &plan).await?;
         if !changed_sources.is_empty() {
             // Keep the documents and history for audit while blocking online
             // retrieval in this same transaction. Ignore superseded links.
@@ -342,10 +427,11 @@ impl IngestionRepository for PostgresStore {
         }
 
         sqlx::query(
-            "UPDATE memory_streams SET accepted_sequence = $2, updated_at = NOW() WHERE id = $1",
+            "UPDATE memory_streams SET accepted_sequence = $2, current_conversation_id=$3, updated_at = NOW() WHERE id = $1",
         )
         .bind(&actual_stream_id)
         .bind(accepted_seq)
+        .bind(&plan.current)
         .execute(&mut *tx)
         .await
         .map_err(|e| map_sqlx_err("ingest_batch update stream sequence", e))?;
@@ -376,192 +462,169 @@ impl IngestionRepository for PostgresStore {
         .await
         .map_err(|e| map_sqlx_err("ingest_batch insert receipt", e))?;
 
+        progress::advance(&mut tx, &actual_stream_id, &generation_id).await?;
+        let receipt = progress::lookup(
+            &mut tx,
+            user_id,
+            &workspace_id,
+            &receipt_id,
+            &batch.partition_id,
+            Some(observer.agent_id),
+        )
+        .await?
+        .ok_or(DomainError::AccessConflict)?;
         tx.commit()
             .await
             .map_err(|e| map_sqlx_err("ingest_batch commit", e))?;
-
-        Ok(IngestionReceipt {
-            id: receipt_id,
-            workspace_id,
-            stream_id: actual_stream_id,
-            partition_id: batch.partition_id,
-            generation_id,
-            accepted_sequence: accepted_seq,
-            indexed_sequence: indexed_seq,
-            status: "accepted".into(),
-            stage: "ingested".into(),
-            failure_code: String::new(),
-            retry_count: 0,
-            next_retry_at: None,
-            dead_letter: false,
-            events: acceptances,
-        })
+        Ok(receipt)
     }
 
     async fn get_receipt(
         &self,
-        user_id: &str,
-        workspace_id: &str,
+        access: &memstation_domain::AccessContext,
         receipt_id: &str,
     ) -> DomainResult<Option<IngestionReceipt>> {
-        let ws = resolve_workspace(user_id, workspace_id);
-        let row = sqlx::query(
-            r#"
-            SELECT r.id, r.workspace_id, r.stream_id, r.partition_id, r.last_sequence, r.events,
-                   s.indexed_sequence, s.generation_id
-            FROM ingestion_receipts r
-            JOIN memory_streams s ON s.id = r.stream_id
-            WHERE r.user_id = $1 AND r.workspace_id = $2 AND r.id = $3
-            "#,
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| map_sqlx_err("get_receipt acquire", e))?;
+        progress::lookup(
+            &mut conn,
+            &access.user_id,
+            &access.workspace_id,
+            receipt_id,
+            &access.partition_id,
+            (!access.is_admin).then_some(access.agent_id.as_str()),
         )
-        .bind(user_id)
-        .bind(&ws)
-        .bind(receipt_id)
-        .fetch_optional(&self.pool)
         .await
-        .map_err(|e| map_sqlx_err("get_receipt", e))?;
-
-        match row {
-            Some(r) => {
-                let events_val: Value = get_col(&r, "events")?;
-                Ok(Some(IngestionReceipt {
-                    id: get_col(&r, "id")?,
-                    workspace_id: get_col(&r, "workspace_id")?,
-                    stream_id: get_col(&r, "stream_id")?,
-                    partition_id: get_col(&r, "partition_id")?,
-                    generation_id: get_col(&r, "generation_id")?,
-                    accepted_sequence: get_col(&r, "last_sequence")?,
-                    indexed_sequence: get_col(&r, "indexed_sequence")?,
-                    status: "accepted".into(),
-                    stage: "ingested".into(),
-                    failure_code: String::new(),
-                    retry_count: 0,
-                    next_retry_at: None,
-                    dead_letter: false,
-                    events: decode_json(events_val),
-                }))
-            }
-            None => Ok(None),
-        }
     }
 
     async fn list_receipts(
         &self,
-        user_id: &str,
-        workspace_id: &str,
+        access: &memstation_domain::AccessContext,
         limit: usize,
     ) -> DomainResult<Vec<IngestionReceipt>> {
-        let ws = resolve_workspace(user_id, workspace_id);
-        let limit = if limit == 0 { 50 } else { limit as i64 };
-        let rows = sqlx::query(
-            r#"
-            SELECT r.id, r.workspace_id, r.stream_id, r.partition_id, r.last_sequence, r.events,
-                   s.indexed_sequence, s.generation_id
-            FROM ingestion_receipts r
-            JOIN memory_streams s ON s.id = r.stream_id
-            WHERE r.user_id = $1 AND r.workspace_id = $2
-            ORDER BY r.created_at DESC
-            LIMIT $3
-            "#,
-        )
-        .bind(user_id)
-        .bind(&ws)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| map_sqlx_err("list_receipts", e))?;
-
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let events_val: Value = get_col(&r, "events")?;
-            out.push(IngestionReceipt {
-                id: get_col(&r, "id")?,
-                workspace_id: get_col(&r, "workspace_id")?,
-                stream_id: get_col(&r, "stream_id")?,
-                partition_id: get_col(&r, "partition_id")?,
-                generation_id: get_col(&r, "generation_id")?,
-                accepted_sequence: get_col(&r, "last_sequence")?,
-                indexed_sequence: get_col(&r, "indexed_sequence")?,
-                status: "accepted".into(),
-                stage: "ingested".into(),
-                failure_code: String::new(),
-                retry_count: 0,
-                next_retry_at: None,
-                dead_letter: false,
-                events: decode_json(events_val),
-            });
-        }
-        Ok(out)
+        let rows = sqlx::query(progress::RECEIPTS)
+            .bind(&access.user_id)
+            .bind(&access.workspace_id)
+            .bind(None::<&str>)
+            .bind(if limit == 0 { 50 } else { limit as i64 })
+            .bind(&access.partition_id)
+            .bind((!access.is_admin).then_some(access.agent_id.as_str()))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_sqlx_err("list_receipts", e))?;
+        rows.iter().map(progress::receipt).collect()
     }
 
     async fn open_or_get_window(
         &self,
-        user_id: &str,
+        observer: crate::Observer<'_>,
         input: WindowInput,
     ) -> DomainResult<ConversationWindow> {
-        let workspace_id = resolve_workspace(user_id, &input.workspace_id);
+        let user_id = observer.user_id;
+        let workspace_id = &input.workspace_id;
         let stream_id = ingestion::stream_id(
             user_id,
-            &workspace_id,
+            workspace_id,
             &input.integration_id,
             &input.external_space_id,
             &input.thread_id,
             &input.partition_id,
         );
-        let conv_id = format!("conv:{stream_id}");
-        let row = sqlx::query(
-            r#"
-            INSERT INTO memory_streams (
-                id, user_id, workspace_id, integration_id, external_space_id,
-                thread_id, partition_id, accepted_sequence, indexed_sequence,
-                current_conversation_id, generation_id, created_at, updated_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 0, $8, '', NOW(), NOW())
-            ON CONFLICT (user_id, workspace_id, integration_id, external_space_id, thread_id, partition_id)
-            DO UPDATE SET updated_at = memory_streams.updated_at
-            RETURNING id, workspace_id, partition_id, current_conversation_id
-            "#,
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin observed window", e))?;
+        windows::grant(
+            &mut tx,
+            observer,
+            workspace_id,
+            &input.integration_id,
+            &input.external_space_id,
+            &input.partition_id,
+            &[],
         )
-        .bind(&stream_id)
-        .bind(user_id)
-        .bind(&workspace_id)
-        .bind(&input.integration_id)
-        .bind(&input.external_space_id)
-        .bind(&input.thread_id)
-        .bind(&input.partition_id)
-        .bind(&conv_id)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| map_sqlx_err("open_or_get_window", e))?;
+        .await?;
+        let row=sqlx::query(
+            "INSERT INTO memory_streams(id,user_id,workspace_id,integration_id,external_space_id,thread_id,partition_id)
+            VALUES ($1,$2,$3,$4,$5,$6,$7)
+            ON CONFLICT(user_id,workspace_id,integration_id,external_space_id,thread_id,partition_id)
+            DO UPDATE SET updated_at=memory_streams.updated_at
+            RETURNING id,current_conversation_id"
+        ).bind(&stream_id).bind(user_id).bind(workspace_id).bind(&input.integration_id)
+            .bind(&input.external_space_id).bind(&input.thread_id).bind(&input.partition_id)
+            .fetch_one(&mut *tx).await.map_err(|e|map_sqlx_err("open observed stream",e))?;
+        let stream: String = get_col(&row, "id")?;
+        let mut plan = windows::load(
+            &mut tx,
+            user_id,
+            workspace_id,
+            &stream,
+            get_col(&row, "current_conversation_id")?,
+            &[],
+        )
+        .await?;
+        let view = plan.open(observer).view(workspace_id, &stream);
+        windows::persist(&mut tx, user_id, workspace_id, &stream, &plan).await?;
+        sqlx::query("UPDATE memory_streams SET current_conversation_id=$2 WHERE id=$1")
+            .bind(&stream)
+            .bind(&view.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("set current observed window", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit observed window", e))?;
+        Ok(view)
+    }
 
+    async fn observed_window(
+        &self,
+        observer: crate::Observer<'_>,
+        workspace_id: &str,
+        window_id: &str,
+    ) -> DomainResult<ConversationWindow> {
+        let row=sqlx::query(
+            "SELECT c.write_revision,c.finalize_status,c.partition_id,c.ingestion_stream_id
+             FROM conversations c JOIN memory_streams s
+                ON c.ingestion_stream_id=s.id AND c.user_id=s.user_id AND c.workspace_id=s.workspace_id
+             JOIN integration_agent_grants g
+                ON g.integration_id=s.integration_id AND g.user_id=s.user_id AND g.workspace_id=s.workspace_id
+             JOIN integrations i ON i.user_id=s.user_id AND i.id=s.integration_id
+             WHERE c.user_id=$1 AND c.workspace_id=$2 AND c.id=$3 AND g.agent_id=$4
+                AND i.status='active' AND jsonb_array_length(g.allowed_event_types)>0"
+        ).bind(observer.user_id).bind(workspace_id).bind(window_id).bind(observer.agent_id)
+            .fetch_optional(&self.pool).await.map_err(|e|map_sqlx_err("get observed window",e))?
+            .ok_or(DomainError::AccessNotFound)?;
         Ok(ConversationWindow {
-            id: get_col(&row, "current_conversation_id")?,
-            workspace_id: get_col(&row, "workspace_id")?,
+            id: window_id.into(),
+            workspace_id: workspace_id.into(),
+            stream_id: get_col(&row, "ingestion_stream_id")?,
             partition_id: get_col(&row, "partition_id")?,
-            stream_id: get_col(&row, "id")?,
-            revision: 1,
-            status: "active".into(),
+            revision: get_col(&row, "write_revision")?,
+            status: get_col(&row, "finalize_status")?,
         })
     }
 
     async fn get_source_record(
         &self,
-        user_id: &str,
-        workspace_id: &str,
+        access: &memstation_domain::AccessContext,
         source_id: &str,
     ) -> DomainResult<Option<SourceRecord>> {
-        let ws = resolve_workspace(user_id, workspace_id);
         let row = sqlx::query(
             r#"
             SELECT id, workspace_id, partition_id, integration_id, revision,
                    speaker_actor_id, parts, reply_to, occurred_at
             FROM source_messages
-            WHERE user_id = $1 AND workspace_id = $2 AND id = $3 AND tombstoned = FALSE AND content_status = 'active'
+            WHERE user_id = $1 AND workspace_id = $2 AND id = $3 AND partition_id=$4 AND tombstoned = FALSE AND content_status = 'active'
             "#,
         )
-        .bind(user_id)
-        .bind(&ws)
-        .bind(source_id)
+        .bind(&access.user_id)
+        .bind(&access.workspace_id)
+        .bind(source_id).bind(&access.partition_id)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| map_sqlx_err("get_source_record", e))?;
@@ -588,25 +651,23 @@ impl IngestionRepository for PostgresStore {
 
     async fn list_source_records(
         &self,
-        user_id: &str,
-        workspace_id: &str,
+        access: &memstation_domain::AccessContext,
         limit: usize,
     ) -> DomainResult<Vec<SourceRecord>> {
-        let ws = resolve_workspace(user_id, workspace_id);
         let limit = if limit == 0 { 50 } else { limit as i64 };
         let rows = sqlx::query(
             r#"
             SELECT id, workspace_id, partition_id, integration_id, revision,
                    speaker_actor_id, parts, reply_to, occurred_at
             FROM source_messages
-            WHERE user_id = $1 AND workspace_id = $2 AND tombstoned = FALSE AND content_status = 'active'
+            WHERE user_id = $1 AND workspace_id = $2 AND partition_id=$4 AND tombstoned = FALSE AND content_status = 'active'
             ORDER BY occurred_at DESC
             LIMIT $3
             "#,
         )
-        .bind(user_id)
-        .bind(&ws)
-        .bind(limit)
+        .bind(&access.user_id)
+        .bind(&access.workspace_id)
+        .bind(limit).bind(&access.partition_id)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| map_sqlx_err("list_source_records", e))?;
@@ -661,41 +722,6 @@ impl IngestionRepository for PostgresStore {
             });
         }
         Ok(out)
-    }
-
-    async fn advance_stream_indexed(
-        &self,
-        user_id: &str,
-        workspace_id: &str,
-        stream_id: &str,
-        indexed_sequence: i64,
-        generation_id: &str,
-    ) -> DomainResult<()> {
-        let ws = resolve_workspace(user_id, workspace_id);
-        let result = sqlx::query(
-            r#"
-            UPDATE memory_streams
-            SET indexed_sequence = GREATEST(indexed_sequence, $4),
-                generation_id = CASE WHEN $4 >= indexed_sequence AND $5 <> '' THEN $5 ELSE generation_id END,
-                updated_at = NOW()
-            WHERE user_id = $1 AND workspace_id = $2 AND id = $3
-              AND $4 BETWEEN 0 AND accepted_sequence
-            "#,
-        )
-        .bind(user_id)
-        .bind(&ws)
-        .bind(stream_id)
-        .bind(indexed_sequence)
-        .bind(generation_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| map_sqlx_err("advance_stream_indexed", e))?;
-        if result.rows_affected() == 0 {
-            return Err(DomainError::Conflict(
-                "invalid stream or index watermark".into(),
-            ));
-        }
-        Ok(())
     }
 
     async fn upsert_memory_job(&self, mut job: MemoryJob) -> DomainResult<MemoryJob> {

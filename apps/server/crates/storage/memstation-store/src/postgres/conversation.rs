@@ -2,10 +2,11 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use memstation_domain::{
     ConversationListItem, ConversationRecord, ConversationSegment, DomainError, DomainResult,
-    MessageRole, Mode, OutboxEvent, Protocol, Provider, TokenUsageStats, UnifiedMessage,
-    UsageRecord, decode_stored_tool_result, stored_tool_result_payload,
+    MessageRole, MessageSource, Mode, OutboxEvent, Protocol, Provider, TokenUsageStats,
+    UnifiedMessage, UsageRecord, decode_stored_tool_result, stored_tool_result_payload,
 };
 use serde_json::{Value, json};
+use sqlx::types::Json;
 use uuid::Uuid;
 
 use crate::models::{ConversationFinalizeInput, ConversationStateUpdate, TokenUsageRecord};
@@ -14,7 +15,114 @@ use crate::postgres::{
 };
 use crate::traits::ConversationRepository;
 
+pub(super) fn decode_message(row: &sqlx::postgres::PgRow) -> DomainResult<UnifiedMessage> {
+    let source: Option<Json<MessageSource>> = get_col(row, "message_source")?;
+    let role: String = get_col(row, "role")?;
+    let result = get_col(row, "tool_result")?;
+    Ok(UnifiedMessage {
+        source: source.map(|Json(value)| value),
+        role: MessageRole::parse(&role),
+        text: get_col(row, "text_content")?,
+        blocks: decode_json(get_col(row, "content_blocks")?),
+        tool_calls: decode_json(get_col(row, "tool_calls")?),
+        tool_results: decode_stored_tool_result(&result).into_iter().collect(),
+        metadata: decode_json_map(get_col(row, "provider_payload")?),
+    })
+}
+
 impl PostgresStore {
+    pub(super) async fn write_message(
+        conn: &mut sqlx::PgConnection,
+        conversation: &ConversationRecord,
+        workspace_id: &str,
+        seq: i32,
+        msg: &UnifiedMessage,
+    ) -> DomainResult<()> {
+        let msg_id = format!("{}:{}", conversation.conversation_id, seq);
+        let blocks = serde_json::to_value(&msg.blocks).unwrap_or_else(|_| json!([]));
+        let calls = serde_json::to_value(&msg.tool_calls).unwrap_or_else(|_| json!([]));
+        let result = stored_tool_result_payload(&msg.tool_results);
+        let payload = serde_json::to_value(&msg.metadata).unwrap_or_else(|_| json!({}));
+
+        sqlx::query(
+            r#"
+                INSERT INTO messages (
+                    id, user_id, workspace_id, partition_id, conversation_id, role,
+                    content_blocks, text_content, tool_calls, tool_result,
+                    provider_payload, sequence_num, message_source, created_at, updated_at
+                )
+                VALUES ($1, $2, $3, '', $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW(), NOW())
+                ON CONFLICT (user_id, conversation_id, sequence_num) DO UPDATE SET
+                    role = EXCLUDED.role,
+                    content_blocks = EXCLUDED.content_blocks,
+                    text_content = EXCLUDED.text_content,
+                    tool_calls = EXCLUDED.tool_calls,
+                    tool_result = EXCLUDED.tool_result,
+                    provider_payload = EXCLUDED.provider_payload,
+                    message_source = EXCLUDED.message_source,
+                    updated_at = NOW()
+                "#,
+        )
+        .bind(&msg_id)
+        .bind(&conversation.user_id)
+        .bind(workspace_id)
+        .bind(&conversation.conversation_id)
+        .bind(msg.role.as_str())
+        .bind(&blocks)
+        .bind(&msg.text)
+        .bind(&calls)
+        .bind(&result)
+        .bind(&payload)
+        .bind(seq)
+        .bind(msg.source.as_ref().map(Json))
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| map_sqlx_err("persist_exchange upsert message", e))?;
+        Ok(())
+    }
+
+    pub(super) async fn write_finalization(
+        conn: &mut sqlx::PgConnection,
+        mut event: OutboxEvent,
+    ) -> DomainResult<()> {
+        if event.id.is_empty() {
+            event.id = Uuid::new_v4().to_string();
+        }
+        if event.status.is_empty() {
+            event.status = "pending".into();
+        }
+        let available = if event.available_at.timestamp() == 0 {
+            Utc::now()
+        } else {
+            event.available_at
+        };
+        let payload = serde_json::to_value(&event.payload).unwrap_or_else(|_| json!({}));
+
+        sqlx::query(
+            r#"
+            INSERT INTO outbox_events (
+                id, user_id, event_type, aggregate_type, aggregate_id, payload,
+                status, available_at, retry_count, created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW())
+            ON CONFLICT (id) DO NOTHING
+            "#,
+        )
+        .bind(&event.id)
+        .bind(&event.user_id)
+        .bind(&event.event_type)
+        .bind(&event.aggregate_type)
+        .bind(&event.aggregate_id)
+        .bind(&payload)
+        .bind(&event.status)
+        .bind(available)
+        .bind(event.retry_count)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| map_sqlx_err("request_finalization enqueue outbox", e))?;
+        Ok(())
+    }
+
     async fn insert_usage(
         conn: &mut sqlx::PgConnection,
         mut usage: TokenUsageRecord,
@@ -60,7 +168,7 @@ impl PostgresStore {
         let rows = sqlx::query(
             r#"
             SELECT role, content_blocks, COALESCE(text_content, '') AS text_content,
-                   tool_calls, tool_result, provider_payload
+                   tool_calls, tool_result, provider_payload, message_source
             FROM messages
             WHERE user_id = $1 AND workspace_id = $2 AND conversation_id = $3
             ORDER BY sequence_num ASC, created_at ASC
@@ -73,30 +181,7 @@ impl PostgresStore {
         .await
         .map_err(|e| map_sqlx_err("load_conversation_messages", e))?;
 
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let role_str: String = get_col(&r, "role")?;
-            let blocks_val: Value = get_col(&r, "content_blocks")?;
-            let text: String = get_col(&r, "text_content")?;
-            let tool_calls_val: Value = get_col(&r, "tool_calls")?;
-            let tool_result_val: Value = get_col(&r, "tool_result")?;
-            let provider_payload: Value = get_col(&r, "provider_payload")?;
-
-            let mut tool_results = Vec::new();
-            if let Some(tr) = decode_stored_tool_result(&tool_result_val) {
-                tool_results.push(tr);
-            }
-            out.push(UnifiedMessage {
-                source: None,
-                role: MessageRole::parse(&role_str),
-                text,
-                blocks: decode_json(blocks_val),
-                tool_calls: decode_json(tool_calls_val),
-                tool_results,
-                metadata: decode_json_map(provider_payload),
-            });
-        }
-        Ok(out)
+        rows.iter().map(decode_message).collect()
     }
 
     async fn load_conversation_segments(
@@ -218,6 +303,7 @@ impl ConversationRepository for PostgresStore {
             WHERE conversations.user_id = EXCLUDED.user_id
               AND conversations.workspace_id = EXCLUDED.workspace_id
               AND conversations.agent_id = EXCLUDED.agent_id
+              AND conversations.ingestion_stream_id IS NULL
               AND conversations.finalize_status = 'active'
               AND ($5::bigint IS NULL OR conversations.write_revision = $5)
             "#,
@@ -243,45 +329,7 @@ impl ConversationRepository for PostgresStore {
         }
 
         for (idx, msg) in conversation.messages.iter().enumerate() {
-            let seq = (idx as i32) + 1;
-            let msg_id = format!("{}:{}", conversation.conversation_id, seq);
-            let blocks = serde_json::to_value(&msg.blocks).unwrap_or_else(|_| json!([]));
-            let calls = serde_json::to_value(&msg.tool_calls).unwrap_or_else(|_| json!([]));
-            let result = stored_tool_result_payload(&msg.tool_results);
-            let payload = serde_json::to_value(&msg.metadata).unwrap_or_else(|_| json!({}));
-
-            sqlx::query(
-                r#"
-                INSERT INTO messages (
-                    id, user_id, workspace_id, partition_id, conversation_id, role,
-                    content_blocks, text_content, tool_calls, tool_result,
-                    provider_payload, sequence_num, created_at, updated_at
-                )
-                VALUES ($1, $2, $3, '', $4, $5, $6, $7, $8, $9, $10, $11, NOW(), NOW())
-                ON CONFLICT (user_id, conversation_id, sequence_num) DO UPDATE SET
-                    role = EXCLUDED.role,
-                    content_blocks = EXCLUDED.content_blocks,
-                    text_content = EXCLUDED.text_content,
-                    tool_calls = EXCLUDED.tool_calls,
-                    tool_result = EXCLUDED.tool_result,
-                    provider_payload = EXCLUDED.provider_payload,
-                    updated_at = NOW()
-                "#,
-            )
-            .bind(&msg_id)
-            .bind(&conversation.user_id)
-            .bind(&workspace_id)
-            .bind(&conversation.conversation_id)
-            .bind(msg.role.as_str())
-            .bind(&blocks)
-            .bind(&msg.text)
-            .bind(&calls)
-            .bind(&result)
-            .bind(&payload)
-            .bind(seq)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| map_sqlx_err("persist_exchange upsert message", e))?;
+            Self::write_message(&mut tx, &conversation, &workspace_id, idx as i32 + 1, msg).await?;
         }
 
         if let Some(usage) = TokenUsageRecord::for_exchange(&conversation) {
@@ -326,7 +374,7 @@ impl ConversationRepository for PostgresStore {
                    mode, finalize_status, summary_status, analysis_status,
                    metadata, created_at, updated_at
             FROM conversations
-            WHERE user_id = $1 AND id = $2
+            WHERE user_id = $1 AND id = $2 AND finalize_status <> 'invalidated'
             "#,
         )
         .bind(user_id)
@@ -418,7 +466,7 @@ impl ConversationRepository for PostgresStore {
                    (SELECT COALESCE(SUM(u.total_tokens), 0)::INT FROM token_usages u
                     WHERE u.user_id = c.user_id AND u.workspace_id = c.workspace_id AND u.conversation_id = c.id) AS total_tokens
             FROM conversations c
-            WHERE c.user_id = $1 AND c.workspace_id = $2
+            WHERE c.user_id = $1 AND c.workspace_id = $2 AND c.finalize_status <> 'invalidated'
             ORDER BY c.updated_at DESC
             LIMIT $3
             "#,
@@ -454,34 +502,56 @@ impl ConversationRepository for PostgresStore {
         Ok(out)
     }
 
+    /// Keyset page over closed, current conversations. Excludes live windows
+    /// and superseded sources. Never apply the UI's recent-history limit.
+    async fn rebuild_conversation_page(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        after: &str,
+        limit: usize,
+    ) -> DomainResult<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT id FROM conversations
+             WHERE user_id=$1 AND workspace_id=$2 AND id COLLATE \"C\" > $3
+               AND finalize_status NOT IN ('active','invalidated')
+             ORDER BY id COLLATE \"C\" LIMIT $4",
+        )
+        .bind(user_id)
+        .bind(workspace_id)
+        .bind(after)
+        .bind(limit.min(1000) as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("list closed source windows for rebuild", e))
+    }
+
     async fn list_timed_out_conversations(
         &self,
         before: DateTime<Utc>,
         limit: usize,
-    ) -> DomainResult<Vec<ConversationRecord>> {
+    ) -> DomainResult<Vec<ConversationFinalizeInput>> {
         let limit = if limit == 0 { 50 } else { limit as i64 };
         let rows = sqlx::query(
-            r#"
-            SELECT id, user_id
-            FROM conversations
-            WHERE finalize_status = 'active' AND updated_at <= $1
-            ORDER BY updated_at ASC
-            LIMIT $2
-            "#,
-        )
-        .bind(before)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| map_sqlx_err("list_timed_out_conversations", e))?;
-
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let uid: String = get_col(&r, "user_id")?;
-            let cid: String = get_col(&r, "id")?;
-            out.push(self.get_conversation(&uid, &cid).await?);
-        }
-        Ok(out)
+            "SELECT id, user_id, workspace_id,
+                CASE WHEN ingestion_stream_id IS NULL THEN $1::timestamptz ELSE $3::timestamptz END AS cutoff
+             FROM conversations
+             WHERE finalize_status='active' AND updated_at <=
+                CASE WHEN ingestion_stream_id IS NULL THEN $1 ELSE $3 END
+             ORDER BY updated_at ASC LIMIT $2"
+        ).bind(before).bind(limit).bind(crate::observed_idle_before()).fetch_all(&self.pool)
+            .await.map_err(|e|map_sqlx_err("list_timed_out_conversations",e))?;
+        rows.iter()
+            .map(|r| {
+                Ok(ConversationFinalizeInput {
+                    user_id: get_col(r, "user_id")?,
+                    workspace_id: get_col(r, "workspace_id")?,
+                    conversation_id: get_col(r, "id")?,
+                    idle_before: Some(get_col(r, "cutoff")?),
+                    ..Default::default()
+                })
+            })
+            .collect()
     }
 
     async fn replace_segments(
@@ -574,7 +644,7 @@ impl ConversationRepository for PostgresStore {
     async fn request_finalization(
         &self,
         input: ConversationFinalizeInput,
-        mut event: OutboxEvent,
+        event: OutboxEvent,
     ) -> DomainResult<bool> {
         let status = if input.finalize_status.trim().is_empty() {
             "ended"
@@ -618,41 +688,7 @@ impl ConversationRepository for PostgresStore {
             return Ok(false);
         }
 
-        if event.id.is_empty() {
-            event.id = Uuid::new_v4().to_string();
-        }
-        if event.status.is_empty() {
-            event.status = "pending".into();
-        }
-        let available = if event.available_at.timestamp() == 0 {
-            Utc::now()
-        } else {
-            event.available_at
-        };
-        let payload = serde_json::to_value(&event.payload).unwrap_or_else(|_| json!({}));
-
-        sqlx::query(
-            r#"
-            INSERT INTO outbox_events (
-                id, user_id, event_type, aggregate_type, aggregate_id, payload,
-                status, available_at, retry_count, created_at, updated_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW())
-            ON CONFLICT (id) DO NOTHING
-            "#,
-        )
-        .bind(&event.id)
-        .bind(&event.user_id)
-        .bind(&event.event_type)
-        .bind(&event.aggregate_type)
-        .bind(&event.aggregate_id)
-        .bind(&payload)
-        .bind(&event.status)
-        .bind(available)
-        .bind(event.retry_count)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| map_sqlx_err("request_finalization enqueue outbox", e))?;
+        Self::write_finalization(&mut tx, event).await?;
 
         tx.commit()
             .await
@@ -668,7 +704,7 @@ impl ConversationRepository for PostgresStore {
                 summary_status = COALESCE($4, summary_status),
                 analysis_status = COALESCE($5, analysis_status),
                 updated_at = NOW()
-            WHERE user_id = $1 AND id = $2 AND workspace_id = $6
+            WHERE user_id = $1 AND id = $2 AND workspace_id = $6 AND finalize_status <> 'invalidated'
             "#,
         )
         .bind(&input.user_id)
