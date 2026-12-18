@@ -75,13 +75,21 @@ flowchart LR
   Admin --> Memories
 ```
 
-1. Gateway normalizes requests, recalls context and persists conversations and usage.
-2. Finalization writes an outbox event. Scheduler and workers generate summaries,
-   analyze facts and impressions, consolidate Key Memory and create embeddings.
-3. Server-side validation checks structure, scope and source citations. Checkpoints
-   make retries repeatable; version checks protect manual corrections.
-4. Later requests retrieve memories within their authorized scope. Manager exposes
-   the source, history and editing controls.
+1. The gateway normalizes requests, recalls context and persists conversations and usage.
+   Integrations can also submit [observed events](docs/contracts/memory-service.md)
+   with a speaker, time and source revision. An acceptance receipt records the write.
+2. Closing a window queues the same Worker processing used by the gateway.
+   Raw segments retain their exact message ranges. The configured policy determines
+   which additional summaries, facts, impressions or entity mentions to extract.
+3. The indexed position advances once every earlier event in the stream has
+   finished processing. Rebuilding checks the source and node revisions again
+   before switching the active index. See [window processing](docs/architecture/memory-processing.md#observed-windows).
+4. Later requests retrieve memories within their authorized scope. A leading
+   summary can help rank a [corroborated fact](docs/architecture/graph-memory.md#summary-support).
+   The gateway can keep verified replies, follow-up choices and dated reports
+   with their original context within the prompt budget. The [storage checks](docs/guides/ci.md#storage-contracts)
+   cover both source visibility and follow-up reads. Manager exposes the source,
+   history and editing controls.
 
 Run both the scheduler and workers for queue recovery. Each Redis delivery has
 a 20-second heartbeat. The scheduler reclaims deliveries after 120 seconds
@@ -93,6 +101,13 @@ The pure-Rust server ships as one binary with `serve`, `worker`, `scheduler`, `m
 `seed`, `extractor`, `reranker`, and `eval` roles — with zero Go or Python runtime dependencies. SvelteKit Manager runs separately with encrypted server-side sessions.
 See [architecture](docs/architecture/overview.md), [LLM generation](docs/architecture/llm-memory.md) and
 [graph memory](docs/architecture/graph-memory.md) for details and current limits.
+
+For questions about totals, possessions, elapsed time or repeated activities,
+[context selection](docs/architecture/memory-processing.md) keeps original
+messages, dates and sources together within the configured budget. A related
+first-person account can take the place of a general question or a duplicate
+reply. The reader still needs to decide whether two mentions describe the
+same item or event.
 
 Memory-quality candidates use a [manual, offline acceptance check](apps/server/tests/eval/README.md#candidate-acceptance-before-replacement)
 with a frozen cohort, per-case regression protection and explicit token budgets.
@@ -171,9 +186,13 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 | Open-source scope | [Publication policy and licensing boundaries](docs/guides/open-source.md), [third-party notices](THIRD_PARTY_NOTICES.md) |
 
 Retrieval benchmarks are manual diagnostic runs, outside default CI/nightly gates.
-Native golden data ships in the repository; external LOCOMO and LongMemEval datasets
-are downloaded separately. Deterministic test vectors demonstrate the evaluation
-pipeline, not real-model retrieval quality.
+Native golden data ships in the repository. Download external datasets separately.
+The [observed-history replay](apps/server/tests/eval/README.md#observed-history-replay)
+checks the original turns, indexing progress and selected evidence independently.
+It requires an isolated service and uses a temporary scoped key per history.
+Local fixtures with deterministic providers test the pipeline mechanics.
+The [daily chat suite](apps/server/tests/eval/README.md#daily-chat-multilingual-suite)
+checks evidence references within each history before sampling or calling a model.
 
 Real-model quality and production-scale latency remain under evaluation. Report
 retrieval, answer quality, judge protocol and failures separately; a small development

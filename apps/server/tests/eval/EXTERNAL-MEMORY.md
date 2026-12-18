@@ -130,7 +130,7 @@ Freeze the reader instruction and its hash before running a comparison. The Rust
 
 For a reader-only comparison, keep the evidence byte-identical and run a separate empty-memory control. When changing evidence selection too, freeze the original and updated contexts separately and test each with both readers. Report the primary comparison, same-code repeat, paired gains and losses, execution errors and actual input tokens.
 
-When adding [user turns](../../../../docs/architecture/memory-processing.md#user-turns-in-injected-context), record the supplemental byte limit separately from the overall context limit. An excerpt omits assistant replies. Count only messages actually shown and report annotated message coverage separately from whole-round retrieval and answer accuracy.
+When adding [user turns](../../../../docs/architecture/memory-processing.md#user-turns-in-injected-context), record the supplemental byte limit separately from the overall context limit. Verified adjacent replies can use spare capacity when they belong to the displayed exchange. Record the primary statement, visible reply, speaker and revision separately. Count only positions actually shown. Keep whole-round retrieval, annotated message coverage and answer accuracy distinct. The [observed-history runner](README.md#bounded-evidence-refinement) uses a separate, explicit source radius, which defaults to zero.
 
 Whole-session records can exceed a local reranker's window; see [reranking](../../../../docs/architecture/reranking.md) for sizing the context so one oversized session does not degrade the whole batch.
 

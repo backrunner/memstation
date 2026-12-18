@@ -54,6 +54,48 @@ The lexical cases check exact unit weights and confirm that restricted
 postings cannot change visible scores or displace a match at the result limit.
 The graph cases check both endpoints before the edge limit. A private or
 invalidated node must not displace a visible neighbor or enable a second hop.
+The summary tests use a dedicated workspace, PostgreSQL documents and fixed
+test vectors. They verify the change from a conversation match to a direct
+citation and then check that a contradiction removes the scoring bonus.
+They also check that hidden links cannot change the visible link count.
+The injection test reads one active follow-up across a Worker boundary.
+It rejects a private or invalidated segment, a different generation or
+revision, stale content, missing overlap and an exhausted candidate budget.
+Ordinary search must remain unchanged.
+
+The eight opt-in storage tests also exercise observed events with the Worker
+and PostgreSQL. A failed vector write must block the contiguous index even
+when later windows finish. Check deletion repair, cross-Agent receipt
+isolation, late writes, pagination after interruption, activation and rollback.
+A staged node changed after embedding must block activation.
+
+For a separate HTTP process check, create another empty loopback database
+named `memstation_eval_*` with pgvector available. Use a dedicated, empty Redis
+instance. The test runs migrations, seeds a temporary account, starts the
+server, Worker, scheduler and local provider fixture, and retains the private
+transcript and reports. It checks repeated entity names across windows, the
+difference between plain and hydrated source coverage, both scoped follow-ups
+and exact resume without new inference. It also submits invalid budgets,
+changed checkpoints and malformed planner output. Those subprocesses must
+exit unsuccessfully. The ordinary Rust suite separately checks truncated
+reader and judge output and per-role token limits against a loopback stub.
+
+```bash
+export MEMSTATION_TEST_DATABASE_URL='postgres://postgres:postgres@127.0.0.1:5432/memstation_eval_observed?sslmode=disable'
+export MEMSTATION_TEST_REDIS_URL='redis://127.0.0.1:6379/13'
+mkdir -p "$PWD/.artifacts/eval"
+export MEMSTATION_TEST_OBSERVED_OUT="$PWD/.artifacts/eval/observed-$(date +%s)"
+cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-cli \
+  --test observed_replay -- --ignored --nocapture
+```
+
+Use a fresh absolute output path under a private parent directory. The test
+refuses an existing output directory or an already populated database.
+
+The store declares Tokio's `test-util` feature as a development dependency.
+Its tests pause the clock to verify a late first read and a second-hop timeout.
+With the only connection in a dedicated pool occupied, a graph read must
+report its deadline. Releasing the connection must restore the same visible edge.
 The Redis test simulates lease expiry by backdating a test job.
 
 Current coverage gates are **55% server** for the selected business packages and

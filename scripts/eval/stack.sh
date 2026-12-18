@@ -3,12 +3,17 @@
 # newdb <name>. Settings come from the environment, then MEMSTATION_EVAL_ENV_FILE
 # (default .env.memstation-eval). Only what this script started is ever stopped.
 set -euo pipefail
+umask 077
 
-ROOT_DIR=$(cd "$(dirname "$0")/../.." && pwd)
+ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 STATE_DIR="$ROOT_DIR/.artifacts/eval-stack"
 ENV_FILE=${MEMSTATION_EVAL_ENV_FILE:-"$ROOT_DIR/.env.memstation-eval"}
-# shellcheck source=../dev/extractor-lib.sh
+# shellcheck source=../dev/local/extractor-lib.sh
 source "$ROOT_DIR/scripts/dev/local/extractor-lib.sh"
+
+run_id() {
+  printf '%s' "${MEMSTATION_EVAL_PREFIX:-eval-service}" | openssl dgst -sha256 | awk '{print substr($NF,1,24)}'
+}
 
 load_settings() {
   local key value
@@ -23,7 +28,11 @@ load_settings() {
   export MEMSTATION_EVAL_POSTGRES_CONTAINER=${MEMSTATION_EVAL_POSTGRES_CONTAINER:-memstation-eval-postgres}
   export MEMSTATION_EVAL_POSTGRES_PORT=${MEMSTATION_EVAL_POSTGRES_PORT:-55432}
   export MEMSTATION_EVAL_POSTGRES_PASSWORD=${MEMSTATION_EVAL_POSTGRES_PASSWORD:-memstation_eval}
-  export MEMSTATION_EVAL_REDIS_CONTAINER=${MEMSTATION_EVAL_REDIS_CONTAINER:-memstation-eval-redis}
+  # Redis stores pending jobs and cached identities beyond a service restart.
+  # Prefixes already have separate databases. Give each one its own queue too.
+  local namespace
+  namespace=$(run_id)
+  export MEMSTATION_EVAL_REDIS_CONTAINER=${MEMSTATION_EVAL_REDIS_CONTAINER:-memstation-eval-redis-$namespace}
   export MEMSTATION_EVAL_REDIS_PORT=${MEMSTATION_EVAL_REDIS_PORT:-56379}
   export MEMSTATION_RERANK_PORT=${MEMSTATION_RERANK_PORT:-18082}
   export MEMSTATION_RERANK_BACKEND=${MEMSTATION_RERANK_BACKEND:-auto}
@@ -44,7 +53,6 @@ load_settings() {
   export ANSWERER_MAX_OUTPUT_TOKENS=${ANSWERER_MAX_OUTPUT_TOKENS:-16384} JUDGE_MAX_OUTPUT_TOKENS=${JUDGE_MAX_OUTPUT_TOKENS:-4096} EXTRACTION_MAX_OUTPUT_TOKENS=${EXTRACTION_MAX_OUTPUT_TOKENS:-65536}
   export RERANK_MODEL=${RERANK_MODEL:-rerank_compatible:$MEMSTATION_RERANK_ALIAS} RERANK_BASE_URL=${RERANK_BASE_URL:-http://127.0.0.1:$MEMSTATION_RERANK_PORT} RERANK_API_KEY=${RERANK_API_KEY:-local}
   export MEMSTATION_MEMORY_PROCESSING_STRATEGY=${MEMSTATION_MEMORY_PROCESSING_STRATEGY:-generative}
-  memstation_extractor_configure
 }
 
 runtime() {
@@ -83,11 +91,46 @@ wait_for() {
   done
 }
 
+start_stamp() {
+  LC_ALL=C ps -p "$1" -o lstart= 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
 start_background() {
-  local name=$1
+  local name=$1 pid stamp
   shift
   nohup "$@" >>"$STATE_DIR/$name.log" 2>&1 </dev/null &
-  echo $! >"$STATE_DIR/$name.pid"
+  pid=$!
+  stamp=$(start_stamp "$pid")
+  [[ -n "$stamp" ]] || return 1
+  printf '%s %s\n' "$pid" "$stamp" >"$STATE_DIR/$name.pid"
+}
+
+# An old PID file must never authorize signalling a new occupant of that PID.
+managed_pid() {
+  local file=$1 pid stamp current
+  [[ -f "$file" ]] || return 1
+  read -r pid stamp <"$file" || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" != 1 && -n "$stamp" ]] || return 1
+  current=$(start_stamp "$pid") || return 1
+  [[ "$current" == "$stamp" ]] || return 1
+  printf '%s\n' "$pid"
+}
+
+# A custom Redis container name may accidentally be reused by another run.
+# Claim a fresh empty DB atomically. Preserve existing work on every mismatch.
+bind_queue() {
+  local bound
+  bound=$(runtime exec "$MEMSTATION_EVAL_REDIS_CONTAINER" redis-cli --raw EVAL '
+    local owner = redis.call("GET", KEYS[1])
+    if owner == ARGV[1] then return 1 end
+    if owner or redis.call("DBSIZE") ~= 0 then return 0 end
+    redis.call("SET", KEYS[1], ARGV[1])
+    return 1
+  ' 1 memstation:eval:owner "$1")
+  [[ "$bound" == 1 ]] || {
+    echo "Redis is not empty or belongs to another evaluation prefix. Use a dedicated container." >&2
+    return 1
+  }
 }
 
 rerank_ready() {
@@ -95,44 +138,115 @@ rerank_ready() {
 }
 
 model_ready() {
-  curl --silent --fail --max-time 5 -H "Authorization: Bearer ${ANSWERER_API_KEY:-}" "${ANSWERER_BASE_URL%/}/models"
+  printf 'Authorization: Bearer %s\n' "${ANSWERER_API_KEY:-}" |
+    curl --silent --fail --max-time 5 --header @- "${ANSWERER_BASE_URL%/}/models"
 }
 
 database_url() {
   echo "postgres://postgres:$MEMSTATION_EVAL_POSTGRES_PASSWORD@127.0.0.1:$MEMSTATION_EVAL_POSTGRES_PORT/$1?sslmode=disable"
 }
 
-new_database() {
+build_binary() {
+  if [[ -n "${MEMSTATION_BIN:-}" ]]; then
+    [[ "$MEMSTATION_BIN" == /* && -x "$MEMSTATION_BIN" ]] || { echo "Use an absolute executable MEMSTATION_BIN" >&2; return 1; }
+    return
+  fi
+  local target_dir
+  (
+    cd "$ROOT_DIR/apps/server"
+    cargo build --locked --release -p memstation-cli --bin memstation
+  )
+  target_dir=$(cd "$ROOT_DIR/apps/server" && cargo metadata --locked --no-deps --format-version 1 | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+  [[ -n "$target_dir" && -x "$target_dir/release/memstation" ]] || return 1
+  export MEMSTATION_BIN="$target_dir/release/memstation"
+}
+
+create_database() {
   local name=$1
-  if [[ ! "$name" =~ ^memstation_(eval|quality)_[a-z0-9_]+$ ]]; then
-    echo "evaluation database names start with memstation_eval_ or memstation_quality_" >&2
-    exit 1
+  if [[ ! "$name" =~ ^memstation_(eval|quality)_[a-z0-9_]+$ || ${#name} -gt 63 ]]; then
+    echo "Use a dedicated memstation_eval_ or memstation_quality_ database name up to 63 bytes" >&2
+    return 1
   fi
   runtime exec "$MEMSTATION_EVAL_POSTGRES_CONTAINER" createdb -U postgres "$name"
-  { echo "SET client_min_messages = warning;"; cat "$ROOT_DIR"/apps/server/migrations/*.sql; } |
-    runtime exec -i "$MEMSTATION_EVAL_POSTGRES_CONTAINER" psql -q -U postgres -d "$name" -v ON_ERROR_STOP=1 >/dev/null
-  database_url "$name"
+}
+
+new_database() {
+  build_binary
+  create_database "$1"
+  DATABASE_URL=$(database_url "$1")
+  export DATABASE_URL
+  "$MEMSTATION_BIN" migrate --migrations-dir "$ROOT_DIR/apps/server/migrations" >/dev/null
+  printf '%s\n' "$DATABASE_URL"
+}
+
+service_alive() {
+  local role=$1 pid
+  pid=$(managed_pid "$STATE_DIR/$role.pid") || return 1
+  [[ "$(ps -p "$pid" -o command=)" == "$MEMSTATION_BIN $role" ]]
 }
 
 start_service() {
-  local name=memstation_eval_service role
-  if ! runtime exec "$MEMSTATION_EVAL_POSTGRES_CONTAINER" psql -U postgres -lqt | cut -d'|' -f1 | grep -qw "$name"; then
-    new_database "$name" >/dev/null
-  fi
+  local name role policy active=0
   : "${MEMSTATION_ADMIN_TOKEN:?Set MEMSTATION_ADMIN_TOKEN for the evaluation service}"
   : "${MEMSTATION_MASTER_KEY:?Set MEMSTATION_MASTER_KEY for the evaluation service}"
-  (cd "$ROOT_DIR/apps/server" && cargo build --release -p memstation-cli --bin memstation && target_dir=$(cargo metadata --no-deps --format-version 1 | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p') && cp "$target_dir/release/memstation" "$STATE_DIR/memstation")
-  export DATABASE_URL MEMSTATION_PORT=${MEMSTATION_EVAL_HTTP_PORT:-18080} MEMSTATION_GRPC_PORT=${MEMSTATION_EVAL_GRPC_PORT:-19090}
+  [[ "${MEMSTATION_EVAL_USER_ID:-admin}" == admin ]] || { echo "Managed service seeds admin. Use the external stack for another account." >&2; return 1; }
+  build_binary
+  name="memstation_eval_$(run_id)"
+  bind_queue "$name"
+  export MEMSTATION_HOST=127.0.0.1 MEMSTATION_PORT=${MEMSTATION_EVAL_HTTP_PORT:-18080} MEMSTATION_GRPC_PORT=${MEMSTATION_EVAL_GRPC_PORT:-19090}
+  export MEMSTATION_EVAL_BASE_URL="http://127.0.0.1:$MEMSTATION_PORT" MEMSTATION_EVAL_USER_ID=admin
   DATABASE_URL=$(database_url "$name")
+  export DATABASE_URL MEMSTATION_EVAL_DATABASE_URL="$DATABASE_URL"
   export REDIS_URL="redis://127.0.0.1:$MEMSTATION_EVAL_REDIS_PORT/0" VECTOR_STORE_BACKEND=pgvector
+  export SUMMARY_MODEL="$EXTRACTION_MODEL" ANALYSIS_MODEL="$EXTRACTION_MODEL"
+  export OPENAI_BASE_URL="$EXTRACTION_BASE_URL" OPENAI_API_KEY="$EXTRACTION_API_KEY"
+  export MEMSTATION_MEMORY_REASONING_EFFORT="$EXTRACTION_REASONING_EFFORT" MEMSTATION_MEMORY_MAX_OUTPUT_TOKENS="$EXTRACTION_MAX_OUTPUT_TOKENS"
+  export MEMSTATION_SEMANTIC_EPISODES_ENABLED=${MEMSTATION_EVAL_SEMANTIC_EPISODES:-false}
+  export MEMSTATION_RERANK_MODEL="$RERANK_MODEL" MEMSTATION_RERANK_BASE_URL="$RERANK_BASE_URL" MEMSTATION_RERANK_API_KEY="$RERANK_API_KEY"
+  export MEMSTATION_RERANK_CANDIDATE_MULTIPLIER=${MEMSTATION_EVAL_CANDIDATE_MULTIPLIER:-6}
+  export MEMSTATION_RERANK_MIN_CANDIDATES=${MEMSTATION_EVAL_MIN_CANDIDATES:-20} MEMSTATION_RERANK_MAX_CANDIDATES=${MEMSTATION_EVAL_MAX_CANDIDATES:-50}
+  export MEMSTATION_DELETION_JOURNAL_PATH="$STATE_DIR/$name/deletions.jsonl"
+  # The digest includes credentials for change detection. Never persist their values in this marker.
+  policy=$({
+    openssl dgst -sha256 <"$MEMSTATION_BIN"
+    printf '%s\0' "$name" "$DATABASE_URL" "$REDIS_URL" "$MEMSTATION_PORT" "$MEMSTATION_GRPC_PORT"
+    env | LC_ALL=C grep -E '^(OPENAI_|EMBEDDING_|MEMSTATION_(ADMIN_TOKEN|MASTER_KEY|RERANK_|MEMORY_|SEMANTIC_|INGESTION_|EMBEDDING_)|SUMMARY_MODEL=|ANALYSIS_MODEL=|CHAT_MODEL=)' | LC_ALL=C sort
+  } | openssl dgst -sha256 | awk '{print $NF}')
   for role in serve worker scheduler; do
-    start_background "$role" "$STATE_DIR/memstation" "$role"
+    if service_alive "$role"; then active=$((active+1)); fi
   done
-  wait_for "evaluation service" 90 curl --silent --fail --max-time 2 "http://127.0.0.1:$MEMSTATION_PORT/health/ready"
-  echo "MEMSTATION_EVAL_BASE_URL=http://127.0.0.1:$MEMSTATION_PORT"
+  if ((active > 0)); then
+    if [[ $active -ne 3 || ! -f "$STATE_DIR/service.sha256" || "$(cat "$STATE_DIR/service.sha256")" != "$policy" ]]; then
+      echo "A different or incomplete evaluation stack is running. Stop its managed roles before switching runs." >&2
+      return 1
+    fi
+  else
+    if curl --noproxy '*' -s --max-time 1 -o /dev/null "$MEMSTATION_EVAL_BASE_URL/health/live"; then
+      echo "Managed HTTP port already in use" >&2
+      return 1
+    fi
+    mkdir -p "$STATE_DIR/$name"
+    (
+      cd "$STATE_DIR/$name"
+      if [[ ! -f managed ]]; then
+        create_database "$name"
+        touch managed
+      fi
+      "$MEMSTATION_BIN" migrate --migrations-dir "$ROOT_DIR/apps/server/migrations" >/dev/null
+      "$MEMSTATION_BIN" seed >/dev/null
+      for role in serve worker scheduler; do
+        start_background "$role" "$MEMSTATION_BIN" "$role"
+      done
+    )
+    printf '%s\n' "$policy" >"$STATE_DIR/service.sha256"
+  fi
+  wait_for "evaluation service" 90 curl --noproxy '*' --silent --fail --max-time 2 "$MEMSTATION_EVAL_BASE_URL/health/ready"
+  for role in serve worker scheduler; do service_alive "$role" || { echo "Evaluation role $role did not start" >&2; return 1; }; done
+  printf 'MEMSTATION_EVAL_BASE_URL=%s\nMEMSTATION_EVAL_USER_ID=%s\n' "$MEMSTATION_EVAL_BASE_URL" "$MEMSTATION_EVAL_USER_ID"
 }
 
 up() {
+  memstation_extractor_configure
   mkdir -p "$STATE_DIR"
   chmod 700 "$STATE_DIR"
   start_container "$MEMSTATION_EVAL_POSTGRES_CONTAINER" --publish "127.0.0.1:$MEMSTATION_EVAL_POSTGRES_PORT:5432" --env "POSTGRES_PASSWORD=$MEMSTATION_EVAL_POSTGRES_PASSWORD" pgvector/pgvector:pg16
@@ -158,8 +272,6 @@ up() {
   if [[ "${1:-}" == "--service" ]]; then
     start_service
   fi
-  export -p | grep -E 'declare -x (ANSWERER|JUDGE|EXTRACTION|RERANK|EMBEDDING|MEMSTATION_MEMORY_PROCESSING|MEMSTATION_EVAL_POSTGRES)_' | sed 's/^declare -x //' >"$STATE_DIR/env"
-  chmod 600 "$STATE_DIR/env"
   status
 }
 
@@ -185,8 +297,9 @@ down() {
   local file pid name
   for file in "$STATE_DIR"/*.pid; do
     [[ -e "$file" ]] || continue
-    pid=$(cat "$file")
-    kill "$pid" 2>/dev/null || true
+    if pid=$(managed_pid "$file"); then
+      kill "$pid" 2>/dev/null || true
+    fi
     rm -f "$file"
   done
   if [[ -f "$STATE_DIR/containers" ]]; then
@@ -197,6 +310,7 @@ down() {
   fi
 }
 
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 load_settings
 case "${1:-}" in
   up) up "${2:-}" ;;

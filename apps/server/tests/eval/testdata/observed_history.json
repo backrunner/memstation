@@ -1,0 +1,65 @@
+{
+  "schema": "memstation-daily-chat-v1",
+  "split": "contract",
+  "samples": [
+    {
+      "id": "synthetic-sample",
+      "language": "zh",
+      "scene": "workshop",
+      "owner_speaker": "阿澄",
+      "sessions": [
+        {
+          "id": "private-session",
+          "at": "2026-02-01T00:15:00+08:00",
+          "turns": [
+            {
+              "id": "private-turn-a",
+              "role": "user",
+              "speaker": "阿澄",
+              "text": "这次工作坊何时开门？"
+            },
+            {
+              "id": "private-turn-b",
+              "role": "assistant",
+              "speaker": "小站",
+              "text": "工作坊九点开门，提醒已送达。"
+            },
+            {
+              "id": "private-turn-c",
+              "role": "user",
+              "speaker": "阿澄",
+              "text": "这次工作坊何时开门？"
+            }
+          ]
+        },
+        {
+          "id": "earlier-contact",
+          "at": "2026-02-03T00:15:00+08:00",
+          "turns": [
+            {
+              "id": "private-turn-d",
+              "role": "user",
+              "speaker": "阿澄",
+              "text": "这次我会走北门。"
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "id": "private-question",
+          "asked_at": "2026-02-04T10:00:00+08:00",
+          "asked_by": "阿澄",
+          "language": "zh",
+          "axis": "fact",
+          "query": "工作坊的开门时间是几点？",
+          "answer": "09:00",
+          "evidence": [
+            "private-turn-a",
+            "private-turn-b"
+          ]
+        }
+      ]
+    }
+  ]
+}

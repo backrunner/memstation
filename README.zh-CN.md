@@ -73,6 +73,8 @@ flowchart LR
 
 纯 Rust 核心服务以单二进制提供 `serve`、`worker`、`scheduler`、`migrate`、`seed`、`extractor`、`reranker` 和 `eval` 等角色（零 Go、零 Python 运行时依赖）。SvelteKit Manager 独立运行，会话加密保存在服务端。完整能力与边界见[架构说明](docs/architecture/overview.md)、[LLM 生成](docs/architecture/llm-memory.md)和[图记忆](docs/architecture/graph-memory.md)。
 
+回答金额合计、持有数量、时间间隔或活动次数问题时，[上下文选取](docs/architecture/memory-processing.md)会在配置的预算内保留原话、日期和来源。空间紧张时，能补充关键信息的亲历陈述可以优先于泛泛的提问或重复的回复。两次提及是否指向同一物品或事件，仍需依据原文判断。
+
 ## 快速开始
 
 开发工作流需要 Docker / Compose、Node.js **26.12.1** 和 pnpm **12.15.0**。devcontainer 提供 Rust **1.100.0**。

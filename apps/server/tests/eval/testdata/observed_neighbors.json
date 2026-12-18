@@ -1,0 +1,5 @@
+[
+  {"radius": 0, "rendered": []},
+  {"radius": 1, "rendered": ["private-turn-a", "private-turn-b"]},
+  {"radius": 2, "rendered": ["private-turn-a", "private-turn-b", "private-turn-c"]}
+]
