@@ -24,9 +24,43 @@ const MAX_ANALYSIS_BATCH_BYTES: usize = 32 * 1024;
 
 const SUMMARY_INSTRUCTION: &str = "Summarize the conversation sources into a concise JSON object with fields: summary (string), topic_label (string), keywords (array of strings), importance (number in [0.5, 2.0]), decay_factor (number in [0.5, 3.0]). Use only facts present in the sources. Respond with JSON only.";
 
-const ANALYSIS_INSTRUCTION: &str = "Extract structured atomic long-term memories from the conversation sources. Return a single JSON object with fields: facts (array), impression (object or null), items (array), episodes (array), relations (array). Keep each fact strictly atomic (one focused proposition per fact; never bundle unrelated attributes into one fact). Each fact MUST set category to one of [identity, preference, relationship, work, health, schedule, location, travel, skill, finance, opinion, event, general] and MAY include topics (array of up to 6 concise lowercase topic tags covering cross-cutting themes). Every fact, impression, item, and episode MUST cite verbatim quotes from primary user or tool sources in evidence_source_ids (never assistant or system messages). Only supersede existing fact IDs that match the exact same key and subject. Respond with JSON only.";
+const ANALYSIS_INSTRUCTION_BASE: &str = concat!(
+    "Extract concise, high-signal atomic long-term memories from the conversation sources (omit trivial filler/greetings). ",
+    "Return strictly one JSON object with ONLY top-level fields: facts (array, <= 8), impression (object or null), items (array, <= 6), episodes (array), relations (array). Do not add unknown fields anywhere. ",
+    "1) facts: each object MUST have key (unique [a-z0-9_.-]+ slug), category (one of [identity, preference, relationship, work, health, schedule, location, travel, skill, finance, opinion, event, general]), ",
+    "content (one atomic proposition), importance ([0.5, 2.0]), decay_factor ([0.5, 3.0]), confidence ([0.0, 1.0]), and quotes (non-empty [{\"source_id\": \"msg-...\", \"text\": \"exact verbatim substring\"}] from evidence_source_ids user/tool messages only, never assistant/system); ",
+    "and MAY have ONLY subject, subject_scope (personal, shared, group, or third_party), subject_actor_ids (array), topics (<= 6 lowercase strings), supersedes (exact matching existing_facts IDs, [] if none), valid_from (\"\" or full RFC3339 e.g. 2025-02-10T00:00:00Z), valid_to (\"\" or full RFC3339 > valid_from). ",
+    "2) impression: null unless warranted, otherwise ONLY content, importance, decay_factor, confidence, quotes, and optional subject, subject_scope, subject_actor_ids. ",
+    "3) items: each object MUST have key (unique [a-z0-9_.-]+ slug distinct from facts keys), type (one of [event, task, procedure, artifact, entity, agent_action]), title, status (planned, pending, cancelled, completed, or active), ",
+    "content, importance ([0.5, 2.0]), decay_factor ([0.5, 3.0]), confidence ([0.0, 1.0]), quotes (plus non-empty entity_kind and canonical_name when type is \"entity\"); ",
+    "and MAY have ONLY subject, subject_scope, subject_actor_ids, topics, valid_from (full RFC3339), valid_to (full RFC3339), time_anchor, artifact_id. ",
+    "4) relations: [] unless linking distinct keys defined in this batch's facts/items; each relation has ONLY source_key, target_key, type (one of [mentions_entity, supports, depends_on, resulted_in, used_tool, produced_artifact]), and weight ([0.0, 1.0]). ",
+    "Semantic rules: anchor relative dates (yesterday, last week, ten days ago) against occurred_at or session_time into valid_from (never confuse recording timestamps with event dates); ",
+    "set subject and subject_scope explicitly so third-party or peer payments/actions are never attributed to the user; ",
+    "emit unrealized plans, waitlists, quotes, or pending claims as items (event/task with status planned, pending, or cancelled) rather than completed facts; ",
+    "and consolidate in-session corrections or included subtotals without double counting.",
+);
 
-const EXTRACTION_CORRECTION_HINT: &str = "Use only exact source IDs and verbatim spans from this batch's user or tool messages; assistant and system messages cannot support facts. Supply all required scores in their stated ranges (importance in [0.5, 2.0], decay_factor in [0.5, 3.0], confidence in [0.0, 1.0]). Set each fact's category to one of [identity, preference, relationship, work, health, schedule, location, travel, skill, finance, opinion, event, general] and keep optional topics to concise lowercase strings. Optional valid_from/valid_to must be RFC3339 timestamps with valid_to > valid_from. Supersede only exact matching existing fact IDs.";
+fn analysis_instruction(enable_semantic_episodes: bool) -> String {
+    if enable_semantic_episodes {
+        format!(
+            "{ANALYSIS_INSTRUCTION_BASE} You may emit up to 4 semantic episodes (each with ONLY key, title, time_anchor, content, importance, decay_factor, confidence, quotes, and optional subject, subject_scope, subject_actor_ids). Respond with JSON only."
+        )
+    } else {
+        format!("{ANALYSIS_INSTRUCTION_BASE} Keep episodes empty ([]). Respond with JSON only.")
+    }
+}
+
+fn extraction_correction_hint(enable_semantic_episodes: bool) -> String {
+    let ep_rule = if enable_semantic_episodes {
+        "Limit episodes to at most 4 grounded entries."
+    } else {
+        "Set episodes to []."
+    };
+    format!(
+        "Strict schema check failed (unknown or missing fields, invalid enum/range, or non-verbatim quote). Emit ONLY allowed fields: facts objects require key ([a-z0-9_.-]+), category (one of [identity, preference, relationship, work, health, schedule, location, travel, skill, finance, opinion, event, general]), content, importance ([0.5, 2.0]), decay_factor ([0.5, 3.0]), confidence ([0.0, 1.0]), quotes (exact verbatim substrings of evidence_source_ids user/tool messages only) and optional subject, subject_scope, subject_actor_ids, topics, supersedes ([] unless matching existing_facts IDs), valid_from/valid_to (\"\" or full RFC3339 e.g. 2025-02-10T00:00:00Z with valid_to > valid_from). items objects require unique key, type ([event, task, procedure, artifact, entity, agent_action]), title, status, content, importance, decay_factor, confidence, quotes (plus entity_kind and canonical_name for entity). relations objects allow ONLY source_key, target_key (both defined in this batch), type ([mentions_entity, supports, depends_on, resulted_in, used_tool, produced_artifact]), weight ([0.0, 1.0]). {ep_rule}"
+    )
+}
 
 const SCORE_INSTRUCTION: &str = "Score the long-term memory durability and significance. Return one JSON object with fields: importance (number in [0.5, 2.0]) and decay_factor (number in [0.5, 3.0]). Respond with JSON only.";
 
@@ -118,6 +152,14 @@ pub struct ExtractedGenericItem {
     pub title: String,
     pub status: String,
     #[serde(default)]
+    pub topics: Vec<String>,
+    #[serde(default)]
+    pub valid_from: String,
+    #[serde(default)]
+    pub valid_to: String,
+    #[serde(default)]
+    pub time_anchor: String,
+    #[serde(default)]
     pub entity_kind: String,
     #[serde(default)]
     pub canonical_name: String,
@@ -170,6 +212,8 @@ pub struct AnalysisSource {
     pub id: String,
     pub role: MessageRole,
     pub sequence_num: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub occurred_at: String,
     pub text: String,
     #[serde(skip_serializing_if = "is_false")]
     pub context_only: bool,
@@ -190,12 +234,14 @@ struct ExistingFactPromptView {
 }
 
 /// Deterministic prompt input struct: static prefix fields (`summary`, `existing_facts`)
-/// precede per-batch fields (`evidence_source_ids`, `sources`) so consecutive batches
-/// maximize upstream prompt KV-cache hits!
+/// precede per-batch fields (`session_time`, `evidence_source_ids`, `sources`) so consecutive
+/// batches maximize upstream prompt KV-cache hits!
 #[derive(Debug, Clone, Serialize)]
 struct AnalysisPromptPayload {
     summary: String,
     existing_facts: Vec<ExistingFactPromptView>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    session_time: String,
     evidence_source_ids: Vec<String>,
     sources: Vec<AnalysisSource>,
 }
@@ -204,6 +250,8 @@ struct AnalysisPromptPayload {
 struct SummaryChunkPayload {
     chunk_index: usize,
     total_chunks: usize,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    session_time: String,
     sources: Vec<AnalysisSource>,
 }
 
@@ -283,6 +331,9 @@ impl AnalysisService {
                 "conversation has no textual content to summarize".into(),
             ));
         }
+        let session_time = conversation_session_time(conversation)
+            .map(|dt| dt.to_rfc3339())
+            .unwrap_or_default();
         let chunks = partition_sources(&sources, MAX_SUMMARY_CHUNK_BYTES);
         let total_chunks = chunks.len();
         let mut chunk_outputs = Vec::with_capacity(total_chunks);
@@ -291,6 +342,7 @@ impl AnalysisService {
             let payload = SummaryChunkPayload {
                 chunk_index: idx + 1,
                 total_chunks,
+                session_time: session_time.clone(),
                 sources: chunk,
             };
             let req = MemoryLlmRequest::from_struct(
@@ -379,6 +431,8 @@ impl AnalysisService {
             personal_workspace_id(user_id)
         };
 
+        let session_dt = conversation_session_time(&input.conversation);
+        let session_time = session_dt.map(|dt| dt.to_rfc3339()).unwrap_or_default();
         let scope = ExtractionScope {
             user_id,
             workspace_id: &workspace_id,
@@ -389,6 +443,7 @@ impl AnalysisService {
                 .messages
                 .iter()
                 .any(|m| m.source.is_some()),
+            session_dt,
         };
         let all_sources = build_sources(&input.conversation);
         if all_sources.iter().all(|s| s.context_only) {
@@ -422,6 +477,8 @@ impl AnalysisService {
         if self.semantic_episodes_enabled {
             policy.enable_semantic_episodes = true;
         }
+        let instruction = analysis_instruction(policy.enable_semantic_episodes);
+        let correction_hint = extraction_correction_hint(policy.enable_semantic_episodes);
 
         let batches = partition_sources(&all_sources, MAX_ANALYSIS_BATCH_BYTES);
         let mut state = ExtractionState::default();
@@ -440,6 +497,7 @@ impl AnalysisService {
             let payload = AnalysisPromptPayload {
                 summary: summary_text.clone(),
                 existing_facts: existing_views.clone(),
+                session_time: session_time.clone(),
                 evidence_source_ids,
                 sources: batch_sources.clone(),
             };
@@ -448,16 +506,16 @@ impl AnalysisService {
                 user_id,
                 MemoryLlmRole::AnalysisModel,
                 format!("analysis.batch.{}", batch_idx + 1),
-                ANALYSIS_INSTRUCTION,
+                &instruction,
                 &payload,
-                0,
+                8192,
             )?;
 
             let mut candidate_state = state.clone();
             let _validated: ExtractionBatch = generate_validated(
                 self.generator.as_ref(),
                 req,
-                EXTRACTION_CORRECTION_HINT,
+                &correction_hint,
                 |extracted| {
                     let mut trial = state.clone();
                     apply_extraction_batch(
@@ -538,6 +596,7 @@ struct ExtractionScope<'a> {
     generation_id: &'a str,
     conversation_id: &'a str,
     observed: bool,
+    session_dt: Option<DateTime<Utc>>,
 }
 
 impl ExtractionScope<'_> {
@@ -599,15 +658,7 @@ fn apply_extraction_batch(
             return Err(DomainError::Validation("invalid LLM fact identity".into()));
         }
         let topics = normalize_topics(fact.topics.iter());
-        let mut doc = document_from_item(
-            &fact.item,
-            MemoryType::Fact,
-            user_id,
-            workspace_id,
-            generation_id,
-            conversation_id,
-            batch,
-        )?;
+        let mut doc = document_from_item(&fact.item, MemoryType::Fact, scope, batch)?;
         doc.metadata.insert(
             "category".into(),
             Value::String(canonical_category.to_string()),
@@ -632,6 +683,7 @@ fn apply_extraction_batch(
         doc.valid_from = valid_from;
         doc.valid_to = valid_to;
         if let Some(f) = valid_from {
+            doc.activity_at = Some(f);
             doc.metadata
                 .insert("valid_from".into(), Value::String(f.to_rfc3339()));
         }
@@ -668,15 +720,7 @@ fn apply_extraction_batch(
     }
 
     if let Some(ref imp) = extracted.impression {
-        let mut doc = document_from_item(
-            imp,
-            MemoryType::Impression,
-            user_id,
-            workspace_id,
-            generation_id,
-            conversation_id,
-            batch,
-        )?;
+        let mut doc = document_from_item(imp, MemoryType::Impression, scope, batch)?;
         if state.result.impression.is_none() {
             doc.id = memstation_domain::MemoryGeneration::scoped_id(
                 generation_id,
@@ -701,15 +745,7 @@ fn apply_extraction_batch(
                 "invalid LLM generic memory fields".into(),
             ));
         }
-        let mut doc = document_from_item(
-            &item.item,
-            item.memory_type.clone(),
-            user_id,
-            workspace_id,
-            generation_id,
-            conversation_id,
-            batch,
-        )?;
+        let mut doc = document_from_item(&item.item, item.memory_type.clone(), scope, batch)?;
         doc.metadata
             .insert("title".into(), Value::String(item.title.clone()));
         doc.metadata
@@ -720,6 +756,36 @@ fn apply_extraction_batch(
         );
         doc.metadata
             .insert("review_status".into(), Value::String("auto".into()));
+        let item_topics = normalize_topics(item.topics.iter());
+        if !item_topics.is_empty() {
+            doc.metadata.insert("topics".into(), json!(item_topics));
+        }
+        if !item.time_anchor.trim().is_empty() {
+            doc.metadata.insert(
+                "time_anchor".into(),
+                Value::String(item.time_anchor.trim().to_string()),
+            );
+        }
+        let item_valid_from = parse_optional_validity(&item.valid_from)?;
+        let item_valid_to = parse_optional_validity(&item.valid_to)?;
+        if let (Some(f), Some(t)) = (item_valid_from, item_valid_to)
+            && t <= f
+        {
+            return Err(DomainError::Validation(
+                "invalid LLM item validity interval: valid_to must be after valid_from".into(),
+            ));
+        }
+        doc.valid_from = item_valid_from;
+        doc.valid_to = item_valid_to;
+        if let Some(f) = item_valid_from {
+            doc.activity_at = Some(f);
+            doc.metadata
+                .insert("valid_from".into(), Value::String(f.to_rfc3339()));
+        }
+        if let Some(t) = item_valid_to {
+            doc.metadata
+                .insert("valid_to".into(), Value::String(t.to_rfc3339()));
+        }
 
         if item.memory_type == MemoryType::Entity {
             if !valid_text(&item.canonical_name, 240) || !valid_text(&item.entity_kind, 80) {
@@ -783,15 +849,7 @@ fn apply_extraction_batch(
         if !valid_key(&ep.key) || !valid_text(&ep.title, 240) {
             return Err(DomainError::Validation("invalid semantic episode".into()));
         }
-        let mut doc = document_from_item(
-            &ep.item,
-            MemoryType::Episode,
-            user_id,
-            workspace_id,
-            generation_id,
-            conversation_id,
-            batch,
-        )?;
+        let mut doc = document_from_item(&ep.item, MemoryType::Episode, scope, batch)?;
         doc.metadata
             .insert("title".into(), Value::String(ep.title.clone()));
         if !ep.time_anchor.trim().is_empty() {
@@ -882,10 +940,7 @@ fn apply_extraction_batch(
 fn document_from_item(
     item: &ExtractedItem,
     memory_type: MemoryType,
-    user_id: &str,
-    workspace_id: &str,
-    generation_id: &str,
-    conversation_id: &str,
+    scope: ExtractionScope<'_>,
     batch: &[AnalysisSource],
 ) -> DomainResult<MemoryDocument> {
     if !valid_text(&item.content, 4096)
@@ -905,6 +960,7 @@ fn document_from_item(
     let mut quotes_meta = Vec::with_capacity(item.quotes.len());
     let mut primary_evidence = false;
     let mut support_kind = "model_inference";
+    let mut cited_dt: Option<DateTime<Utc>> = None;
 
     for q in &item.quotes {
         if q.text.trim().is_empty() {
@@ -926,6 +982,11 @@ fn document_from_item(
             ));
         };
         primary_evidence = true;
+        if cited_dt.is_none() && !src.occurred_at.is_empty() {
+            cited_dt = DateTime::parse_from_rfc3339(&src.occurred_at)
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc));
+        }
         if item.content.trim() == q.text.trim() {
             support_kind = if src.role == MessageRole::Tool {
                 "tool_observation"
@@ -950,10 +1011,17 @@ fn document_from_item(
     }
 
     let now = Utc::now();
+    let source_dt = cited_dt.or(scope.session_dt);
     let mut metadata = HashMap::new();
     metadata.insert("confidence".into(), json!(item.confidence));
     metadata.insert("support_kind".into(), Value::String(support_kind.into()));
     metadata.insert("source_quotes".into(), Value::Array(quotes_meta));
+    if let Some(dt) = source_dt {
+        metadata.insert(
+            "source_session_time".into(),
+            Value::String(dt.format("%Y-%m-%d").to_string()),
+        );
+    }
     if !item.subject.trim().is_empty() {
         metadata.insert(
             "subject".into(),
@@ -967,23 +1035,24 @@ fn document_from_item(
         );
     }
 
+    let recorded_at = source_dt.unwrap_or(now);
     Ok(MemoryDocument {
         id: String::new(),
         node_id: String::new(),
-        generation_id: generation_id.to_string(),
-        user_id: user_id.to_string(),
-        workspace_id: workspace_id.to_string(),
-        conversation_id: conversation_id.to_string(),
+        generation_id: scope.generation_id.to_string(),
+        user_id: scope.user_id.to_string(),
+        workspace_id: scope.workspace_id.to_string(),
+        conversation_id: scope.conversation_id.to_string(),
         memory_type,
         content: item.content.trim().to_string(),
         importance: item.importance,
         decay_factor: item.decay_factor,
-        activity_at: Some(now),
+        activity_at: Some(recorded_at),
         metadata,
         subject_actor_ids: item.subject_actor_ids.clone(),
         revision: 1,
         status: "active".into(),
-        created_at: now,
+        created_at: recorded_at,
         updated_at: now,
         ..Default::default()
     })
@@ -1024,7 +1093,27 @@ fn validate_summary_output(out: &SummaryOutput) -> DomainResult<()> {
     Ok(())
 }
 
+fn conversation_session_time(conv: &ConversationRecord) -> Option<DateTime<Utc>> {
+    if conv.created_at.timestamp() != 0 {
+        return Some(conv.created_at);
+    }
+    if conv.updated_at.timestamp() != 0 {
+        return Some(conv.updated_at);
+    }
+    for msg in &conv.messages {
+        if let Some(src) = &msg.source
+            && let Ok(dt) = DateTime::parse_from_rfc3339(src.occurred_at.trim())
+        {
+            return Some(dt.with_timezone(&Utc));
+        }
+    }
+    None
+}
+
 fn build_sources(conv: &ConversationRecord) -> Vec<AnalysisSource> {
+    let fallback_time = conversation_session_time(conv)
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_default();
     let mut sources = Vec::new();
     for (idx, msg) in conv.messages.iter().enumerate() {
         let text = msg.effective_text();
@@ -1033,10 +1122,20 @@ fn build_sources(conv: &ConversationRecord) -> Vec<AnalysisSource> {
         }
         let seq = (idx + 1) as i32;
         let context_only = matches!(msg.role, MessageRole::Assistant | MessageRole::System);
+        let occurred_at = msg
+            .source
+            .as_ref()
+            .and_then(|s| {
+                DateTime::parse_from_rfc3339(s.occurred_at.trim())
+                    .ok()
+                    .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
+            })
+            .unwrap_or_else(|| fallback_time.clone());
         sources.push(AnalysisSource {
             id: format!("msg-{seq}"),
             role: msg.role.clone(),
             sequence_num: seq,
+            occurred_at,
             text,
             context_only,
         });

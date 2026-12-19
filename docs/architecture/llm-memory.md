@@ -21,7 +21,7 @@
 
 1. 会话结束、outbox 投递和幂等任务链路保持原有结构。
 2. LLM 读取带角色和来源 ID 的原始消息、结构化内容与已完成的提取产物，生成摘要；长文本经过 UTF-8 安全分块和分层 LLM 合并。
-3. LLM 分析原始来源，区分否定、纠正、假设、计划、已完成事件和说话人归属；摘要及旧事实仅作为上下文。每条 Fact 保持严格原子化（单命题、不捆绑无关属性），使用受控主类目 `category`（`identity` / `preference` / `relationship` / `work` / `health` / `schedule` / `location` / `travel` / `skill` / `finance` / `opinion` / `event` / `general`）并可选附带多标签 `topics`；所有 Fact 留在统一关系与向量存储中，不按 topic 物理分库，避免硬路由漏召回。
+3. LLM 分析带会话 `session_time` 与逐消息 `occurred_at`（置于静态 `summary` 与 `existing_facts` 前缀之后以保持 KV-cache 命中）的原始来源，区分否定、纠正、假设、计划、已完成事件和说话人归属；相对时间（如昨天、十天前）按来源发生时间解析为 RFC3339 `valid_from`，同时单独保存原始会话记录日期 `source_session_time`（永不用处理墙钟时间覆盖），显式标注 `subject` 与 `subject_scope`（`personal` / `shared` / `group` / `third_party`），并将未实现的计划、候补、报价或待定诉求提取为带状态（`planned` / `pending` / `cancelled`）及可选时间区间的 `Event` / `Task` 条目而非已完成事实。每条 Fact 保持严格原子化（单命题、不捆绑无关属性），使用受控主类目 `category`（`identity` / `preference` / `relationship` / `work` / `health` / `schedule` / `location` / `travel` / `skill` / `finance` / `opinion` / `event` / `general`）并可选附带多标签 `topics`；所有 Fact 留在统一关系与向量存储中，不按 topic 物理分库，避免硬路由漏召回。
 4. 服务端严格校验 JSON schema、受控类目、有限分数范围、数量、长度、原文引用和作用域。每条派生记忆必须附真实来源的精确引用；助手建议不能作为用户事实证据。精确引用存在不代表模型释义必然正确，人工修正仍然必要。
 5. 事实替代必须明确引用同属主、相同语义键和 subject 的旧事实。没有明确替代指令时不按相似文本猜测覆盖。
 6. 检索索引由统一的 `memory_search_docs` + `memory_search_postings` 倒排 Okapi BM25、高维 `halfvec` HNSW（启用 `hnsw.iterative_scan` 与动态 `ef_search`）、实体倒排和有界图扩展组成；Fact 在 Embedding、BM25 与 Cross-Encoder 重排视图中自动附带 `category` / `topics` / `subject` / `fact_key` / 有效期结构化头，并通过 RRF 多路融合进入宽池级联重排。`categories` / `topics` 仅作为调用方显式传入的软过滤条件，开放检索不裁切跨主题事实。

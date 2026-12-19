@@ -155,12 +155,21 @@ This move cannot cross a record of another type, source or revision, or a
 record with unverifiable message boundaries.
 
 For other crowded results, the gateway reserves room for excerpts when at
-least two exchanges contain shorter verified user turns. It first budgets
-typed records and sources without a shorter verified view. Of the space left,
-one share per competing exchange is calculated and one such share is available
-for whole replies. The excerpt reservation is capped at 12 KiB. Typed records
-are admitted first. Original segments retain their relative relevance order
-in this case.
+least two exchanges contain shorter verified user turns. When authorized raw
+segments coexist with derived typed records, the gateway keeps an un-crowded
+segment candidate pool, omits entity mentions and redundant summary/impression
+records already covered by segment candidates under default `<= 2,048`-token
+budgets, and filters derived candidates by retrieval relevance against the
+leading hit so off-topic companions do not enter primary slots. It first packs
+`KeyMemory` and verbatim segments/excerpts, suppresses non-superseding derived
+records whose cited `source_quotes` are already visible verbatim in the packed
+segments of the same conversation, prioritizes distinct uncovered conversations
+in spare slack before trading space under a `<= 20%` complementary cap (`<= 128`
+tokens per item, `<= 6` items), and tags derived lines with `recorded`, `scope`,
+and non-active `status` provenance. Of the remaining space, one share per
+competing exchange is calculated and one such share is available for whole
+replies. The excerpt reservation is capped at 12 KiB. Original segments retain
+their relative relevance order in this case.
 
 The estimator takes the larger of UTF-8 bytes divided by four rounded up and
 twice the whitespace-delimited word count. Headers, dates, speaker labels and

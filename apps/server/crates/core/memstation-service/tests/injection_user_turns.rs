@@ -3927,3 +3927,456 @@ async fn concentrated_follow_up_questions_yield_to_a_corroborated_conversation_o
     }
 }
 
+#[tokio::test]
+async fn complementary_derived_records_keep_provenance_without_crowding_out_verbatim_turns() {
+    #[derive(serde::Deserialize)]
+    struct Fixture {
+        budget_tokens: i32,
+        query: String,
+        question_time: String,
+        expected_fact_markers: Vec<String>,
+        expected_event_markers: Vec<String>,
+        required_verbatim_turns: Vec<String>,
+    }
+    let fx: Fixture = serde_json::from_str(include_str!(
+        "../../../../tests/eval/testdata/complementary_derived_injection.json"
+    ))
+    .unwrap();
+
+    let scope = input();
+    let store = Arc::new(InMemoryStore::new());
+    let long_reply = format!(
+        "Logged your stoneware kiln firing fees and studio notes. {}",
+        "Keep pyrometer calibration logs and cone witness packs organized between firings. "
+            .repeat(14)
+    );
+
+    let sessions = [
+        (
+            "conv-jan-delayed",
+            "2025-02-05T14:00:00Z",
+            "Paid $52 ten days ago; Received the delayed receipt today for the $52 stoneware kiln firing fee I paid ten days ago on January 26.",
+        ),
+        (
+            "conv-feb10",
+            "2025-02-10T11:00:00Z",
+            "Paid $68 on my card at Northbrook Kiln on February 10 for stoneware kiln firing fees.",
+        ),
+        (
+            "conv-feb23",
+            "2025-02-23T15:00:00Z",
+            "Paid $84 personally at Cedarhouse Studio on February 23 for stoneware kiln firing fees.",
+        ),
+    ];
+
+    for (cid, dt_str, user_msg) in sessions {
+        let dt: chrono::DateTime<chrono::Utc> = dt_str.parse().unwrap();
+        let conv = ConversationRecord {
+            revision: 1,
+            created_at: dt,
+            updated_at: dt,
+            user_id: scope.user_id.clone(),
+            workspace_id: scope.workspace_id.clone(),
+            conversation_id: cid.into(),
+            messages: vec![
+                UnifiedMessage {
+                    role: MessageRole::User,
+                    text: user_msg.into(),
+                    ..Default::default()
+                },
+                UnifiedMessage {
+                    role: MessageRole::Assistant,
+                    text: long_reply.clone(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        for mut seg in build_conversation_segments(&conv, &scope.generation_id, 2000, 1) {
+            seg.metadata
+                .insert("segment_index".into(), json!(seg.segment_index));
+            seg.metadata
+                .insert("source_conversation_revision".into(), json!(1));
+            seg.metadata
+                .insert("content_hash".into(), json!(seg.content_hash));
+            store
+                .store_document(MemoryDocument {
+                    id: seg.id.clone(),
+                    node_id: format!("node:segment:{}", seg.id),
+                    user_id: scope.user_id.clone(),
+                    workspace_id: scope.workspace_id.clone(),
+                    generation_id: scope.generation_id.clone(),
+                    conversation_id: cid.into(),
+                    memory_type: MemoryType::Segment,
+                    content: seg.content,
+                    importance: 1.0,
+                    decay_factor: 1.0,
+                    activity_at: Some(dt),
+                    created_at: dt,
+                    updated_at: dt,
+                    metadata: seg.metadata,
+                    revision: 1,
+                    status: "active".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    // Add 10 verbose derived facts/summaries/events that would exhaust 2,048 tokens if uncapped
+    let mut lead_fact = MemoryDocument {
+        id: "fact-jan26".into(),
+        node_id: "node:fact-jan26".into(),
+        user_id: scope.user_id.clone(),
+        workspace_id: scope.workspace_id.clone(),
+        generation_id: scope.generation_id.clone(),
+        conversation_id: "conv-jan-delayed".into(),
+        memory_type: MemoryType::Fact,
+        content: "User paid $52 for stoneware kiln firing fees on January 26, 2025.".into(),
+        importance: 1.8,
+        decay_factor: 1.5,
+        valid_from: Some("2025-01-26T00:00:00Z".parse().unwrap()),
+        activity_at: Some("2025-01-26T00:00:00Z".parse().unwrap()),
+        created_at: "2025-02-05T14:00:00Z".parse().unwrap(),
+        updated_at: "2025-02-05T14:00:00Z".parse().unwrap(),
+        revision: 1,
+        status: "active".into(),
+        ..Default::default()
+    };
+    lead_fact
+        .metadata
+        .insert("category".into(), json!("finance"));
+    lead_fact
+        .metadata
+        .insert("fact_key".into(), json!("kiln.jan26"));
+    lead_fact.metadata.insert("subject".into(), json!("user"));
+    lead_fact
+        .metadata
+        .insert("subject_scope".into(), json!("personal"));
+    lead_fact
+        .metadata
+        .insert("source_session_time".into(), json!("2025-02-05"));
+    store.store_document(lead_fact).await.unwrap();
+
+    let mut pending_ev = MemoryDocument {
+        id: "event-pending-refund".into(),
+        node_id: "node:event-pending-refund".into(),
+        user_id: scope.user_id.clone(),
+        workspace_id: scope.workspace_id.clone(),
+        generation_id: scope.generation_id.clone(),
+        conversation_id: "conv-feb23".into(),
+        memory_type: MemoryType::Event,
+        content: "Submitted $35 stoneware kiln firing refund request pending studio review.".into(),
+        importance: 1.7,
+        decay_factor: 1.4,
+        activity_at: Some("2025-02-25T15:00:00Z".parse().unwrap()),
+        created_at: "2025-02-25T15:00:00Z".parse().unwrap(),
+        updated_at: "2025-02-25T15:00:00Z".parse().unwrap(),
+        revision: 1,
+        status: "active".into(),
+        ..Default::default()
+    };
+    pending_ev
+        .metadata
+        .insert("title".into(), json!("Kiln refund claim"));
+    pending_ev
+        .metadata
+        .insert("status".into(), json!("pending"));
+    pending_ev
+        .metadata
+        .insert("source_session_time".into(), json!("2025-02-25"));
+    store.store_document(pending_ev).await.unwrap();
+
+    for idx in 0..10 {
+        let mut bloated = MemoryDocument {
+            id: format!("fact-bloat-{idx}"),
+            node_id: format!("node:fact-bloat-{idx}"),
+            user_id: scope.user_id.clone(),
+            workspace_id: scope.workspace_id.clone(),
+            generation_id: scope.generation_id.clone(),
+            conversation_id: "conv-feb10".into(),
+            memory_type: if idx % 2 == 0 {
+                MemoryType::Summary
+            } else {
+                MemoryType::Fact
+            },
+            content: format!(
+                "Stoneware kiln firing fees background archive note #{idx}: {}",
+                "personal stoneware kiln firing schedule and studio shelf dimensions ".repeat(9)
+            ),
+            importance: 1.6,
+            decay_factor: 1.3,
+            revision: 1,
+            status: "active".into(),
+            ..Default::default()
+        };
+        bloated.metadata.insert("category".into(), json!("general"));
+        bloated
+            .metadata
+            .insert("fact_key".into(), json!(format!("kiln.note.{idx}")));
+        store.store_document(bloated).await.unwrap();
+    }
+
+    let engine = MemoryEngine::new(store, None, None);
+    let q_now: chrono::DateTime<chrono::Utc> = fx.question_time.parse().unwrap();
+    engine.set_clock(Some(Arc::new(move || q_now)));
+
+    let mut req = injection_request(&fx.query, fx.budget_tokens);
+    req.messages[0].source = Some(MessageSource {
+        occurred_at: fx.question_time.clone(),
+        ..Default::default()
+    });
+    let (injected, _) = engine.inject(req).await.unwrap();
+    let prompt = &injected.messages[0].blocks[0].text;
+    assert!(estimate_evidence_tokens(prompt) <= fx.budget_tokens as usize);
+
+    for marker in &fx.expected_fact_markers {
+        assert!(
+            prompt.contains(marker),
+            "missing fact provenance marker: {marker}\n{prompt}"
+        );
+    }
+    for marker in &fx.expected_event_markers {
+        assert!(
+            prompt.contains(marker),
+            "missing event provenance marker: {marker}\n{prompt}"
+        );
+    }
+    for turn in &fx.required_verbatim_turns {
+        assert!(
+            prompt.contains(turn.trim_start_matches("user: ")),
+            "derived records must not crowd out verbatim user turn: {turn}\n{prompt}"
+        );
+    }
+    assert!(
+        !prompt.contains("Stoneware kiln firing fees background archive note #0"),
+        "covered conversation summary must not displace verbatim segments at 2048 budget"
+    );
+}
+
+#[derive(serde::Deserialize)]
+struct VisibleConvFixture {
+    conv_id: String,
+    date: String,
+    user: String,
+    duplicate_fact: String,
+    quote: String,
+}
+
+#[derive(serde::Deserialize)]
+struct OverflowConvFixture {
+    conv_id: String,
+    date: String,
+    event_date: String,
+    recorded_marker: String,
+    valid_marker: String,
+    scope_marker: String,
+    rescued_fact: String,
+    quote: String,
+}
+
+#[derive(serde::Deserialize)]
+struct NovelDerivedDedupFixture {
+    budget_tokens: i32,
+    query: String,
+    question_time: String,
+    visible_conversations: Vec<VisibleConvFixture>,
+    overflow_conversation: OverflowConvFixture,
+    filler_fact: String,
+}
+
+#[tokio::test]
+async fn covered_single_turn_derived_facts_are_suppressed_while_uncovered_overflow_facts_are_injected()
+ {
+    let fx: NovelDerivedDedupFixture = serde_json::from_str(include_str!(
+        "../../../../tests/eval/testdata/novel_derived_dedup.json"
+    ))
+    .unwrap();
+    let scope = input();
+    let store = Arc::new(InMemoryStore::new());
+
+    for (idx, vc) in fx.visible_conversations.iter().enumerate() {
+        let dt: chrono::DateTime<chrono::Utc> = vc.date.parse().unwrap();
+        let mut seg = segments(
+            &[
+                (MessageRole::User, &vc.user),
+                (MessageRole::Assistant, "Logged stoneware kiln receipt."),
+            ],
+            2048,
+            0,
+        )
+        .remove(0);
+        seg.id = format!("seg-vis-{idx}");
+        seg.node_id = format!("node:seg-vis-{idx}");
+        seg.conversation_id = vc.conv_id.clone();
+        seg.created_at = dt;
+        seg.updated_at = dt;
+        seg.activity_at = Some(dt);
+        store.store_document(seg).await.unwrap();
+
+        let mut dup_fact = MemoryDocument {
+            id: format!("fact-dup-{idx}"),
+            node_id: format!("node:fact-dup-{idx}"),
+            user_id: scope.user_id.clone(),
+            workspace_id: scope.workspace_id.clone(),
+            generation_id: scope.generation_id.clone(),
+            conversation_id: vc.conv_id.clone(),
+            memory_type: MemoryType::Fact,
+            content: vc.duplicate_fact.clone(),
+            importance: 1.8,
+            decay_factor: 1.5,
+            valid_from: Some(dt),
+            activity_at: Some(dt),
+            created_at: dt,
+            updated_at: dt,
+            revision: 1,
+            status: "active".into(),
+            ..Default::default()
+        };
+        dup_fact
+            .metadata
+            .insert("category".into(), json!("finance"));
+        dup_fact
+            .metadata
+            .insert("fact_key".into(), json!(format!("kiln.vis.{idx}")));
+        dup_fact
+            .metadata
+            .insert("subject_scope".into(), json!("personal"));
+        dup_fact.metadata.insert(
+            "source_session_time".into(),
+            json!(dt.format("%Y-%m-%d").to_string()),
+        );
+        dup_fact.metadata.insert(
+            "source_quotes".into(),
+            json!([{ "source_id": "msg-1", "sequence_num": 1, "quote": vc.quote }]),
+        );
+        store.store_document(dup_fact).await.unwrap();
+    }
+
+    // Overflow conversation: raw user message exceeds the entire 2,048-token budget on its own,
+    // so neither Relevant Memories nor User excerpts can fit its verbatim turn, while its
+    // extracted atomic Fact carries exact quote provenance + temporal/scope metadata.
+    let ov = &fx.overflow_conversation;
+    let ov_dt: chrono::DateTime<chrono::Utc> = ov.date.parse().unwrap();
+    let ov_event_dt: chrono::DateTime<chrono::Utc> = ov.event_date.parse().unwrap();
+    let verbose_user = format!(
+        "{} {} {}",
+        "Weekly studio maintenance reflection and bench arrangement log without extra figures."
+            .repeat(85),
+        ov.quote,
+        "Careful cleanup of kiln shelves and pyrometer cables after closing.".repeat(85)
+    );
+    let mut ov_seg = segments(
+        &[
+            (MessageRole::User, &verbose_user),
+            (
+                MessageRole::Assistant,
+                "Acknowledged verbose studio wrap-up.",
+            ),
+        ],
+        32768,
+        0,
+    )
+    .remove(0);
+    ov_seg.id = "seg-overflow".into();
+    ov_seg.node_id = "node:seg-overflow".into();
+    ov_seg.conversation_id = ov.conv_id.clone();
+    ov_seg.created_at = ov_dt;
+    ov_seg.updated_at = ov_dt;
+    ov_seg.activity_at = Some(ov_dt);
+    store.store_document(ov_seg).await.unwrap();
+
+    let mut ov_fact = MemoryDocument {
+        id: "fact-overflow".into(),
+        node_id: "node:fact-overflow".into(),
+        user_id: scope.user_id.clone(),
+        workspace_id: scope.workspace_id.clone(),
+        generation_id: scope.generation_id.clone(),
+        conversation_id: ov.conv_id.clone(),
+        memory_type: MemoryType::Fact,
+        content: ov.rescued_fact.clone(),
+        importance: 1.7,
+        decay_factor: 1.5,
+        valid_from: Some(ov_event_dt),
+        activity_at: Some(ov_event_dt),
+        created_at: ov_dt,
+        updated_at: ov_dt,
+        revision: 1,
+        status: "active".into(),
+        ..Default::default()
+    };
+    ov_fact.metadata.insert("category".into(), json!("finance"));
+    ov_fact
+        .metadata
+        .insert("fact_key".into(), json!("kiln.overflow.feb03"));
+    ov_fact
+        .metadata
+        .insert("subject_scope".into(), json!("personal"));
+    ov_fact.metadata.insert(
+        "source_session_time".into(),
+        json!(ov_dt.format("%Y-%m-%d").to_string()),
+    );
+    ov_fact.metadata.insert(
+        "source_quotes".into(),
+        json!([{ "source_id": "msg-1", "sequence_num": 1, "quote": ov.quote }]),
+    );
+    store.store_document(ov_fact).await.unwrap();
+
+    let filler = MemoryDocument {
+        id: "fact-filler".into(),
+        node_id: "node:fact-filler".into(),
+        user_id: scope.user_id.clone(),
+        workspace_id: scope.workspace_id.clone(),
+        generation_id: scope.generation_id.clone(),
+        conversation_id: "conv-filler".into(),
+        memory_type: MemoryType::Fact,
+        content: fx.filler_fact.clone(),
+        importance: 1.9,
+        decay_factor: 1.5,
+        revision: 1,
+        status: "active".into(),
+        ..Default::default()
+    };
+    store.store_document(filler).await.unwrap();
+
+    let engine = MemoryEngine::new(store, None, None);
+    let q_now: chrono::DateTime<chrono::Utc> = fx.question_time.parse().unwrap();
+    engine.set_clock(Some(Arc::new(move || q_now)));
+
+    let mut req = injection_request(&fx.query, fx.budget_tokens);
+    req.messages[0].source = Some(MessageSource {
+        occurred_at: fx.question_time.clone(),
+        ..Default::default()
+    });
+    let (injected, _) = engine.inject(req).await.unwrap();
+    let prompt = &injected.messages[0].blocks[0].text;
+    assert!(estimate_evidence_tokens(prompt) <= fx.budget_tokens as usize);
+
+    for vc in &fx.visible_conversations {
+        assert!(
+            prompt.contains(&vc.user),
+            "expected visible verbatim user turn in prompt: {}\n{prompt}",
+            vc.user
+        );
+        assert!(
+            !prompt.contains(&vc.duplicate_fact),
+            "already-visible single-turn quote must not duplicate derived paraphrase: {}\n{prompt}",
+            vc.duplicate_fact
+        );
+    }
+    assert!(
+        prompt.contains(&ov.rescued_fact),
+        "expected uncovered overflow fact to be rescued into [Memory Context]:\n{prompt}"
+    );
+    for marker in [&ov.recorded_marker, &ov.valid_marker, &ov.scope_marker] {
+        assert!(
+            prompt.contains(marker),
+            "missing provenance marker {marker} on rescued overflow fact:\n{prompt}"
+        );
+    }
+    assert!(
+        !prompt.contains(&fx.filler_fact),
+        "off-topic filler fact must not enter [Memory Context]:\n{prompt}"
+    );
+}

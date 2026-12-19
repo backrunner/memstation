@@ -253,9 +253,13 @@ pub fn build_injection_system_prompt(memories: &[MemoryDocument]) -> String {
         let text = doc.content.trim();
         if matches!(
             doc.memory_type,
-            MemoryType::Fact | MemoryType::Episode | MemoryType::Event
+            MemoryType::Fact | MemoryType::Episode | MemoryType::Event | MemoryType::Task
         ) {
             let mut labels = Vec::new();
+            let recorded = metadata_string(&doc.metadata, "source_session_time");
+            if !recorded.is_empty() && !text.contains(&recorded) {
+                labels.push(format!("recorded {recorded}"));
+            }
             if let Some(start) = doc.valid_from {
                 labels.push(format!("valid from {}", start.to_rfc3339()));
             }
@@ -266,11 +270,19 @@ pub fn build_injection_system_prompt(memories: &[MemoryDocument]) -> String {
             if !anchor.is_empty() {
                 labels.push(format!("event time {anchor}"));
             }
+            let scope = metadata_string(&doc.metadata, "subject_scope");
+            if !scope.is_empty() {
+                labels.push(format!("scope: {scope}"));
+            }
+            let status = metadata_string(&doc.metadata, "status");
+            if !status.is_empty() && !matches!(status.as_str(), "current" | "active" | "auto") {
+                labels.push(format!("status: {status}"));
+            }
             if metadata_string(&doc.metadata, "support_kind") == "model_inference" {
                 labels.push("inferred".to_string());
             }
             if !labels.is_empty() {
-                return format!("[{}]\n{text}", labels.join(", "));
+                return format!("[{}] {text}", labels.join(", "));
             }
         }
         text.to_owned()

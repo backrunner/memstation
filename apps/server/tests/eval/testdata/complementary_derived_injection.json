@@ -1,0 +1,22 @@
+{
+  "budget_tokens": 2048,
+  "max_derived_ratio": 0.2,
+  "max_derived_items": 6,
+  "conversation_time": "2025-02-05T14:00:00Z",
+  "query": "How much did I personally spend on stoneware kiln firing fees last month?",
+  "question_time": "2025-03-10T10:00:00Z",
+  "expected_fact_markers": [
+    "recorded 2025-02-05",
+    "valid from 2025-01-26",
+    "scope: personal"
+  ],
+  "expected_event_markers": [
+    "recorded 2025-02-25",
+    "status: pending"
+  ],
+  "required_verbatim_turns": [
+    "user: Paid $68 on my card at Northbrook Kiln on February 10 for stoneware kiln firing fees.",
+    "user: Paid $84 personally at Cedarhouse Studio on February 23 for stoneware kiln firing fees.",
+    "user: Received the delayed receipt today for the $52 stoneware kiln firing fee I paid ten days ago on January 26."
+  ]
+}

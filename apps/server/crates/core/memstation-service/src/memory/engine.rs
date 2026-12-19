@@ -13,8 +13,8 @@ use memstation_domain::{
     MEMORY_CONTEXT_BLOCK_METADATA_KEY, MEMORY_RELATION_MENTIONS_ENTITY,
     MEMORY_SYNTHETIC_TURN_METADATA_KEY, MemoryDocument, MemoryType, MessageRole, Mode, RecallPath,
     RelationQuery, SearchInput, SearchResult, ToolDefinition, UnifiedMessage, UnifiedRequest,
-    extract_doc_category, extract_doc_topics, metadata_string, normalize_category_filter,
-    normalize_topics, personal_workspace_id, validate_relation_mode,
+    extract_doc_category, extract_doc_topics, metadata_bool, metadata_string,
+    normalize_category_filter, normalize_topics, personal_workspace_id, validate_relation_mode,
 };
 use memstation_store::{
     LexicalSearchInput, MemoryRepository, VectorSearchInput, VectorSearchResult, VectorStore,
@@ -1788,7 +1788,100 @@ impl MemoryEngine {
         visibility.filter(&mut general_result.memories);
         visibility.filter(&mut key_result.memories);
 
-        let eligible = merge_injection_memories(&general_result.memories, &key_result.memories)
+        let mut query_embedding_tokens = general_result
+            .query_embedding_tokens
+            .max(key_result.query_embedding_tokens);
+        let mut candidate_pool = general_debug.candidates;
+        let mut primary_memories = general_result.memories;
+
+        // When derived records coexist with raw segments, keep an un-crowded
+        // segment candidate pool so derived scores never starve verbatim turns.
+        if visibility.granted()
+            && candidate_pool
+                .iter()
+                .any(|doc| doc.memory_type != MemoryType::Segment)
+        {
+            let mut seg_input = general_input.clone();
+            seg_input.memory_types = vec![MemoryType::Segment];
+            let mut seg_debug = self
+                .search_scoped(seg_input, SearchVariant::Full, visibility)
+                .await?;
+            query_embedding_tokens =
+                query_embedding_tokens.max(seg_debug.result.query_embedding_tokens);
+            let mut seg_memories = seg_debug.result.memories;
+            visibility.filter(&mut seg_debug.candidates);
+            visibility.filter(&mut seg_memories);
+
+            if !seg_debug.candidates.is_empty() {
+                let tight_window = req.max_injection_tokens <= 2048;
+                let vector_mode = self.vectors.is_some() && self.embedder.is_some();
+                let top_n = general_input.top_n.max(8);
+                let lead_score = candidate_pool
+                    .first()
+                    .map(|d| d.effective_score)
+                    .unwrap_or(0.0)
+                    .max(
+                        seg_debug
+                            .candidates
+                            .first()
+                            .map(|d| d.effective_score)
+                            .unwrap_or(0.0),
+                    );
+                let seg_convs: HashSet<String> = seg_debug
+                    .candidates
+                    .iter()
+                    .filter(|d| !d.conversation_id.is_empty())
+                    .map(|d| d.conversation_id.clone())
+                    .collect();
+
+                let mut combined_primary: Vec<MemoryDocument> = candidate_pool
+                    .iter()
+                    .enumerate()
+                    .filter(|(rank, doc)| {
+                        is_complementary_derived_candidate(
+                            *rank,
+                            doc,
+                            general_debug.components.get(&doc.id),
+                            lead_score,
+                            vector_mode,
+                            top_n,
+                            tight_window,
+                            &seg_convs,
+                        )
+                    })
+                    .map(|(_, doc)| doc.clone())
+                    .take(top_n.saturating_mul(3))
+                    .collect();
+                combined_primary.extend(seg_memories);
+                primary_memories = combined_primary;
+
+                let mut seen_nodes: HashSet<String> = seg_debug
+                    .candidates
+                    .iter()
+                    .map(|d| {
+                        if !d.node_id.is_empty() {
+                            d.node_id.clone()
+                        } else {
+                            d.id.clone()
+                        }
+                    })
+                    .collect();
+                let mut uncrowded = seg_debug.candidates;
+                for doc in candidate_pool {
+                    let key = if !doc.node_id.is_empty() {
+                        doc.node_id.clone()
+                    } else {
+                        doc.id.clone()
+                    };
+                    if seen_nodes.insert(key) {
+                        uncrowded.push(doc);
+                    }
+                }
+                candidate_pool = uncrowded;
+            }
+        }
+
+        let eligible = merge_injection_memories(&primary_memories, &key_result.memories)
             .into_iter()
             .filter(injection_eligible)
             .collect();
@@ -1796,7 +1889,7 @@ impl MemoryEngine {
             .pack_injection(
                 &general_input,
                 question_date,
-                general_debug.candidates,
+                candidate_pool,
                 eligible,
                 req.max_injection_tokens,
                 req.inject_context,
@@ -1806,9 +1899,7 @@ impl MemoryEngine {
         let result = SearchResult {
             total: injected_memories.len(),
             memories: injected_memories,
-            query_embedding_tokens: general_result
-                .query_embedding_tokens
-                .max(key_result.query_embedding_tokens),
+            query_embedding_tokens,
             ..Default::default()
         };
 
@@ -2083,6 +2174,63 @@ fn apply_lineage_metadata(doc: &mut MemoryDocument, lineage: &FactLineage) {
         );
     }
     doc.lineage = Some(lineage.clone());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_complementary_derived_candidate(
+    rank: usize,
+    doc: &MemoryDocument,
+    comp: Option<&ScoreComponents>,
+    lead_score: f64,
+    vector_mode: bool,
+    top_n: usize,
+    tight_window: bool,
+    seg_convs: &HashSet<String>,
+) -> bool {
+    if matches!(
+        doc.memory_type,
+        MemoryType::Segment | MemoryType::Entity | MemoryType::KeyMemory
+    ) {
+        return false;
+    }
+    if tight_window
+        && matches!(
+            doc.memory_type,
+            MemoryType::Summary | MemoryType::Impression
+        )
+        && !doc.conversation_id.is_empty()
+        && seg_convs.contains(&doc.conversation_id)
+    {
+        return false;
+    }
+
+    let has_supersession = metadata_bool(&doc.metadata, "supersession_canonicalized")
+        || doc
+            .metadata
+            .get("supersedes_fact_ids")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+
+    if !vector_mode {
+        return doc.effective_score > 0.0;
+    }
+
+    let has_anchored_signal = has_supersession
+        || comp.is_some_and(|c| {
+            c.keyword_score > 0.0
+                || c.entity_score > 0.0
+                || c.relation_expansion > 0.0
+                || c.supersession_boost > 0.0
+                || (c.rerank_applied && c.rerank_score >= 0.35)
+        });
+    if metadata_bool(&doc.metadata, "conversation_expanded") && !has_anchored_signal {
+        return false;
+    }
+    if has_anchored_signal {
+        lead_score <= 0.0 || doc.effective_score >= lead_score * 0.60
+    } else {
+        rank < top_n && (lead_score <= 0.0 || doc.effective_score >= lead_score * 0.80)
+    }
 }
 
 fn conversation_companion_factor(memory_type: &MemoryType) -> f64 {

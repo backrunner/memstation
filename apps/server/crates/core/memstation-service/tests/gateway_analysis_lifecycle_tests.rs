@@ -649,7 +649,109 @@ async fn analysis_service_grounding_correction_supersession_and_kv_prefix_order(
     let p_ext = payload.find("\"existing_facts\"").unwrap();
     let p_ev = payload.find("\"evidence_source_ids\"").unwrap();
     let p_src = payload.find("\"sources\"").unwrap();
-    assert!(p_sum < p_ext && p_ext < p_ev && p_ev < p_src);
+    assert!(p_sum < p_ext && p_ext < p_ev && p_src > p_ev);
+}
+
+#[tokio::test]
+async fn analysis_service_passes_session_timestamps_and_preserves_recording_vs_event_dates() {
+    let llm = Arc::new(ScriptedLlm::new(vec![Ok(json!({
+        "facts": [{
+            "key": "kiln.firing.jan26",
+            "category": "finance",
+            "content": "User personally paid $52 for stoneware kiln firing on January 26, 2025.",
+            "subject": "user",
+            "subject_scope": "personal",
+            "valid_from": "2025-01-26T00:00:00Z",
+            "importance": 1.5,
+            "decay_factor": 1.2,
+            "confidence": 0.95,
+            "quotes": [{ "source_id": "msg-1", "text": "$52 stoneware kiln firing fee I paid ten days ago on January 26" }]
+        }],
+        "impression": null,
+        "items": [{
+            "key": "kiln.refund.pending",
+            "type": "event",
+            "title": "Pending return claim",
+            "status": "pending",
+            "content": "Submitted $35 return claim pending inspection; no refund credited.",
+            "subject": "user",
+            "subject_scope": "personal",
+            "importance": 1.2,
+            "decay_factor": 1.0,
+            "confidence": 0.92,
+            "quotes": [{ "source_id": "msg-1", "text": "$35 return claim is still pending inspection" }]
+        }],
+        "episodes": [],
+        "relations": []
+    }))]));
+
+    let svc = AnalysisService::new(Arc::clone(&llm) as Arc<dyn MemoryLlmGenerator>, false);
+    let session_dt: chrono::DateTime<chrono::Utc> = "2025-02-05T14:00:00Z".parse().unwrap();
+    let conv = ConversationRecord {
+        conversation_id: "conv-dated".into(),
+        user_id: "u1".into(),
+        created_at: session_dt,
+        updated_at: session_dt,
+        messages: vec![UnifiedMessage {
+            role: MessageRole::User,
+            text: "Received the delayed receipt today for the $52 stoneware kiln firing fee I paid ten days ago on January 26; my $35 return claim is still pending inspection.".into(),
+            source: Some(memstation_domain::MessageSource {
+                message_id: "m1".into(),
+                speaker_actor_id: "u1".into(),
+                occurred_at: "2025-02-05T14:05:00Z".into(),
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let res = svc
+        .analyze_conversation(&AnalysisInput {
+            user_id: "u1".into(),
+            conversation_id: "conv-dated".into(),
+            conversation: conv,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let captured = llm.captured_inputs.lock();
+    assert_eq!(captured.len(), 1);
+    let payload = &captured[0];
+    let p_sum = payload.find("\"summary\"").unwrap();
+    let p_ext = payload.find("\"existing_facts\"").unwrap();
+    let p_ses = payload
+        .find("\"session_time\":\"2025-02-05T14:00:00+00:00\"")
+        .unwrap();
+    let p_ev = payload.find("\"evidence_source_ids\"").unwrap();
+    let p_occ = payload
+        .find("\"occurred_at\":\"2025-02-05T14:05:00+00:00\"")
+        .unwrap();
+    assert!(p_sum < p_ext && p_ext < p_ses && p_ses < p_ev && p_ev < p_occ);
+
+    assert_eq!(res.facts.len(), 1);
+    let fact = &res.facts[0];
+    assert_eq!(fact.metadata["source_session_time"], json!("2025-02-05"));
+    assert_eq!(fact.metadata["subject_scope"], json!("personal"));
+    assert_eq!(
+        fact.created_at,
+        "2025-02-05T14:05:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap()
+    );
+    assert_eq!(
+        fact.activity_at,
+        Some("2025-01-26T00:00:00Z".parse().unwrap())
+    );
+
+    assert_eq!(res.generic_items.len(), 1);
+    let ev = &res.generic_items[0];
+    assert_eq!(ev.metadata["source_session_time"], json!("2025-02-05"));
+    assert_eq!(ev.metadata["status"], json!("pending"));
+    assert_eq!(
+        ev.activity_at,
+        Some("2025-02-05T14:05:00Z".parse().unwrap())
+    );
 }
 
 // ---------------------------------------------------------------------------
