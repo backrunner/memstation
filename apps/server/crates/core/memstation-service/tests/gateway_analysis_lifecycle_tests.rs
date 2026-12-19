@@ -2134,3 +2134,214 @@ async fn failed_forget_publish_is_not_reported_as_cleaned() {
     assert_eq!(operations[0].failure_code, "publish_failed");
     assert!(!operations[0].online_cleaned);
 }
+
+#[tokio::test]
+async fn analysis_service_normalizes_point_in_time_intervals_and_typographic_verbatim_spans() {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        // Batch 1 succeeds directly with:
+        // - uppercase key slug (`Pottery.Workshop`),
+        // - single-day point-in-time `valid_from == valid_to` (`2025-06-15`),
+        // - ASCII apostrophe/quotes/single-space matching typographic source `’` / `“` / `”` / `\n`.
+        Ok(json!({
+            "facts": [{
+                "key": "Pottery.Workshop",
+                "category": "event",
+                "content": "Melanie attended the \"Clay & Kiln\" workshop on June 15, 2025.",
+                "subject": "Melanie",
+                "subject_scope": "personal",
+                "valid_from": "2025-06-15",
+                "valid_to": "2025-06-15T00:00:00Z",
+                "importance": 1.4,
+                "decay_factor": 1.1,
+                "confidence": 0.94,
+                "quotes": [{
+                    "source_id": "msg-1",
+                    "text": "I can't stop smiling after today's \"Clay & Kiln\" workshop - June 15"
+                }]
+            }],
+            "impression": null,
+            "items": [{
+                "key": "Event.Pottery_June15",
+                "type": "event",
+                "title": "Clay & Kiln workshop",
+                "status": "completed",
+                "content": "Single-day pottery workshop completed on June 15, 2025.",
+                "valid_from": "2025-06-15T00:00:00Z",
+                "valid_to": "2025-06-15T00:00:00Z",
+                "importance": 1.3,
+                "decay_factor": 1.0,
+                "confidence": 0.91,
+                "quotes": [{
+                    "source_id": "msg-1",
+                    "text": "today's \"Clay & Kiln\" workshop - June 15"
+                }]
+            }],
+            "episodes": [],
+            "relations": [{
+                "source_key": "Pottery.Workshop",
+                "target_key": "event.pottery_june15",
+                "type": "supports",
+                "weight": 0.9
+            }]
+        })),
+        // Second call: ellipsis-stitched quote must STILL be rejected on attempt 0,
+        // receive static allowlisted quote guidance (never echoing untrusted text), and recover on attempt 1!
+        Ok(json!({
+            "facts": [{
+                "key": "stitched.bad",
+                "category": "general",
+                "content": "Melanie smiled on June 15.",
+                "importance": 1.1,
+                "decay_factor": 1.0,
+                "confidence": 0.8,
+                "quotes": [{
+                    "source_id": "msg-1",
+                    "text": "I can't stop smiling ... June 15"
+                }]
+            }],
+            "impression": null,
+            "items": [],
+            "episodes": [],
+            "relations": []
+        })),
+        Ok(json!({
+            "facts": [{
+                "key": "stitched.fixed",
+                "category": "general",
+                "content": "Melanie could not stop smiling after the workshop.",
+                "importance": 1.1,
+                "decay_factor": 1.0,
+                "confidence": 0.9,
+                "quotes": [{
+                    "source_id": "msg-1",
+                    "text": "I can't stop smiling after today's"
+                }]
+            }],
+            "impression": null,
+            "items": [],
+            "episodes": [],
+            "relations": []
+        })),
+        // Third call: strictly inverted `valid_to < valid_from` must still fail validation!
+        Ok(json!({
+            "facts": [],
+            "impression": null,
+            "items": [{
+                "key": "inverted.event",
+                "type": "event",
+                "title": "Inverted",
+                "status": "planned",
+                "content": "Inverted dates",
+                "valid_from": "2025-06-15T00:00:00Z",
+                "valid_to": "2025-06-10T00:00:00Z",
+                "importance": 1.0,
+                "decay_factor": 1.0,
+                "confidence": 0.8,
+                "quotes": [{ "source_id": "msg-1", "text": "June 15" }]
+            }],
+            "episodes": [],
+            "relations": []
+        })),
+        Ok(json!({
+            "facts": [],
+            "impression": null,
+            "items": [{
+                "key": "inverted.event",
+                "type": "event",
+                "title": "Inverted",
+                "status": "planned",
+                "content": "Inverted dates",
+                "valid_from": "2025-06-15T00:00:00Z",
+                "valid_to": "2025-06-10T00:00:00Z",
+                "importance": 1.0,
+                "decay_factor": 1.0,
+                "confidence": 0.8,
+                "quotes": [{ "source_id": "msg-1", "text": "June 15" }]
+            }],
+            "episodes": [],
+            "relations": []
+        })),
+    ]));
+
+    let svc = AnalysisService::new(Arc::clone(&llm) as Arc<dyn MemoryLlmGenerator>, false);
+    let src_msg =
+        "I can’t stop smiling after today’s\n  “Clay & Kiln” workshop — June 15 was unforgettable!";
+    let conv = ConversationRecord {
+        conversation_id: "conv-typographic".into(),
+        user_id: "u-typo".into(),
+        created_at: "2025-06-15T19:00:00Z".parse().unwrap(),
+        updated_at: "2025-06-15T19:00:00Z".parse().unwrap(),
+        messages: vec![UnifiedMessage {
+            role: MessageRole::User,
+            text: src_msg.into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    // 1. Typographic + point-in-time single-day extraction succeeds on attempt 0
+    let res = svc
+        .analyze_conversation(&AnalysisInput {
+            user_id: "u-typo".into(),
+            conversation_id: "conv-typographic".into(),
+            conversation: conv.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.facts.len(), 1);
+    assert_eq!(res.generic_items.len(), 1);
+    assert_eq!(res.relations.len(), 1);
+
+    let fact = &res.facts[0];
+    assert_eq!(fact.metadata["fact_key"], json!("pottery.workshop"));
+    assert_eq!(
+        fact.valid_from,
+        Some("2025-06-15T00:00:00Z".parse().unwrap())
+    );
+    assert_eq!(
+        fact.valid_to, None,
+        "point-in-time valid_to == valid_from must normalize to None so historical facts stay active"
+    );
+    let q_meta = &fact.metadata["source_quotes"][0];
+    let sb = q_meta["start_byte"].as_u64().unwrap() as usize;
+    let eb = q_meta["end_byte"].as_u64().unwrap() as usize;
+    assert_eq!(q_meta["quote"].as_str().unwrap(), &src_msg[sb..eb]);
+    assert_eq!(
+        &src_msg[sb..eb],
+        "I can’t stop smiling after today’s\n  “Clay & Kiln” workshop — June 15"
+    );
+
+    let ev = &res.generic_items[0];
+    assert_eq!(ev.valid_from, Some("2025-06-15T00:00:00Z".parse().unwrap()));
+    assert_eq!(ev.valid_to, None);
+
+    // 2. Ellipsis-stitched quote fails attempt 0 and recovers on attempt 1
+    let res2 = svc
+        .analyze_conversation(&AnalysisInput {
+            user_id: "u-typo".into(),
+            conversation_id: "conv-typographic".into(),
+            conversation: conv.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(res2.facts.len(), 1);
+    assert_eq!(res2.facts[0].metadata["fact_key"], json!("stitched.fixed"));
+
+    // 3. Inverted valid_to < valid_from still fails validation after correction
+    let err = svc
+        .analyze_conversation(&AnalysisInput {
+            user_id: "u-typo".into(),
+            conversation_id: "conv-typographic".into(),
+            conversation: conv,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("valid_to must be after valid_from"),
+        "unexpected error: {err}"
+    );
+}

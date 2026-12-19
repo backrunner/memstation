@@ -462,11 +462,17 @@ where
         }
 
         let hint = if grounding_failed {
-            format!(
-                "The previous response failed source-grounding validation. Correct the result using only the original sources. {correction_hint}"
-            )
+            if let Some(reason) = static_validation_reason(&err) {
+                format!(
+                    "The previous response failed source-grounding validation ({reason}). Correct the result using only the original sources. {correction_hint}"
+                )
+            } else {
+                format!(
+                    "The previous response failed source-grounding validation. Correct the result using only the original sources. {correction_hint}"
+                )
+            }
         } else {
-            "The previous response failed strict JSON schema validation.".to_string()
+            format!("The previous response failed strict JSON schema validation. {correction_hint}")
         };
 
         request.retry_correction = Some(format!(
@@ -477,4 +483,78 @@ where
     Err(DomainError::Validation(
         "memory LLM schema correction exhausted".into(),
     ))
+}
+
+/// Maps internal validation errors to fixed, allowlisted remediation guidance so retry prompts
+/// pinpoint the exact broken contract rule without ever reflecting untrusted model strings.
+fn static_validation_reason(err: &DomainError) -> Option<&'static str> {
+    let DomainError::Validation(msg) = err else {
+        return None;
+    };
+    const REASONS: &[(&str, &str)] = &[
+        (
+            "LLM quote is not a verbatim span of the referenced source",
+            "at least one quote.text is not an exact contiguous substring of its source_id message; copy the exact contiguous span without '...' or word changes, or omit that item",
+        ),
+        (
+            "LLM quote references unknown source",
+            "a quote.source_id did not match an id in evidence_source_ids",
+        ),
+        (
+            "assistant and system messages cannot support extracted facts",
+            "quotes cited a context-only assistant/system message instead of a user/tool source in evidence_source_ids",
+        ),
+        (
+            "LLM memory requires verbatim quote evidence",
+            "an extracted entry had an empty quotes array",
+        ),
+        ("empty LLM quote", "a quote object had empty text"),
+        (
+            "validity interval: valid_to must be after valid_from",
+            "valid_to preceded valid_from; leave valid_to empty (\"\") for single-day or point-in-time events, or set valid_to strictly after valid_from",
+        ),
+        (
+            "invalid LLM fact validity timestamp",
+            "valid_from or valid_to was not empty or RFC3339 (e.g. 2025-02-10T00:00:00Z)",
+        ),
+        (
+            "invalid LLM relation endpoints",
+            "a relation referenced a source_key/target_key not defined in this batch or linked a key to itself",
+        ),
+        (
+            "invalid LLM relation type:",
+            "a relation used a type outside [mentions_entity, supports, depends_on, resulted_in, used_tool, produced_artifact]",
+        ),
+        (
+            "duplicate LLM",
+            "duplicate key across extracted entries in the same batch",
+        ),
+        (
+            "invalid LLM fact category",
+            "category was outside [identity, preference, relationship, work, health, schedule, location, travel, skill, finance, opinion, event, general]",
+        ),
+        (
+            "invalid LLM fact identity",
+            "a fact key violated [a-z0-9_.-]+ or length <= 120",
+        ),
+        (
+            "invalid LLM generic memory fields",
+            "an items entry had invalid key, type, empty title/status, or disallowed type",
+        ),
+        (
+            "invalid LLM entity identity",
+            "an entity item lacked non-empty entity_kind or canonical_name",
+        ),
+        (
+            "invalid LLM memory text or score ranges",
+            "empty content or scores outside importance [0.5, 2.0], decay_factor [0.5, 3.0], confidence [0.0, 1.0]",
+        ),
+        (
+            "LLM supersedes references an unrelated",
+            "supersedes contained an ID not matching an active existing_facts entry with identical key and subject",
+        ),
+    ];
+    REASONS
+        .iter()
+        .find_map(|(needle, advice)| msg.contains(needle).then_some(*advice))
 }

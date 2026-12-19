@@ -1371,3 +1371,170 @@ async fn embedding_generate_skips_deleted_document_without_zombie_vector() {
         "deleted node must never receive a zombie vector"
     );
 }
+
+#[tokio::test]
+async fn worker_retries_transient_llm_validation_exhaustion_without_immediate_dead_letter() {
+    struct FlakyQuoteLlm {
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl MemoryLlmGenerator for FlakyQuoteLlm {
+        async fn generate(&self, _request: &MemoryLlmRequest) -> DomainResult<Value> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            // Calls 0 & 1 (task attempt 1: initial + 1 in-call retry) return ungrounded quotes ->
+            // `generate_validated` exhausts and returns `DomainError::Validation("memory LLM validation correction failed: ...")`.
+            // Call 2 (task retry attempt 2!) returns a grounded quote and succeeds!
+            if n < 2 {
+                Ok(json!({
+                    "facts": [{
+                        "key": "studio.schedule",
+                        "category": "schedule",
+                        "content": "Pottery studio opens at 9am.",
+                        "importance": 1.2,
+                        "decay_factor": 1.0,
+                        "confidence": 0.9,
+                        "quotes": [{ "source_id": "msg-1", "text": "NON_VERBATIM_QUOTE" }]
+                    }],
+                    "impression": null,
+                    "items": [],
+                    "episodes": [],
+                    "relations": []
+                }))
+            } else {
+                Ok(json!({
+                    "facts": [{
+                        "key": "studio.schedule",
+                        "category": "schedule",
+                        "content": "Pottery studio opens at 9am.",
+                        "importance": 1.2,
+                        "decay_factor": 1.0,
+                        "confidence": 0.9,
+                        "quotes": [{ "source_id": "msg-1", "text": "The pottery studio opens at 9am" }]
+                    }],
+                    "impression": null,
+                    "items": [],
+                    "episodes": [],
+                    "relations": []
+                }))
+            }
+        }
+
+        fn generation_policy_id(&self) -> String {
+            "flaky-quote-v1".into()
+        }
+    }
+
+    let store = Arc::new(InMemoryStore::new());
+    let vectors = Arc::new(InMemoryVectorStore::new());
+    let queue = Arc::new(InMemoryQueue::with_config(QueueConfig {
+        max_retry: 2,
+        base_retry_delay: Duration::from_millis(5),
+        max_retry_delay: Duration::from_millis(20),
+        ..Default::default()
+    }));
+    let user = "u-llm-retry";
+    let ws = personal_workspace_id(user);
+    let conv_id = "conv-llm-retry";
+
+    store
+        .persist_exchange(ConversationRecord {
+            conversation_id: conv_id.into(),
+            user_id: user.into(),
+            workspace_id: ws.clone(),
+            finalize_status: "ended".into(),
+            summary_status: "completed".into(),
+            analysis_status: "pending".into(),
+            messages: vec![UnifiedMessage {
+                role: MessageRole::User,
+                text: "The pottery studio opens at 9am every Saturday.".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let llm = Arc::new(FlakyQuoteLlm {
+        calls: AtomicUsize::new(0),
+    });
+    let mut services = WorkerServices::new(
+        Arc::clone(&store) as Arc<dyn ConversationRepository>,
+        Arc::clone(&store) as Arc<dyn MemoryRepository>,
+        Arc::clone(&queue) as Arc<dyn TaskPublisher>,
+    );
+    services.vectors = Some(Arc::clone(&vectors) as Arc<dyn VectorStore>);
+    services.embedder = Some(Arc::new(MockEmbedder::new()));
+    services.embedding_model = "mock-embed-v1".into();
+    services.analysis = Some(Arc::new(AnalysisService::new(llm.clone(), false)));
+
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&queue) as Arc<dyn QueueBackend>,
+        services,
+        WorkerConfig::default(),
+    );
+
+    let job = queue
+        .enqueue(TaskMessage {
+            task_type: "analysis.extract".into(),
+            queue: QUEUE_DEFAULT.into(),
+            unique_key: "analysis:conv-llm-retry".into(),
+            payload: HashMap::from([
+                ("user_id".into(), json!(user)),
+                ("workspace_id".into(), json!(ws)),
+                ("generation_id".into(), json!("gen-1")),
+                ("conversation_id".into(), json!(conv_id)),
+                ("embedding_version".into(), json!(1)),
+                ("embedding_model".into(), json!("mock-embed-v1")),
+            ]),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Task attempt 1 fails after 2 LLM attempts -> moves to `retry` (NOT archived dead-letter!)
+    assert!(runtime.process_one().await.unwrap());
+    let after_first = queue
+        .get_task(QUEUE_DEFAULT, &job.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_first.state, STATE_RETRY,
+        "LLM output validation failure must enter task retry rather than skip_retry dead-letter"
+    );
+    assert_eq!(after_first.retried, 1);
+
+    // Promote due retry and run task attempt 2 -> succeeds and persists extracted fact!
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(queue.move_due_retries(Utc::now()).await.unwrap(), 1);
+    assert!(runtime.drain(10).await.unwrap() >= 1);
+
+    let conv = store.get_conversation(user, conv_id).await.unwrap();
+    assert_eq!(conv.analysis_status, "completed");
+    let docs = store
+        .list_documents_by_conversation(user, "gen-1", conv_id, false)
+        .await
+        .unwrap();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].content, "Pottery studio opens at 9am.");
+
+    // Permanent payload validation error (missing user_id) still skips retry and archives immediately!
+    let bad_job = queue
+        .enqueue(TaskMessage {
+            task_type: "analysis.extract".into(),
+            queue: QUEUE_DEFAULT.into(),
+            unique_key: "analysis:bad-payload".into(),
+            payload: HashMap::from([("conversation_id".into(), json!(conv_id))]),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(runtime.process_one().await.unwrap());
+    let bad_after = queue
+        .get_task(QUEUE_DEFAULT, &bad_job.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bad_after.state, STATE_ARCHIVED);
+    assert_eq!(bad_after.retried, 0);
+}

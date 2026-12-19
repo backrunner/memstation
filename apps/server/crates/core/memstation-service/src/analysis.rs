@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use memstation_domain::{
     ConversationRecord, DomainError, DomainResult, MEMORY_RELATION_DEPENDS_ON,
     MEMORY_RELATION_MENTIONS_ENTITY, MEMORY_RELATION_PRODUCED_ARTIFACT,
@@ -28,12 +28,12 @@ const ANALYSIS_INSTRUCTION_BASE: &str = concat!(
     "Extract concise, high-signal atomic long-term memories from the conversation sources (omit trivial filler/greetings). ",
     "Return strictly one JSON object with ONLY top-level fields: facts (array, <= 8), impression (object or null), items (array, <= 6), episodes (array), relations (array). Do not add unknown fields anywhere. ",
     "1) facts: each object MUST have key (unique [a-z0-9_.-]+ slug), category (one of [identity, preference, relationship, work, health, schedule, location, travel, skill, finance, opinion, event, general]), ",
-    "content (one atomic proposition), importance ([0.5, 2.0]), decay_factor ([0.5, 3.0]), confidence ([0.0, 1.0]), and quotes (non-empty [{\"source_id\": \"msg-...\", \"text\": \"exact verbatim substring\"}] from evidence_source_ids user/tool messages only, never assistant/system); ",
-    "and MAY have ONLY subject, subject_scope (personal, shared, group, or third_party), subject_actor_ids (array), topics (<= 6 lowercase strings), supersedes (exact matching existing_facts IDs, [] if none), valid_from (\"\" or full RFC3339 e.g. 2025-02-10T00:00:00Z), valid_to (\"\" or full RFC3339 > valid_from). ",
+    "content (one atomic proposition), importance ([0.5, 2.0]), decay_factor ([0.5, 3.0]), confidence ([0.0, 1.0]), and quotes (non-empty [{\"source_id\": \"msg-...\", \"text\": \"exact contiguous verbatim substring from one source message without '...' or word changes\"}] from evidence_source_ids user/tool messages only, never assistant/system); ",
+    "and MAY have ONLY subject, subject_scope (personal, shared, group, or third_party), subject_actor_ids (array), topics (<= 6 lowercase strings), supersedes (exact matching existing_facts IDs, [] if none), valid_from (\"\" or full RFC3339 e.g. 2025-02-10T00:00:00Z), valid_to (\"\" unless a prior state ended at a strictly later RFC3339 > valid_from; leave \"\" for single-day or point-in-time events). ",
     "2) impression: null unless warranted, otherwise ONLY content, importance, decay_factor, confidence, quotes, and optional subject, subject_scope, subject_actor_ids. ",
     "3) items: each object MUST have key (unique [a-z0-9_.-]+ slug distinct from facts keys), type (one of [event, task, procedure, artifact, entity, agent_action]), title, status (planned, pending, cancelled, completed, or active), ",
     "content, importance ([0.5, 2.0]), decay_factor ([0.5, 3.0]), confidence ([0.0, 1.0]), quotes (plus non-empty entity_kind and canonical_name when type is \"entity\"); ",
-    "and MAY have ONLY subject, subject_scope, subject_actor_ids, topics, valid_from (full RFC3339), valid_to (full RFC3339), time_anchor, artifact_id. ",
+    "and MAY have ONLY subject, subject_scope, subject_actor_ids, topics, valid_from (\"\" or full RFC3339), valid_to (\"\" or full RFC3339 > valid_from; leave \"\" for single-day or point-in-time events), time_anchor, artifact_id. ",
     "4) relations: [] unless linking distinct keys defined in this batch's facts/items; each relation has ONLY source_key, target_key, type (one of [mentions_entity, supports, depends_on, resulted_in, used_tool, produced_artifact]), and weight ([0.0, 1.0]). ",
     "Semantic rules: anchor relative dates (yesterday, last week, ten days ago) against occurred_at or session_time into valid_from (never confuse recording timestamps with event dates); ",
     "set subject and subject_scope explicitly so third-party or peer payments/actions are never attributed to the user; ",
@@ -58,7 +58,7 @@ fn extraction_correction_hint(enable_semantic_episodes: bool) -> String {
         "Set episodes to []."
     };
     format!(
-        "Strict schema check failed (unknown or missing fields, invalid enum/range, or non-verbatim quote). Emit ONLY allowed fields: facts objects require key ([a-z0-9_.-]+), category (one of [identity, preference, relationship, work, health, schedule, location, travel, skill, finance, opinion, event, general]), content, importance ([0.5, 2.0]), decay_factor ([0.5, 3.0]), confidence ([0.0, 1.0]), quotes (exact verbatim substrings of evidence_source_ids user/tool messages only) and optional subject, subject_scope, subject_actor_ids, topics, supersedes ([] unless matching existing_facts IDs), valid_from/valid_to (\"\" or full RFC3339 e.g. 2025-02-10T00:00:00Z with valid_to > valid_from). items objects require unique key, type ([event, task, procedure, artifact, entity, agent_action]), title, status, content, importance, decay_factor, confidence, quotes (plus entity_kind and canonical_name for entity). relations objects allow ONLY source_key, target_key (both defined in this batch), type ([mentions_entity, supports, depends_on, resulted_in, used_tool, produced_artifact]), weight ([0.0, 1.0]). {ep_rule}"
+        "Strict schema check failed (unknown or missing fields, invalid enum/range, or non-verbatim quote). Emit ONLY allowed fields: facts objects require key ([a-z0-9_.-]+), category (one of [identity, preference, relationship, work, health, schedule, location, travel, skill, finance, opinion, event, general]), content, importance ([0.5, 2.0]), decay_factor ([0.5, 3.0]), confidence ([0.0, 1.0]), quotes (contiguous verbatim substrings copied directly from a single evidence_source_ids user/tool message without '...' or word changes) and optional subject, subject_scope, subject_actor_ids, topics, supersedes ([] unless matching existing_facts IDs), valid_from/valid_to (\"\" or full RFC3339 e.g. 2025-02-10T00:00:00Z; leave valid_to \"\" for single-day or point-in-time events, never < valid_from). items objects require unique key, type ([event, task, procedure, artifact, entity, agent_action]), title, status, content, importance, decay_factor, confidence, quotes (plus entity_kind and canonical_name for entity) and optional subject, subject_scope, subject_actor_ids, topics, valid_from, valid_to (\"\" for single-day events), time_anchor, artifact_id. relations objects allow ONLY source_key, target_key (both defined in this batch), type ([mentions_entity, supports, depends_on, resulted_in, used_tool, produced_artifact]), weight ([0.0, 1.0]). Omit any fact or item that lacks an exact contiguous quote in the sources. {ep_rule}"
     )
 }
 
@@ -654,7 +654,8 @@ fn apply_extraction_batch(
                 fact.category
             )));
         };
-        if !valid_key(&fact.key) {
+        let fact_key = fact.key.trim().to_ascii_lowercase();
+        if !valid_key(&fact_key) {
             return Err(DomainError::Validation("invalid LLM fact identity".into()));
         }
         let topics = normalize_topics(fact.topics.iter());
@@ -667,19 +668,15 @@ fn apply_extraction_batch(
             doc.metadata.insert("topics".into(), json!(topics));
         }
         doc.metadata
-            .insert("fact_key".into(), Value::String(fact.key.clone()));
+            .insert("fact_key".into(), Value::String(fact_key.clone()));
         doc.metadata
             .insert("supersedes_fact_ids".into(), json!(fact.supersedes));
 
-        let valid_from = parse_optional_validity(&fact.valid_from)?;
-        let valid_to = parse_optional_validity(&fact.valid_to)?;
-        if let (Some(f), Some(t)) = (valid_from, valid_to)
-            && t <= f
-        {
-            return Err(DomainError::Validation(
-                "invalid LLM fact validity interval: valid_to must be after valid_from".into(),
-            ));
-        }
+        let (valid_from, valid_to) = normalize_validity_interval(
+            parse_optional_validity(&fact.valid_from)?,
+            parse_optional_validity(&fact.valid_to)?,
+            "fact",
+        )?;
         doc.valid_from = valid_from;
         doc.valid_to = valid_to;
         if let Some(f) = valid_from {
@@ -692,28 +689,28 @@ fn apply_extraction_batch(
                 .insert("valid_to".into(), Value::String(t.to_rfc3339()));
         }
 
-        validate_supersedes(fact, existing_facts)?;
+        validate_supersedes(fact, &fact_key, existing_facts)?;
 
         let rev_hash = short_hash(&format!(
-            "{conversation_id}|{}|{}",
-            fact.key, fact.item.content
+            "{conversation_id}|{fact_key}|{}",
+            fact.item.content
         ));
         doc.id = memstation_domain::MemoryGeneration::scoped_id(
             generation_id,
-            format!("fact:{conversation_id}:{}:{rev_hash}", fact.key),
+            format!("fact:{conversation_id}:{fact_key}:{rev_hash}"),
         );
         doc.node_id = format!("node:{}", doc.id);
-        let group_id = canonical_fact_lineage_group_id(user_id, &fact.key);
+        let group_id = canonical_fact_lineage_group_id(user_id, &fact_key);
         doc.metadata
             .insert("lineage_group_id".into(), Value::String(group_id));
         doc = ensure_fact_lineage_metadata(doc);
 
-        if let Some(prev) = node_by_key.get(&fact.key)
+        if let Some(prev) = node_by_key.get(&fact_key)
             && prev != &doc.node_id
         {
             return Err(DomainError::Validation("duplicate LLM fact key".into()));
         }
-        node_by_key.insert(fact.key.clone(), doc.node_id.clone());
+        node_by_key.insert(fact_key, doc.node_id.clone());
         if state.seen.insert(doc.id.clone()) {
             state.result.facts.push(doc);
         }
@@ -735,9 +732,10 @@ fn apply_extraction_batch(
     }
 
     for item in &extracted.items {
+        let item_key = item.key.trim().to_ascii_lowercase();
         if !item.memory_type.is_generic()
             || item.memory_type == MemoryType::Episode
-            || !valid_key(&item.key)
+            || !valid_key(&item_key)
             || !valid_text(&item.title, 240)
             || !valid_text(&item.status, 40)
         {
@@ -766,15 +764,11 @@ fn apply_extraction_batch(
                 Value::String(item.time_anchor.trim().to_string()),
             );
         }
-        let item_valid_from = parse_optional_validity(&item.valid_from)?;
-        let item_valid_to = parse_optional_validity(&item.valid_to)?;
-        if let (Some(f), Some(t)) = (item_valid_from, item_valid_to)
-            && t <= f
-        {
-            return Err(DomainError::Validation(
-                "invalid LLM item validity interval: valid_to must be after valid_from".into(),
-            ));
-        }
+        let (item_valid_from, item_valid_to) = normalize_validity_interval(
+            parse_optional_validity(&item.valid_from)?,
+            parse_optional_validity(&item.valid_to)?,
+            "item",
+        )?;
         doc.valid_from = item_valid_from;
         doc.valid_to = item_valid_to;
         if let Some(f) = item_valid_from {
@@ -822,15 +816,15 @@ fn apply_extraction_batch(
         }
 
         if !policy.enable_generic_items || state.generic_count >= policy.max_generic_items {
-            omitted_keys.insert(item.key.clone());
+            omitted_keys.insert(item_key);
             continue;
         }
-        if let Some(prev) = node_by_key.get(&item.key)
+        if let Some(prev) = node_by_key.get(&item_key)
             && prev != &doc.node_id
         {
             return Err(DomainError::Validation("duplicate LLM document key".into()));
         }
-        node_by_key.insert(item.key.clone(), doc.node_id.clone());
+        node_by_key.insert(item_key, doc.node_id.clone());
         if state.seen.insert(doc.id.clone()) {
             state.generic_count += 1;
             state.result.generic_items.push(doc);
@@ -846,7 +840,8 @@ fn apply_extraction_batch(
     }
 
     for ep in &extracted.episodes {
-        if !valid_key(&ep.key) || !valid_text(&ep.title, 240) {
+        let ep_key = ep.key.trim().to_ascii_lowercase();
+        if !valid_key(&ep_key) || !valid_text(&ep.title, 240) {
             return Err(DomainError::Validation("invalid semantic episode".into()));
         }
         let mut doc = document_from_item(&ep.item, MemoryType::Episode, scope, batch)?;
@@ -856,19 +851,19 @@ fn apply_extraction_batch(
             doc.metadata
                 .insert("time_anchor".into(), Value::String(ep.time_anchor.clone()));
         }
-        let ep_hash = short_hash(&format!("{conversation_id}|{}|{}", ep.key, ep.item.content));
+        let ep_hash = short_hash(&format!("{conversation_id}|{ep_key}|{}", ep.item.content));
         doc.id = memstation_domain::MemoryGeneration::scoped_id(
             generation_id,
             format!("episode:{ep_hash}"),
         );
         doc.node_id = format!("node:{}", doc.id);
 
-        if let Some(prev) = node_by_key.get(&ep.key)
+        if let Some(prev) = node_by_key.get(&ep_key)
             && prev != &doc.node_id
         {
             return Err(DomainError::Validation("duplicate LLM episode key".into()));
         }
-        node_by_key.insert(ep.key.clone(), doc.node_id.clone());
+        node_by_key.insert(ep_key, doc.node_id.clone());
         if state.seen.insert(doc.id.clone()) {
             state.episode_count += 1;
             if state.episode_count > 24 {
@@ -881,13 +876,12 @@ fn apply_extraction_batch(
     }
 
     for rel in &extracted.relations {
-        if omitted_keys.contains(&rel.source_key) || omitted_keys.contains(&rel.target_key) {
+        let src_key = rel.source_key.trim().to_ascii_lowercase();
+        let dst_key = rel.target_key.trim().to_ascii_lowercase();
+        if omitted_keys.contains(&src_key) || omitted_keys.contains(&dst_key) {
             continue;
         }
-        let (Some(src), Some(dst)) = (
-            node_by_key.get(&rel.source_key),
-            node_by_key.get(&rel.target_key),
-        ) else {
+        let (Some(src), Some(dst)) = (node_by_key.get(&src_key), node_by_key.get(&dst_key)) else {
             return Err(DomainError::Validation(
                 "invalid LLM relation endpoints".into(),
             ));
@@ -976,18 +970,19 @@ fn document_from_item(
                 "assistant and system messages cannot support extracted facts".into(),
             ));
         }
-        let Some(start_byte) = src.text.find(&q.text) else {
+        let Some((start_byte, end_byte)) = find_verbatim_source_span(&src.text, &q.text) else {
             return Err(DomainError::Validation(
                 "LLM quote is not a verbatim span of the referenced source".into(),
             ));
         };
+        let verbatim_quote = &src.text[start_byte..end_byte];
         primary_evidence = true;
         if cited_dt.is_none() && !src.occurred_at.is_empty() {
             cited_dt = DateTime::parse_from_rfc3339(&src.occurred_at)
                 .ok()
                 .map(|dt| dt.with_timezone(&Utc));
         }
-        if item.content.trim() == q.text.trim() {
+        if item.content.trim() == q.text.trim() || item.content.trim() == verbatim_quote.trim() {
             support_kind = if src.role == MessageRole::Tool {
                 "tool_observation"
             } else {
@@ -997,9 +992,9 @@ fn document_from_item(
         quotes_meta.push(json!({
             "source_id": src.id,
             "sequence_num": src.sequence_num,
-            "quote": q.text,
+            "quote": verbatim_quote,
             "start_byte": start_byte,
-            "end_byte": start_byte + q.text.len(),
+            "end_byte": end_byte,
             "support_kind": support_kind,
         }));
     }
@@ -1058,12 +1053,16 @@ fn document_from_item(
     })
 }
 
-fn validate_supersedes(fact: &ExtractedFact, existing: &[MemoryDocument]) -> DomainResult<()> {
+fn validate_supersedes(
+    fact: &ExtractedFact,
+    fact_key: &str,
+    existing: &[MemoryDocument],
+) -> DomainResult<()> {
     for old_id in &fact.supersedes {
         let matched = existing.iter().any(|old| {
             old.id == *old_id
                 && old.memory_type == MemoryType::Fact
-                && metadata_string(&old.metadata, "fact_key") == fact.key
+                && metadata_string(&old.metadata, "fact_key") == fact_key
                 && metadata_string(&old.metadata, "subject") == fact.item.subject.trim()
                 && metadata_string(&old.metadata, "superseded_by_id").is_empty()
         });
@@ -1164,14 +1163,128 @@ fn partition_sources(sources: &[AnalysisSource], max_bytes: usize) -> Vec<Vec<An
     batches
 }
 
+fn fold_quote_char(ch: char) -> Option<char> {
+    if ch.is_whitespace() {
+        return None;
+    }
+    Some(match ch {
+        '‘' | '’' | 'ʼ' | '`' => '\'',
+        '“' | '”' | '„' | '«' | '»' => '"',
+        '–' | '—' | '−' | '\u{2011}' => '-',
+        other => other,
+    })
+}
+
+fn find_verbatim_source_span(src_text: &str, quote_text: &str) -> Option<(usize, usize)> {
+    if quote_text.is_empty() {
+        return None;
+    }
+    if let Some(pos) = src_text.find(quote_text) {
+        return Some((pos, pos + quote_text.len()));
+    }
+    let trimmed = quote_text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(pos) = src_text.find(trimmed) {
+        return Some((pos, pos + trimmed.len()));
+    }
+
+    // Typographic punctuation & collapsed-whitespace projection preserving exact original byte boundaries.
+    let mut norm_src = String::with_capacity(src_text.len());
+    let mut byte_spans: Vec<(usize, usize)> = Vec::with_capacity(src_text.len());
+    let mut pending_space: Option<(usize, usize)> = None;
+    let mut buf = [0u8; 4];
+
+    for (idx, ch) in src_text.char_indices() {
+        let end = idx + ch.len_utf8();
+        match fold_quote_char(ch) {
+            None => {
+                if !norm_src.is_empty() {
+                    pending_space = Some(match pending_space {
+                        Some((s, _)) => (s, end),
+                        None => (idx, end),
+                    });
+                }
+            }
+            Some(folded) => {
+                if let Some(sp_span) = pending_space.take() {
+                    norm_src.push(' ');
+                    byte_spans.push(sp_span);
+                }
+                let encoded = folded.encode_utf8(&mut buf);
+                norm_src.push_str(encoded);
+                for _ in 0..encoded.len() {
+                    byte_spans.push((idx, end));
+                }
+            }
+        }
+    }
+
+    let mut norm_quote = String::with_capacity(trimmed.len());
+    let mut q_space = false;
+    for ch in trimmed.chars() {
+        match fold_quote_char(ch) {
+            None => {
+                if !norm_quote.is_empty() {
+                    q_space = true;
+                }
+            }
+            Some(folded) => {
+                if q_space {
+                    norm_quote.push(' ');
+                    q_space = false;
+                }
+                norm_quote.push(folded);
+            }
+        }
+    }
+    if norm_quote.is_empty() {
+        return None;
+    }
+
+    let match_start = norm_src.find(&norm_quote)?;
+    let match_last = match_start + norm_quote.len() - 1;
+    let orig_start = byte_spans.get(match_start)?.0;
+    let orig_end = byte_spans.get(match_last)?.1;
+    (orig_start < orig_end
+        && src_text.is_char_boundary(orig_start)
+        && src_text.is_char_boundary(orig_end))
+    .then_some((orig_start, orig_end))
+}
+
+type ValidityInterval = (Option<DateTime<Utc>>, Option<DateTime<Utc>>);
+
+fn normalize_validity_interval(
+    valid_from: Option<DateTime<Utc>>,
+    valid_to: Option<DateTime<Utc>>,
+    kind: &str,
+) -> DomainResult<ValidityInterval> {
+    match (valid_from, valid_to) {
+        (Some(f), Some(t)) if t < f => Err(DomainError::Validation(format!(
+            "invalid LLM {kind} validity interval: valid_to must be after valid_from"
+        ))),
+        (Some(f), Some(t)) if t == f => Ok((Some(f), None)),
+        other => Ok(other),
+    }
+}
+
 fn parse_optional_validity(raw: &str) -> DomainResult<Option<DateTime<Utc>>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    DateTime::parse_from_rfc3339(trimmed)
-        .map(|dt| Some(dt.with_timezone(&Utc)))
-        .map_err(|_| DomainError::Validation("invalid LLM fact validity timestamp".into()))
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(Some(dt.with_timezone(&Utc)));
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+        && let Some(ndt) = date.and_hms_opt(0, 0, 0)
+    {
+        return Ok(Some(ndt.and_utc()));
+    }
+    Err(DomainError::Validation(
+        "invalid LLM fact validity timestamp".into(),
+    ))
 }
 
 fn valid_score(importance: f64, decay: f64) -> bool {

@@ -392,14 +392,20 @@ async fn task_conversation(
 }
 
 fn is_non_retryable(err: &DomainError) -> bool {
-    matches!(
-        err,
-        DomainError::Validation(_)
-            | DomainError::AccessDenied
-            | DomainError::AccessNotFound
-            | DomainError::ConversationNotFound
-            | DomainError::MemoryTaskObsolete
-    )
+    match err {
+        DomainError::Validation(msg) => !is_retryable_llm_output_error(msg),
+        DomainError::AccessDenied
+        | DomainError::AccessNotFound
+        | DomainError::ConversationNotFound
+        | DomainError::MemoryTaskObsolete => true,
+        _ => false,
+    }
+}
+
+fn is_retryable_llm_output_error(msg: &str) -> bool {
+    msg.starts_with("memory LLM returned invalid JSON object")
+        || msg.starts_with("memory LLM validation correction failed:")
+        || msg.starts_with("memory LLM schema correction exhausted")
 }
 
 /// Core task dispatcher routing each task type to its handler.
