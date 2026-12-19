@@ -5,6 +5,7 @@ pub(super) mod choices;
 mod coverage;
 mod duplicates;
 mod holdings;
+mod joint;
 mod period;
 mod promotions;
 mod recurring;
@@ -832,6 +833,14 @@ fn pack_turns(
     {
         sources.displacement =
             coverage::admit(pool, index, &turns, &mut groups, &numbers, space, required);
+    }
+    if !retain_only
+        && !inventory
+        && required.visible.is_empty()
+        && answer.is_none()
+        && sources.displacement.is_none()
+    {
+        joint::rebalance(pool, index, primary, &turns, &mut groups, &numbers, space);
     }
     if !index.distractions.is_empty() {
         // Filtering before scoring changes document frequencies and can
@@ -1893,6 +1902,7 @@ mod tests {
     mod dialogue;
     mod holdings;
     mod inventory_additions;
+    mod joint;
     mod numbers;
     mod period;
     mod proposed_amounts;

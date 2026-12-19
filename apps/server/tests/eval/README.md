@@ -30,6 +30,7 @@ Datasets
 - [Counterexamples](testdata/event_counterexamples.json) verify the smallest set of recorded conditions that changes a total or the full membership of a tie. Replay each example in both orders. Check exact arithmetic and leave uncertain bases unresolved.
 - [Reply cases](testdata/reply_context.json) test complementary terms, repeated notes and common background phrases in English and Chinese. [Dialogue windows](testdata/reply_window.json) cover longer exchanges, quoted role labels, clocks, stale spans and overlapping budget limits. In both injection formats verify the exact source positions and order, including the assistant position. Vary the other primary records and compare with the same input without reply offsets. Confirm that a wider window keeps the supported answer.
 - [Choice statements](testdata/choice_context.json), [overlapping positions](testdata/choice_continuity.json) and [bounded successor reads](testdata/choice_successor.json) exercise the topic and its follow-up together. Vary the speaker, identity, clocks, segment order and available candidate slots. Check that direct search stays unchanged and a larger window retains the visible positions.
+- [Joint rebalance cases](testdata/joint_rebalance.json) check over-concentrated multi-turn conversations under a full excerpt budget. Redundant third-and-later unqualified follow-up questions may yield space to the initial-segment opening of a conversation already corroborated by three or more visible turns, or to one omitted internal declarative statement inside a four-turn conversation. Verify that two-turn and singleton sources, covered query terms, declarative turns, qualified questions, named speakers and narrow windows keep their original positions.
 - `testdata/daily_chat/daily_chat_dev_v1.json`: repo-native multilingual daily-chat suite (development split). See [Daily-chat multilingual suite](#daily-chat-multilingual-suite).
 - Raw LOCOMO data is not committed to this repository.
 - Raw LongMemEval data is not committed to this repository.
@@ -107,7 +108,10 @@ each comparison.
   for help followed by an ordinary question can still yield space. During growth,
   compare the retained positions with a separate control at each width.
   Check that a larger window restores displaced requests without introducing
-  an unrelated expense.
+  an unrelated expense. When one conversation occupies three or more excerpt
+  slots, check [joint rebalance](testdata/joint_rebalance.json) across
+  initial-segment openings, internal declarative bridges and protected
+  follow-up qualifiers.
 - **Repeated replies.** [Exact and edited exchanges](testdata/repeated_replies.json)
   cover two independent timelines, both output formats, additional user turns,
   roles, clock errors and answer budgets. Compare tiny increases against the

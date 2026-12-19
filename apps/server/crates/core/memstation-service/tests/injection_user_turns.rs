@@ -3747,3 +3747,183 @@ async fn spare_capacity_only_completes_already_selected_user_dialogues() {
         }
     }
 }
+
+#[tokio::test]
+async fn concentrated_follow_up_questions_yield_to_a_corroborated_conversation_opening() {
+    use MessageRole::{Assistant, User};
+
+    let scope = input();
+    let long_reply =
+        "Here are detailed archival notes on greenhouse humidity and paper grain. ".repeat(14);
+    let make_conv = |cid: &str, pairs: &[(&str, &str)]| {
+        let messages: Vec<UnifiedMessage> = pairs
+            .iter()
+            .flat_map(|(u, a)| {
+                [
+                    UnifiedMessage {
+                        role: User,
+                        text: (*u).to_string(),
+                        ..Default::default()
+                    },
+                    UnifiedMessage {
+                        role: Assistant,
+                        text: (*a).to_string(),
+                        ..Default::default()
+                    },
+                ]
+            })
+            .collect();
+        let record = ConversationRecord {
+            user_id: scope.user_id.clone(),
+            workspace_id: scope.workspace_id.clone(),
+            conversation_id: cid.into(),
+            revision: 1,
+            messages,
+            ..Default::default()
+        };
+        build_conversation_segments(&record, &scope.generation_id, 900, 0)
+            .into_iter()
+            .map(|mut seg| {
+                seg.metadata
+                    .insert("content_hash".into(), json!(seg.content_hash));
+                seg.metadata
+                    .insert("source_conversation_revision".into(), json!(1));
+                MemoryDocument {
+                    node_id: format!("node:segment:{}", seg.id),
+                    id: seg.id,
+                    user_id: seg.user_id,
+                    workspace_id: scope.workspace_id.clone(),
+                    conversation_id: seg.conversation_id,
+                    generation_id: seg.generation_id,
+                    status: "active".into(),
+                    memory_type: MemoryType::Segment,
+                    effective_score: 0.85,
+                    created_at: chrono::DateTime::from_timestamp(1_710_000_000, 0).unwrap(),
+                    content: seg.content,
+                    metadata: seg.metadata,
+                    ..Default::default()
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let store = Arc::new(InMemoryStore::new());
+    // Concentrated 4-segment conversation: two substantive statements + two generic follow-up questions.
+    let c0_filler = "around the glasshouse walkway studio ".repeat(6);
+    for doc in make_conv(
+        "conv-riverside",
+        &[
+            (
+                &format!(
+                    "I visited the riverside conservatory for my orchid sketchbook [riverside-1] {c0_filler}."
+                ),
+                &long_reply,
+            ),
+            (
+                &format!(
+                    "I sketched the palm dome roof for my orchid sketchbook [riverside-2] {c0_filler}."
+                ),
+                &long_reply,
+            ),
+            (
+                &format!(
+                    "Can you suggest a clean index tab style for my orchid sketchbook binder {c0_filler}?"
+                ),
+                &long_reply,
+            ),
+            (
+                &format!(
+                    "Could you help me arrange blank dividers in my orchid sketchbook folder {c0_filler}?"
+                ),
+                &long_reply,
+            ),
+        ],
+    ) {
+        store.store_document(doc).await.unwrap();
+    }
+
+    // Corroborated 4-segment conversation whose segment-0 opening only matches one term ("sketchbook")
+    // so it ranks behind the 15 multi-term segments and is squeezed out before joint rebalance.
+    let c1_open = format!(
+        "I hiked up to the cloud-forest glasshouse ridge and drew rare mountain blooms in my sketchbook [alpine-opening] {}.",
+        "along the upper mossy terrace ".repeat(6)
+    );
+    for (idx, mut doc) in make_conv(
+        "conv-alpine",
+        &[
+            (&c1_open, &long_reply),
+            (
+                &format!("I shaded the alpine conservatory sketch in my orchid sketchbook [alpine-2] {c0_filler}."),
+                &long_reply,
+            ),
+            (
+                &format!("Can you suggest a protective sleeve for carrying an orchid sketchbook to a conservatory sketch session {c0_filler}?"),
+                &long_reply,
+            ),
+            (
+                &format!("What smudge guard paper works best inside an orchid sketchbook during a conservatory sketch {c0_filler}?"),
+                &long_reply,
+            ),
+        ],
+    )
+    .into_iter()
+    .enumerate()
+    {
+        if idx == 0 {
+            doc.effective_score = 0.35;
+        }
+        store.store_document(doc).await.unwrap();
+    }
+
+    // Additional singleton conversations fill the 2,048-token budget so [alpine-opening] cannot fit without yielding.
+    for n in 0..8 {
+        for mut doc in make_conv(
+            &format!("conv-singleton-{n}"),
+            &[(
+                &format!(
+                    "I noted conservatory study [singleton-{n}] in my orchid sketchbook {}.",
+                    "beside the quiet fountain courtyard ".repeat(7)
+                ),
+                &long_reply,
+            )],
+        ) {
+            doc.effective_score = 0.72 - (n as f64) * 0.01;
+            store.store_document(doc).await.unwrap();
+        }
+    }
+
+    let engine = MemoryEngine::new(store, None, None);
+    let query = "Which conservatory locations did I sketch in my orchid sketchbook?";
+    let (req_2048, pkt_2048) = engine.inject(injection_request(query, 2048)).await.unwrap();
+    let text_2048 = &req_2048.messages[0].blocks[0].text;
+    assert!(estimate_evidence_tokens(text_2048) <= 2048);
+    assert!(
+        text_2048.contains("[alpine-opening]"),
+        "expected corroborated segment-0 opening to be recovered at 2048"
+    );
+    assert!(
+        text_2048.contains("[riverside-1]") && text_2048.contains("[riverside-2]"),
+        "substantive statements in concentrated conversation must stay locked"
+    );
+    assert!(
+        pkt_2048
+            .search
+            .memories
+            .iter()
+            .any(|d| d.conversation_id == "conv-alpine" && d.content.contains("[alpine-opening]")),
+        "source views must reflect the recovered opening"
+    );
+
+    let (req_4096, _) = engine.inject(injection_request(query, 4096)).await.unwrap();
+    let text_4096 = &req_4096.messages[0].blocks[0].text;
+    assert!(estimate_evidence_tokens(text_4096) <= 4096);
+    for tag in [
+        "[alpine-opening]",
+        "[alpine-2]",
+        "[riverside-1]",
+        "[riverside-2]",
+    ] {
+        assert!(text_4096.contains(tag), "4096 window must retain {tag}");
+    }
+}
+

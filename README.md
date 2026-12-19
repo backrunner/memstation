@@ -105,9 +105,11 @@ See [architecture](docs/architecture/overview.md), [LLM generation](docs/archite
 For questions about totals, possessions, elapsed time or repeated activities,
 [context selection](docs/architecture/memory-processing.md) keeps original
 messages, dates and sources together within the configured budget. A related
-first-person account can take the place of a general question or a duplicate
-reply. The reader still needs to decide whether two mentions describe the
-same item or event.
+first-person account or a corroborated conversation opening can take the place
+of a general question, a redundant follow-up question in an over-represented
+dialogue, or a duplicate reply. A question can carry evidence of its own, such
+as a date, a count or a personal constraint. The reader still needs to decide
+whether two mentions describe the same item or event.
 
 Memory-quality candidates use a [manual, offline acceptance check](apps/server/tests/eval/README.md#candidate-acceptance-before-replacement)
 with a frozen cohort, per-case regression protection and explicit token budgets.

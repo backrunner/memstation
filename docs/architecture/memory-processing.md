@@ -389,6 +389,19 @@ sets of messages. Until they fit, it can add only positions from the
 ordinary wider selection. This avoids spending the difference on an
 unrelated request or payment.
 
+When at least 512 words of excerpt allowance are available and a single
+conversation occupies three or more user slots, the gateway checks whether
+redundant third-and-later follow-up questions are crowding out structural
+anchors of multi-turn conversations. Every conversation with at most two
+selected turns stays locked, as do at least two highest-priority turns of
+each longer conversation, the leading match, earlier required positions,
+covered query terms, declarative statements, and any question carrying a
+date, number, price, personal possession, constraint or habitual choice.
+Yielded space can recover at most two missing initial-segment openings of
+conversations already represented by three or more turns, or one omitted
+internal declarative statement bridging a short gap inside a four-turn
+conversation, without drawing unrelated candidates into the window.
+
 For rates, inventories, differences and elapsed time, the gateway can
 retrieve several related statements while keeping the general reading
 instructions. A corroborated opening can describe a current state. For

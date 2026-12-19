@@ -1,0 +1,34 @@
+{
+  "query": "Which botanical gardens and alpine greenhouses did I visit for my orchid sketchbook?",
+  "concentrated": [
+    "I started my orchid sketchbook at the riverside botanical gardens in April.",
+    "I sketched the glass conservatory roof at the botanical gardens before noon.",
+    "Can you suggest a clean layout for indexing the Loose pages in this folder?",
+    "Could you help me organize the blank dividers at the back of the binder?"
+  ],
+  "corroborated": {
+    "opening": "I visited the misty alpine greenhouses on the ridge to sketch rare mountain orchids for my sketchbook.",
+    "selected": [
+      "I added shading notes beside the alpine greenhouses entry in my sketchbook.",
+      "Can you suggest a sturdy protective sleeve for carrying a sketchbook outdoors?",
+      "What kind of archival pencil smudge guard works well on textured paper?"
+    ]
+  },
+  "bridge": "I also visited the hillside fern pavilion and sketched three wild orchids in the afternoon.",
+  "singleton": "I visited the harbor botanical conservatory for my orchid sketchbook in March.",
+  "cases": [
+    { "kind": "corroborated_opening", "gain": true },
+    { "kind": "internal_declarative_bridge", "gain": true },
+    { "kind": "non_initial_segment", "gain": false },
+    { "kind": "insufficient_corroboration", "gain": false },
+    { "kind": "no_concentrated_source", "gain": false },
+    { "kind": "unique_query_term", "gain": false },
+    { "kind": "qualified_followup", "gain": false },
+    { "kind": "declarative_third_turns", "gain": false },
+    { "kind": "question_bridge", "gain": false },
+    { "kind": "unconfirmed_price", "gain": false },
+    { "kind": "named_speaker", "gain": false },
+    { "kind": "missing_revision", "gain": false },
+    { "kind": "narrow_budget", "gain": false }
+  ]
+}
