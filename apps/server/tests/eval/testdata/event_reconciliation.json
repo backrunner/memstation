@@ -122,7 +122,9 @@
   {
     "query": "How many orchard crates did I ship on the last two full weeks?",
     "includes": [
+      "Exclude plans/pending",
       "Count distinct requested units",
+      "match actor/scope",
       "multiple units per event",
       "Calendar 2024-02-12..2024-02-25 inclusive"
     ]
@@ -130,6 +132,8 @@
   {
     "query": "过去七天（含今天）我去 orchard 几次？",
     "includes": [
+      "Exclude plans/pending",
+      "match actor/scope",
       "Similar events can recur",
       "Calendar 2024-02-24..2024-03-01 inclusive"
     ]
@@ -162,6 +166,7 @@
   {
     "query": "退款后 orchard 的净支出一共多少元？",
     "includes": [
+      "Exclude plans/pending",
       "Deduct actual refunds once",
       "overlapping subtotals"
     ]
@@ -188,7 +193,7 @@
     "query": "How much was the orchard total before refunds last week compared to the previous calendar month?",
     "includes": [
       "show both",
-      "Resolve dates per report"
+      "Resolve dates per report; use event dates"
     ],
     "excludes": [
       "Deduct actual refunds",
