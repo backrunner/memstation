@@ -17,7 +17,7 @@ Datasets
 - `testdata/longmemeval_fixture.json`: tiny LongMemEval-shaped adapter fixture used only for parser smoke.
 - [Graph evidence cases](testdata/graph_evidence.json) check that a stronger private edge cannot displace a visible edge under a one-edge limit in either store. For a fixed visible path, increasing the direct signal must never lower relevance. Verify the winning contribution, the hop limit and the no-relations control independently.
 - [Summary support](testdata/summary_support.json) checks citation direction, uniqueness, explicit conversation expansion, stale or conflicting evidence, incidental overlap and the auxiliary text bound. Include links below the traversal cutoff. Check live revocation and a valid zero rerank score.
-- [Period coverage](testdata/period_coverage.json) checks current and previous periods, dated reports across intervals, relative dates, time zones and later accounts. Test unrelated dates, negation, multiple events, questions and protected statements. Count uncovered intervals separately from out-of-period material already visible.
+- [Period coverage](testdata/period_coverage.json) checks current and previous periods, dated reports across intervals, relative dates, time zones and later accounts. Test unrelated dates, negation, multiple events, questions and protected statements. A requested quantity alone can yield to a dated report. Keep a request with a personal constraint, ownership or a weekday in both the text and the source views. Count uncovered intervals separately from out-of-period material already visible.
   Both graph deadlines must preserve direct evidence and discard partial paths. Check a successful empty traversal separately. Stored paths, neighbor lists and timeout flags cannot supply current graph results. Access failures and other storage errors must still propagate.
 - [Lexical isolation cases](testdata/lexical_scope.json) require the same public top hit, term count and score before and after adding private matches. Check literal queries, partial words and unit alternatives in memory and on PostgreSQL. Granting the partition makes the additional hits searchable. Invalidating the sources must restore the original results even while the old postings exist.
 - [Aggregate evidence cases](testdata/aggregate_evidence.json) exercise English and Chinese payment questions, including omitted categories, quoted prices and ambiguous follow-ups. Each case specifies required and excluded zero-based turn positions for optional excerpts. Verify both the quoted text and selected source nodes. Repeated positions in one conversation cannot establish independent support for an omitted category.
@@ -64,7 +64,8 @@ each comparison.
   in the selected records and the final message, keep the question intact
   and check both byte and token limits without reading sources again.
 - **Quantities.** Check actual events, corrections, countable units, group totals,
-  inventory, rates, elapsed time and differences. Include openings followed by a
+  inventory, rates, elapsed time and differences. Distinguish a count attached
+  to an item from an unrelated drawer or document number. Include openings followed by a
   first-person statement, counted possessions in a request and equal-length
   controls without the requested unit. Keep explicit measurements, selected counts
   and earlier windows when a stronger statement competes for space. An indirect
@@ -101,7 +102,9 @@ each comparison.
 - **Complementary reports.** [Topic coverage](testdata/topic_coverage.json)
   pairs an existing statement with a longer report in the same revision.
   Check elapsed-time questions, hypothetical reports, unrelated statements,
-  named speakers, date offsets, costs and earlier selections. During growth,
+  named speakers, date offsets, costs and earlier selections. Keep requests
+  with an embedded personal situation or dietary restriction. A short plea
+  for help followed by an ordinary question can still yield space. During growth,
   compare the retained positions with a separate control at each width.
   Check that a larger window restores displaced requests without introducing
   an unrelated expense.

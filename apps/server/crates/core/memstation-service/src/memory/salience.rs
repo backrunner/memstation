@@ -81,24 +81,54 @@ pub(super) fn assertions(text: &str) -> impl Iterator<Item = &str> {
     unquoted_clauses(text).filter(|s| !s.ends_with(['?', '？']))
 }
 
-// An organizing request may name a collection along with its size. Match
-// the noun phrase itself, never a number elsewhere in the message.
+// Reuse the same count and item boundaries when deciding what to protect.
+// A reference number on its own does not describe a collection.
+const COUNTED_EN: &str = concat!(
+    r"(?:[1-9][0-9]{0,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve) ",
+    r"([a-z]+(?: [a-z]+)?)\b",
+);
+const COUNTED_ZH: &str = concat!(
+    r"(?:[1-9][0-9]{0,2}|[一二两兩三四五六七八九十百]{1,5})",
+    r"[件个個本张張套把台臺双雙支份册冊只隻部枚辆輛幅箱瓶](\p{Han}{2,4})",
+);
+
+// Only a possessive phrase can supply the subject of an inventory.
 pub(super) fn possessive_items(text: &str) -> impl Iterator<Item = &str> {
     static ITEMS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?i)\b(?:my|our) (?:[1-9][0-9]{0,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve) ",
-            r"([a-z]+(?: [a-z]+)?)\b",
-            r"|我[们們]?的(?:[1-9][0-9]{0,2}|[一二两兩三四五六七八九十百]{1,5})",
-            r"[件个個本张張套把台臺双雙支份册冊只隻部枚辆輛幅箱瓶](\p{Han}{2,4})",
-        )).unwrap()
+        Regex::new(&format!(
+            r"(?i)\b(?:my|our) {COUNTED_EN}|我[们們]?的{COUNTED_ZH}"
+        ))
+        .unwrap()
     });
     unquoted_clauses(text)
         .flat_map(|s| ITEMS.captures_iter(s))
         .filter_map(|parts| parts.get(1).or_else(|| parts.get(2)).map(|m| m.as_str()))
 }
 
-/// Only a standalone request can give up an opening slot for a count.
+// An embedded clause can be worth keeping even though the whole sentence
+// is a question. Never count it as evidence for a different message.
+pub(super) fn personal_request(text: &str) -> bool {
+    static EMBEDDED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"(?i){PERSONAL}")).unwrap());
+    REPORT.is_match(text)
+        || states_context(text.trim_end_matches(['?', '？']))
+        || EMBEDDED.is_match(text)
+}
+
+/// For an inventory, protect counted items even in ordinary requests.
 pub(super) fn simple_request(text: &str) -> bool {
+    static COUNTED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"(?i)\b{COUNTED_EN}|{COUNTED_ZH}")).unwrap());
+    help_request(text) && !COUNTED.is_match(text)
+}
+
+/// A requested quantity alone cannot establish when an event took place.
+/// A calendar reference or a personal account still protects the original.
+pub(super) fn can_yield_to_dated_report(text: &str) -> bool {
+    help_request(text) && possessive_items(text).next().is_none()
+}
+
+fn help_request(text: &str) -> bool {
     static REQUEST: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r#"(?i)^(?:(?:can|could|would) you (?:please )?help\b|(?:请|請|能否|能不能|能)[帮幫])"#,
@@ -109,8 +139,8 @@ pub(super) fn simple_request(text: &str) -> bool {
     let text = text.strip_prefix("user: ").unwrap_or(text).trim();
     REQUEST.is_match(text)
         && !mentions_price(text)
-        && !REPORT.is_match(text)
-        && possessive_items(text).next().is_none()
+        && !personal_request(text)
+        && !super::calendar::has_time_reference(text)
 }
 
 /// A first-person activity statement can be useful even without a date.
@@ -210,26 +240,26 @@ pub(super) fn states_price(text: &str) -> bool {
     assertions(text).any(|s| mentions_price(s) && (REPORT.is_match(s) || PAYMENT.is_match(s)))
 }
 
+const PERSONAL: &str = concat!(
+    r"(?:",
+    r"\bi (?:really |usually |always |generally |personally |tend to )?",
+    r"(?:prefer|enjoy|like|love|dislike|avoid|hate|cannot eat|can['’]t eat|don['’]t like)\b",
+    r"|\bi(?:['’]m| am) (?:allergic to|sensitive to|intolerant of)\b",
+    r"|\bmy (?:favou?rite|budget|limit|preference)\b",
+    r"|我(?:平时|平時|一般|通常|一直|比较|比較|很|特别|特別|最|更|不|尽量|盡量){0,3}",
+    r"(?:喜欢|喜歡|偏好|讨厌|討厭|爱吃|愛吃|不吃|不能吃|避开|避開|避免|对.{1,12}过敏|對.{1,12}過敏|的预算|的預算))",
+);
+
 /// A cue to retain the original statement, never an inferred profile value.
 /// Require an assertion in the speaker's own words. Quoted speech, questions
 /// and conditional examples should not compete for this position.
 pub(super) fn states_constraint(text: &str) -> bool {
-    static PERSONAL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?i)(?:^|[,，])\s*(?:",
-            r"i (?:really |usually |always |generally |personally |tend to )?",
-            r"(?:prefer|enjoy|like|love|dislike|avoid|hate|cannot eat|can['’]t eat|don['’]t like)\b",
-            r"|i(?:['’]m| am) (?:allergic to|sensitive to|intolerant of)\b",
-            r"|my (?:favou?rite|budget|limit|preference)\b",
-            r"|我(?:平时|平時|一般|通常|一直|比较|比較|很|特别|特別|最|更|不|尽量|盡量){0,3}",
-            r"(?:喜欢|喜歡|偏好|讨厌|討厭|爱吃|愛吃|不吃|不能吃|避开|避開|避免|对.{1,12}过敏|對.{1,12}過敏|的预算|的預算))",
-        ))
-        .unwrap()
-    });
+    static AT_START: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"(?i)(?:^|[,，])\s*{PERSONAL}")).unwrap());
     !text.contains(['"', '“', '”', '「', '」', '‘'])
         && text
             .split_inclusive(['.', '!', '?', '。', '！', '？', '\n'])
-            .any(|s| !s.ends_with(['?', '？']) && PERSONAL.is_match(s) && !CONDITIONAL.is_match(s))
+            .any(|s| !s.ends_with(['?', '？']) && AT_START.is_match(s) && !CONDITIONAL.is_match(s))
 }
 
 /// A repeated choice can be useful evidence for a recommendation. Never
@@ -319,9 +349,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn embedded_details_prevent_a_request_from_giving_up_its_slot() {
+        for text in [
+            "Can you help me move 14 cartons?",
+            "Could you help with eleven crates?",
+            "Can you help me label the photos from last Friday?",
+            "Can you help organize the spare cables I own?",
+            "Could you help me find a dish I can eat since I am allergic to nuts?",
+            "Can you help me label the pages I never used?",
+            "请帮我整理上周的收据好吗？",
+            "能不能幫我整理12張照片？",
+            "请帮我找一下我在用的工具好吗？",
+        ] {
+            assert!(!simple_request(text), "{text}");
+        }
+    }
+
+    #[test]
     fn only_a_single_simple_request_can_yield_its_inventory_slot() {
         for (msg, expected) in [
             ("Can you help me order my stamps by color?", true),
+            ("Can you help me arrange the folders in drawer 12?", true),
+            ("Can you help me arrange 12 folders?", false),
+            ("Could you help me store eleven albums?", false),
+            ("能帮忙整理第3页？", true),
+            ("能帮忙整理3张照片？", false),
             ("请帮忙把文件分类好吗？", true),
             ("能不能幫忙整理書架？", true),
             (

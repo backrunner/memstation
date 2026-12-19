@@ -1,4 +1,11 @@
 [
+  { "case": "requested group size", "text": "I completed the lighthouse hike yesterday along the northern route.", "prompt": "Can you help me prepare a list for 15 people on the lighthouse hike?", "include": true },
+  { "case": "planned copies", "text": "I completed the lighthouse hike yesterday along the northern route.", "prompt": "Can you help print eleven flyers for the lighthouse hike?", "include": true },
+  { "case": "current supply", "text": "I completed the lighthouse hike yesterday along the northern route.", "prompt": "Can you help me carry the 15 packs I own on the lighthouse hike?", "include": false },
+  { "case": "restriction", "text": "I completed the lighthouse hike yesterday along the northern route.", "prompt": "Can you help plan the lighthouse hike menu since I am allergic to nuts?", "include": false },
+  { "case": "ownership", "text": "I completed the lighthouse hike yesterday along the northern route.", "prompt": "Can you help me pack the lighthouse hike equipment I own?", "include": false },
+  { "case": "day of week", "text": "I completed the lighthouse hike yesterday along the northern route.", "prompt": "Can you help me sort the photos from the lighthouse hike last Friday?", "include": false },
+  { "case": "one personal request among ordinary ones", "text": "I completed the lighthouse hike yesterday along the northern route.", "keep": "Can you help pack the bags we own for the lighthouse hike?", "include": true },
   { "case": "reported", "text": "I completed the lighthouse hike yesterday along the northern route.", "include": true },
   { "case": "late report", "text": "I completed the lighthouse hike on 2026-02-03 along the northern route.", "recorded": "2026-03-07T08:00:00+08:00", "include": true },
   { "case": "local date", "text": "I completed the lighthouse hike today near the bay.", "recorded": "2026-02-01T00:15:00+09:00", "include": true },

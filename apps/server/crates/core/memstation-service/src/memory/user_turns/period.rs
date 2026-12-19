@@ -5,7 +5,7 @@ use super::{
     without_date_references,
 };
 use crate::memory::salience::{
-    activity_statements, assertions, mentions_price, simple_request, states_constraint,
+    activity_statements, assertions, can_yield_to_dated_report, mentions_price, states_constraint,
 };
 use memstation_domain::MemoryDocument;
 use memstation_store::lexical::extract_query_terms;
@@ -25,7 +25,7 @@ pub(super) fn allocation(
     let mut visible = HashSet::new();
     for (turn, _) in groups.iter().flat_map(|g| &g.turns) {
         visible.insert(turn.position);
-        if simple_request(turn.quote) && !required.contains(turn.position) {
+        if can_yield_to_dated_report(turn.quote) && !required.contains(turn.position) {
             available = true;
         } else {
             keep.push(turn.position);

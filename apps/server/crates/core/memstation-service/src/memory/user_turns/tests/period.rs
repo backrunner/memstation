@@ -40,6 +40,7 @@ fn requested_period_protects_the_subject_and_the_original_claims() {
                 "Can you help me prepare a packing list for the lighthouse hike?",
             ),
         };
+        let prompt = case["prompt"].as_str().unwrap_or(prompt);
         // A full account cannot fit in a reserved slot for a short follow-up.
         let mut account = case["text"].as_str().unwrap().to_owned();
         if !matches!(flag, "zh" | "tw" | "now" | "partial") {
@@ -47,12 +48,14 @@ fn requested_period_protects_the_subject_and_the_original_claims() {
         }
         let detail = account.as_str();
         let other = case["other"].as_str();
+        let keep = case["keep"].as_str();
         let snippets = (0..24)
             .map(|rank| {
-                let text = match rank {
-                    0 => first,
-                    22 if other.is_some() => other.unwrap(),
-                    23 => detail,
+                let text = match (rank, keep, other) {
+                    (0, _, _) => first,
+                    (3, Some(request), _) => request,
+                    (22, _, Some(account)) => account,
+                    (23, _, _) => detail,
                     _ if flag == "statements" => {
                         "I prepared maps and rain boots for the lighthouse hike last month."
                     }
@@ -112,9 +115,10 @@ fn requested_period_protects_the_subject_and_the_original_claims() {
             "",
             &opts,
         );
+        let expect_report = case["include"].as_bool().unwrap();
         if other.is_some_and(|t| !text.contains(t))
             || !text.contains(first)
-            || text.contains(detail) != case["include"].as_bool().unwrap()
+            || text.contains(detail) != expect_report
         {
             failures.push((
                 case["case"].clone(),
@@ -127,6 +131,14 @@ fn requested_period_protects_the_subject_and_the_original_claims() {
             text.contains(detail),
             views.iter().any(|v| v.id == "record-23")
         );
+        if case["prompt"].is_string() && !expect_report {
+            assert!(text.contains(prompt), "{prompt}");
+            assert!(views.iter().any(|v| v.content.contains(prompt)), "{prompt}");
+        }
+        if let Some(request) = keep {
+            assert!(text.contains(request), "{request}");
+            assert!(views.iter().any(|v| v.id == "record-3"));
+        }
         assert!(
             text.len() <= opts.max_bytes
                 && estimate_evidence_tokens(&text) <= opts.max_estimated_tokens

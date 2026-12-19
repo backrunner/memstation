@@ -9,8 +9,8 @@ use crate::memory::{
     admission::refers_to_reply,
     calendar::has_time_reference,
     salience::{
-        Report, activity_statements, mentions_price, states_choice, states_constraint,
-        states_context,
+        Report, activity_statements, mentions_price, personal_request, states_choice,
+        states_constraint, states_context,
     },
 };
 use regex::Regex;
@@ -77,6 +77,7 @@ pub(super) fn request(text: &str, hits: usize) -> bool {
         text
     };
     ASK.is_match(query)
+        && !personal_request(query)
         && !query
             .trim_end_matches(['?', '？'])
             .contains(['.', '。', '?', '？'])

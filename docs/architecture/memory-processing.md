@@ -608,11 +608,20 @@ interval. An explicit date and the topic must occur in the same affirmative
 user statement. Future, rounded, inconsistent and invalid dates cannot
 qualify. A date in a separate question cannot date a report.
 
-Only simple help requests can give up space for this operation. Existing
-claims and earlier required excerpts stay visible. It does not apply to
-preference or calculation selections. The range guides coverage, so other
-dates may still appear. Neither interval membership nor the number of
-reports determines the number of events.
+Only simple help requests can give up space for this operation. For example,
+“Can you help print eleven flyers?” can yield to an account of an event in
+a missing interval. “Can you help sort the photos from last Friday?” carries
+a date and keeps its place. A description of something the user owns or a
+personal constraint also protects a request. When choosing between an opening
+request and an inventory detail, the gateway also protects a count attached
+to an item, such as “12 notebooks”. A reference like “drawer 12” alone
+does not reserve that space. Keeping a question does not establish that a
+proposed event occurred.
+
+Existing claims and earlier required excerpts stay visible. This operation
+does not apply to preference or calculation selections. The range guides
+coverage, so other dates may still appear. Neither interval membership nor
+the number of reports determines the number of events.
 
 After evidence selection, the calculation guidance also recognizes completed
 periods and explicitly inclusive days. For example, on March 1, 2024 the
