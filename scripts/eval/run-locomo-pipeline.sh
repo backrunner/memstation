@@ -60,6 +60,7 @@ cd "$ROOT_DIR/apps/server"
   --reader-policy "${MEMSTATION_EVAL_READER_POLICY:-baseline}" \
   --semantic-episodes="${MEMSTATION_EVAL_SEMANTIC_EPISODES:-false}" \
   --refine-evidence="${MEMSTATION_EVAL_REFINE_EVIDENCE:-false}" \
+  --image-captions="${MEMSTATION_EVAL_IMAGE_CAPTIONS:-false}" \
   --context-format "${MEMSTATION_EVAL_CONTEXT_FORMAT:-plain}" \
   --source-neighbor-turns "${MEMSTATION_EVAL_SOURCE_NEIGHBOR_TURNS:-0}" \
   --code-revision "$MEMSTATION_EVAL_CODE_REVISION" \

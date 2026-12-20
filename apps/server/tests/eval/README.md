@@ -543,15 +543,16 @@ differences.
 ### Reader-only frozen evidence comparison
 
 For `frozen_reader_comparison`, retain the complete baseline and candidate
-instructions with their SHA-256 digests. Check both before the first model
-request. Keep the question, wording and order of the selected records, rendered
+instructions with their SHA-256 digests (`memstation eval locomo-pipeline --frozen-reader-report`
+with `--baseline-answer-prompt-sha256` and `--expected-answer-prompt-sha256`). Check both before
+the first model request. Keep the question, wording and order of the selected records, rendered
 context bytes, temporary labels and the exact out-of-band mapping identical.
 The [event reader](EVENT-READER.md) accepts source-bound inputs for offline
 preparation and response checks. A fresh end-to-end pipeline run can retrieve
 different records and cannot by itself establish a reader-only effect.
 
-For a layout comparison use `same_selected_records`. Match the full selected
-records, including scope, revisions, source positions and mappings, and check
+For a layout comparison use `same_selected_records` (`--frozen-reader-report ... --same-selected-records`).
+Match the full selected records, including scope, revisions, source positions and mappings, and check
 both final inputs against the original budgets. Never blank a record, change
 the question, enlarge the window or introduce an extra source to force a fit.
 For retrieval changes, save the first-stage pool and resulting admitted set
@@ -583,9 +584,9 @@ Reader policy and planning are independent. The defaults are
 modes only. The planner uses the answerer settings unless a separate
 `PLANNER_MODEL` with `PLANNER_BASE_URL` and `PLANNER_API_KEY` is supplied.
 
-The planner gets one request containing the question and a plain preview of
+The planner gets one request containing the question and a preview of
 verified first-page records, at most 32,000 bytes and no larger than the
-declared context budget. Its output is capped at 1,024 tokens or the configured
+declared context budget. Its output is capped at 8,192 tokens or the configured
 planner ceiling, whichever is smaller. The sole JSON field `queries` contains
 zero to two distinct, nonblank strings. Only a completed, well-formed plan
 can proceed. A malformed reply is a charged failure if usage was reported.
