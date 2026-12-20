@@ -234,8 +234,14 @@ overlap. It cannot establish that two claims are true or describe one event.
 Candidate collection, model admission and final Top N are separate. Successful
 inference admits only the fully scored pool; invalid batches preserve first-stage
 results. Dense and lexical channels each reserve a third of the bounded model pool
-before preliminary-score filling. The `preliminary` selection remains available
-for ablation. This is channel reservation, not RRF or BM25.
+before preliminary-score filling; when mixed pools (`>= 12` slots) contain both
+verbatim conversation segments and derived records, admission reserves a lightweight
+`12.5%` (`max(2, limit / 8)`) segment passage floor across distinct conversations alongside
+a proportional `max(4, limit / 5)` per-conversation derived anti-monopoly cap, and post-rerank
+`top_n >= 10` selection preserves the top five hits while folding redundant duplicate-quote
+restatements and rewarding confident uncovered query terms without penalizing summaries or
+distinct-turn facts from the same session. The `preliminary` selection remains available for
+ablation. This is channel and stratum reservation, not RRF or BM25.
 
 After constructing a model batch, debug `rerank.admission` reports `available`
 and `submitted` counts for three groups: `query_scored` has at least one positive

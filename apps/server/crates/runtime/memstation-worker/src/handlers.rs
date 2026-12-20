@@ -2735,6 +2735,12 @@ fn build_summary_document(
             Value::String(generated.generation_policy.clone()),
         );
     }
+    if let Some(dt) = memstation_service::conversation_session_time(conv) {
+        metadata.insert(
+            "source_session_time".into(),
+            Value::String(dt.format("%Y-%m-%d").to_string()),
+        );
+    }
 
     MemoryDocument {
         id,
@@ -2907,6 +2913,21 @@ async fn persist_analysis_result(
             item = merge_canonical_entity(services, item).await?;
         }
         services.memories.store_document(item.clone()).await?;
+        if item.memory_type != MemoryType::Entity
+            && let Some(summary) = summary_doc
+        {
+            link_derived_from(
+                services,
+                generation_id,
+                ws,
+                &conv.user_id,
+                &item.node_id,
+                &summary.node_id,
+                &conv.conversation_id,
+                now,
+            )
+            .await?;
+        }
         let evidences = build_quote_evidences(&item, generation_id, now);
         if !evidences.is_empty() {
             if item.memory_type == MemoryType::Entity {

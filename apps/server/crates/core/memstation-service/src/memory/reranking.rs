@@ -155,6 +155,7 @@ pub fn rerank_document_text(doc: &MemoryDocument) -> String {
     if content.is_empty() {
         return String::new();
     }
+    let recorded = metadata_string(&doc.metadata, "source_session_time");
     match doc.memory_type {
         MemoryType::Fact => {
             let mut tags = vec!["fact".to_string()];
@@ -173,6 +174,9 @@ pub fn rerank_document_text(doc: &MemoryDocument) -> String {
             let key = metadata_string(&doc.metadata, "fact_key");
             if !key.is_empty() {
                 tags.push(format!("key: {key}"));
+            }
+            if !recorded.is_empty() {
+                tags.push(format!("recorded: {recorded}"));
             }
             if let Some(from) = doc.valid_from {
                 if let Some(to) = doc.valid_to {
@@ -197,14 +201,44 @@ pub fn rerank_document_text(doc: &MemoryDocument) -> String {
             if !sentiment.is_empty() {
                 tags.push(format!("sentiment: {sentiment}"));
             }
+            if !recorded.is_empty() {
+                tags.push(format!("recorded: {recorded}"));
+            }
             format!("[{}] {}", tags.join(" | "), content)
         }
+        MemoryType::Summary => format!("[summary] {content}"),
         MemoryType::Segment => format!("[segment] {content}"),
         ref other => {
             let mut tags = vec![other.as_str().to_string()];
             let title = metadata_string(&doc.metadata, "title");
             if !title.is_empty() {
                 tags.push(format!("title: {title}"));
+            }
+            let topic_label = metadata_string(&doc.metadata, "topic_label");
+            if !topic_label.is_empty() && topic_label != title {
+                tags.push(format!("topic: {topic_label}"));
+            }
+            let subject = metadata_string(&doc.metadata, "subject");
+            if !subject.is_empty() {
+                tags.push(format!("subject: {subject}"));
+            }
+            let topics = extract_doc_topics(&doc.metadata);
+            if !topics.is_empty() {
+                tags.push(format!("topics: {}", topics.join(", ")));
+            }
+            if !recorded.is_empty() {
+                tags.push(format!("recorded: {recorded}"));
+            }
+            if let Some(from) = doc.valid_from {
+                if let Some(to) = doc.valid_to {
+                    tags.push(format!(
+                        "valid: {}..{}",
+                        from.format("%Y-%m-%d"),
+                        to.format("%Y-%m-%d")
+                    ));
+                } else {
+                    tags.push(format!("valid: {}..", from.format("%Y-%m-%d")));
+                }
             }
             let anchor = metadata_string(&doc.metadata, "time_anchor");
             if !anchor.is_empty() {
@@ -227,17 +261,22 @@ pub fn rerank_eligible(
     ranks.contains_key(node_id)
 }
 
-/// Reserves one third of the rerank pool for each direct recall channel (dense vector,
-/// lexical keyword, entity) while excluding literal `source_mention` entities from the
-/// entity reservation; remaining slots follow preliminary score order.
+/// Reserves channel-balanced and stratum-diversified slots in the cross-encoder rerank pool.
+///
+/// For small pools (`limit < 12`) or single-stratum candidate sets (e.g., `Segment`-only or
+/// derived-only searches), reserves `limit / 3` slots for each direct recall channel (dense
+/// vector, lexical keyword, entity excluding `source_mention`).
+///
+/// For mixed-strata candidate pools (`limit >= 12` containing both verbatim `Segment` passages
+/// and derived semantic records), guarantees a lightweight `12.5%` (`(limit / 8).max(2)`) passage
+/// stratum floor across distinct conversations alongside a proportional `(limit / 5).max(4)`
+/// per-session cap on derived records (`10` for `limit = 50`) so extreme single-session monopolies
+/// are prevented without clipping multi-fact sessions or thematic summaries.
 pub fn balance_rerank_channels(ordered: &[SearchCandidate], limit: usize) -> Vec<SearchCandidate> {
     let quota = limit / 3;
     if quota == 0 || ordered.len() <= limit {
         return ordered.to_vec();
     }
-
-    let mut out = Vec::with_capacity(ordered.len());
-    let mut seen: HashSet<String> = HashSet::with_capacity(ordered.len());
 
     let signals: [fn(&SearchCandidate) -> f64; 3] = [
         |c| c.base_semantic_score,
@@ -251,25 +290,170 @@ pub fn balance_rerank_channels(ordered: &[SearchCandidate], limit: usize) -> Vec
         },
     ];
 
-    for signal in signals {
-        let mut channel = ordered.to_vec();
+    let has_segments = ordered
+        .iter()
+        .any(|c| c.document.memory_type == MemoryType::Segment);
+    let has_derived = ordered
+        .iter()
+        .any(|c| c.document.memory_type != MemoryType::Segment && !is_source_mention(&c.document));
+
+    if limit < 12 || !has_segments || !has_derived {
+        let mut out = Vec::with_capacity(ordered.len());
+        let mut seen: HashSet<String> = HashSet::with_capacity(ordered.len());
+
+        for signal in signals {
+            let mut channel = ordered.to_vec();
+            channel.sort_by(|a, b| signal(b).total_cmp(&signal(a)));
+            let mut selected = 0usize;
+            for c in &channel {
+                if signal(c) <= 0.0 || selected >= quota {
+                    break;
+                }
+                let id = c.document.node_id.as_str();
+                if id.is_empty() || rerank_document_text(&c.document).is_empty() {
+                    continue;
+                }
+                if seen.insert(id.to_string()) {
+                    out.push(c.clone());
+                }
+                selected += 1;
+            }
+        }
+
+        for c in ordered {
+            let id = c.document.node_id.as_str();
+            if !id.is_empty()
+                && !rerank_document_text(&c.document).is_empty()
+                && seen.insert(id.to_string())
+            {
+                out.push(c.clone());
+            }
+        }
+        return out;
+    }
+
+    // Mixed-strata admission: lightweight verbatim passage floor + generous anti-monopoly cap.
+    let mut out = Vec::with_capacity(ordered.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(ordered.len());
+    let mut seg_per_conv: HashMap<&str, usize> = HashMap::new();
+    let mut derived_per_conv: HashMap<&str, usize> = HashMap::new();
+
+    let seg_quota = (limit / 8).max(2); // e.g., 6 of 50 slots reserved for distinct-session Segments
+    let seg_chan_quota = (seg_quota / 2).max(1);
+    let seg_signals: [fn(&SearchCandidate) -> f64; 2] =
+        [|c| c.base_semantic_score, |c| c.keyword_score];
+
+    for signal in seg_signals {
+        let mut channel: Vec<&SearchCandidate> = ordered
+            .iter()
+            .filter(|c| c.document.memory_type == MemoryType::Segment)
+            .collect();
         channel.sort_by(|a, b| signal(b).total_cmp(&signal(a)));
         let mut selected = 0usize;
-        for c in &channel {
-            if signal(c) <= 0.0 || selected >= quota {
+        for c in channel {
+            if out.len() >= seg_quota || selected >= seg_chan_quota || signal(c) <= 0.0 {
                 break;
             }
             let id = c.document.node_id.as_str();
-            if id.is_empty() || rerank_document_text(&c.document).is_empty() {
+            if id.is_empty() || seen.contains(id) || rerank_document_text(&c.document).is_empty() {
                 continue;
             }
-            if seen.insert(id.to_string()) {
-                out.push(c.clone());
+            let conv = c.document.conversation_id.trim();
+            if !conv.is_empty() && seg_per_conv.get(conv).copied().unwrap_or(0) >= 1 {
+                continue;
             }
+            seen.insert(id.to_string());
+            if !conv.is_empty() {
+                *seg_per_conv.entry(conv).or_insert(0) += 1;
+            }
+            out.push(c.clone());
+            selected += 1;
+        }
+    }
+    // Fill remaining segment floor from preliminary-score-ordered segments across distinct sessions.
+    for c in ordered {
+        if out.len() >= seg_quota {
+            break;
+        }
+        if c.document.memory_type != MemoryType::Segment || c.preliminary_score <= 0.0 {
+            continue;
+        }
+        let id = c.document.node_id.as_str();
+        if id.is_empty() || seen.contains(id) || rerank_document_text(&c.document).is_empty() {
+            continue;
+        }
+        let conv = c.document.conversation_id.trim();
+        if !conv.is_empty() && seg_per_conv.get(conv).copied().unwrap_or(0) >= 1 {
+            continue;
+        }
+        seen.insert(id.to_string());
+        if !conv.is_empty() {
+            *seg_per_conv.entry(conv).or_insert(0) += 1;
+        }
+        out.push(c.clone());
+    }
+
+    // Channel-balanced admission for remaining slots with proportional anti-monopoly cap (10 at limit=50).
+    let max_derived_per_conv = (limit / 5).max(4);
+    let remaining_for_channels = limit.saturating_sub(out.len());
+    let chan_quota = (remaining_for_channels / 3).max(1);
+
+    for signal in signals {
+        let mut channel: Vec<&SearchCandidate> = ordered.iter().collect();
+        channel.sort_by(|a, b| signal(b).total_cmp(&signal(a)));
+        let mut selected = 0usize;
+        for c in channel {
+            if out.len() >= limit || selected >= chan_quota || signal(c) <= 0.0 {
+                break;
+            }
+            let id = c.document.node_id.as_str();
+            if id.is_empty() || seen.contains(id) || rerank_document_text(&c.document).is_empty() {
+                continue;
+            }
+            let conv = c.document.conversation_id.trim();
+            if c.document.memory_type != MemoryType::Segment
+                && !conv.is_empty()
+                && derived_per_conv.get(conv).copied().unwrap_or(0) >= max_derived_per_conv
+            {
+                continue;
+            }
+            seen.insert(id.to_string());
+            if !conv.is_empty() && c.document.memory_type != MemoryType::Segment {
+                *derived_per_conv.entry(conv).or_insert(0) += 1;
+            }
+            out.push(c.clone());
             selected += 1;
         }
     }
 
+    // Fill up to `limit` respecting per-conversation anti-crowding first.
+    for c in ordered {
+        if out.len() >= limit {
+            break;
+        }
+        let id = c.document.node_id.as_str();
+        if id.is_empty()
+            || seen.contains(id)
+            || is_source_mention(&c.document)
+            || rerank_document_text(&c.document).is_empty()
+        {
+            continue;
+        }
+        let conv = c.document.conversation_id.trim();
+        if c.document.memory_type != MemoryType::Segment
+            && !conv.is_empty()
+            && derived_per_conv.get(conv).copied().unwrap_or(0) >= max_derived_per_conv
+        {
+            continue;
+        }
+        seen.insert(id.to_string());
+        if !conv.is_empty() && c.document.memory_type != MemoryType::Segment {
+            *derived_per_conv.entry(conv).or_insert(0) += 1;
+        }
+        out.push(c.clone());
+    }
+
+    // Append remaining valid candidates in preliminary-score order.
     for c in ordered {
         let id = c.document.node_id.as_str();
         if !id.is_empty()

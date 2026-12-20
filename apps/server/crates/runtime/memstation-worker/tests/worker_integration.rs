@@ -1538,3 +1538,107 @@ async fn worker_retries_transient_llm_validation_exhaustion_without_immediate_de
     assert_eq!(bad_after.state, STATE_ARCHIVED);
     assert_eq!(bad_after.retried, 0);
 }
+
+#[tokio::test]
+async fn summary_generation_stamps_observed_source_session_time_preserving_summary_activity_at() {
+    use memstation_domain::MessageSource;
+
+    let store = Arc::new(InMemoryStore::new());
+    let vectors = Arc::new(InMemoryVectorStore::new());
+    let queue = Arc::new(InMemoryQueue::with_config(QueueConfig::default()));
+    let user = "u-sum-date";
+    let ws = personal_workspace_id(user);
+    let conv_id = "conv-sum-2023";
+    let wall_now = Utc::now();
+
+    store
+        .persist_exchange(ConversationRecord {
+            conversation_id: conv_id.into(),
+            user_id: user.into(),
+            workspace_id: ws.clone(),
+            finalize_status: "ended".into(),
+            summary_status: "pending".into(),
+            analysis_status: "pending".into(),
+            revision: 1,
+            created_at: wall_now,
+            updated_at: wall_now,
+            messages: vec![UnifiedMessage {
+                role: MessageRole::User,
+                text: "We went hiking in Sweden last Friday.".into(),
+                source: Some(MessageSource {
+                    occurred_at: "2023-06-27T10:37:00Z".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    struct SummaryLlm;
+    #[async_trait]
+    impl MemoryLlmGenerator for SummaryLlm {
+        async fn generate(&self, _req: &MemoryLlmRequest) -> DomainResult<Value> {
+            Ok(json!({
+                "summary": "User went hiking in Sweden on Friday before 2023-06-27.",
+                "topic_label": "Sweden hiking",
+                "keywords": ["Sweden", "hiking"],
+                "importance": 1.2,
+                "decay_factor": 1.1
+            }))
+        }
+
+        fn generation_policy_id(&self) -> String {
+            "summary-date-test-v1".into()
+        }
+    }
+
+    let mut services = WorkerServices::new(
+        Arc::clone(&store) as Arc<dyn ConversationRepository>,
+        Arc::clone(&store) as Arc<dyn MemoryRepository>,
+        Arc::clone(&queue) as Arc<dyn TaskPublisher>,
+    );
+    services.vectors = Some(Arc::clone(&vectors) as Arc<dyn VectorStore>);
+    services.embedder = Some(Arc::new(MockEmbedder::new()));
+    services.embedding_model = "mock-embed-v1".into();
+    services.analysis = Some(Arc::new(AnalysisService::new(Arc::new(SummaryLlm), false)));
+
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&queue) as Arc<dyn QueueBackend>,
+        services,
+        WorkerConfig::default(),
+    );
+
+    queue
+        .enqueue(TaskMessage {
+            task_type: "summary.generate".into(),
+            queue: QUEUE_DEFAULT.into(),
+            unique_key: "summary:conv-sum-2023:1".into(),
+            payload: HashMap::from([
+                ("user_id".into(), json!(user)),
+                ("workspace_id".into(), json!(ws)),
+                ("generation_id".into(), json!("gen-1")),
+                ("conversation_id".into(), json!(conv_id)),
+                ("summary_version".into(), json!(1)),
+                ("finalize_reason".into(), json!("explicit_close")),
+            ]),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(runtime.process_one().await.unwrap());
+
+    let summaries = store
+        .list_documents_by_conversation(user, "gen-1", conv_id, false)
+        .await
+        .unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].memory_type, MemoryType::Summary);
+    assert_eq!(
+        summaries[0].metadata.get("source_session_time"),
+        Some(&json!("2023-06-27"))
+    );
+    assert!(summaries[0].activity_at.unwrap() >= wall_now);
+}

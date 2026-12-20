@@ -1830,3 +1830,517 @@ fn rrf_fusion_consensus_and_structured_fact_rerank_text() {
     assert!(rendered.contains("key: peanut_allergy"));
     assert!(rendered.ends_with("Allergic to peanuts."));
 }
+
+#[tokio::test]
+async fn strata_session_diversified_rerank_admission_coactivation_and_sufficiency_top_n() {
+    use memstation_service::memory::format_attributed_evidence_line;
+
+    // 1. Verify compact attributed bi-temporal rendering keeps deterministic `recorded`,
+    // suppresses unverified point `valid_from` when `recorded` is present, and preserves
+    // bounded historical intervals (`valid_from..valid_to`) + gateway guidance budget.
+    assert_eq!(
+        memstation_service::memory::evidence::MEMORY_READING_GUIDANCE.len(),
+        406
+    );
+    assert_eq!(
+        memstation_service::memory::evidence::MEMORY_READING_GUIDANCE
+            .split_whitespace()
+            .count(),
+        54
+    );
+    let fact_doc = MemoryDocument {
+        id: "f-attr".into(),
+        node_id: "node:f-attr".into(),
+        memory_type: MemoryType::Fact,
+        content: "Visited the mountain cabin last Friday.".into(),
+        valid_from: Some("2023-06-23T00:00:00Z".parse().unwrap()),
+        metadata: HashMap::from([
+            ("source_session_time".into(), json!("2023-06-27")),
+            ("subject".into(), json!("Caroline")),
+        ]),
+        ..Default::default()
+    };
+    let line = format_attributed_evidence_line(&fact_doc);
+    assert_eq!(
+        line,
+        "[recorded 2023-06-27 | subject: Caroline] Visited the mountain cabin last Friday."
+    );
+    let interval_doc = MemoryDocument {
+        id: "f-interval".into(),
+        node_id: "node:f-interval".into(),
+        memory_type: MemoryType::Fact,
+        content: "Lived in Seattle.".into(),
+        valid_from: Some("2021-03-01T00:00:00Z".parse().unwrap()),
+        valid_to: Some("2023-06-01T00:00:00Z".parse().unwrap()),
+        metadata: HashMap::from([
+            ("source_session_time".into(), json!("2023-06-27")),
+            ("subject".into(), json!("Caroline")),
+        ]),
+        ..Default::default()
+    };
+    assert_eq!(
+        format_attributed_evidence_line(&interval_doc),
+        "[recorded 2023-06-27 | valid_from 2021-03-01 | valid_to 2023-06-01 | subject: Caroline] Lived in Seattle."
+    );
+    let seg_doc = MemoryDocument {
+        id: "s-attr".into(),
+        memory_type: MemoryType::Segment,
+        content: "user: [Conversation date: 27 June, 2023] verbatim".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        format_attributed_evidence_line(&seg_doc),
+        "user: [Conversation date: 27 June, 2023] verbatim"
+    );
+
+    // 2. Verify mixed-strata `balance_rerank_channels` (limit = 15 -> >=2 segment floor + <=4 derived/conv)
+    // and clean `[summary]` Cross-Encoder rendering without extra tag noise.
+    let sum_doc = MemoryDocument {
+        id: "sum-clean".into(),
+        memory_type: MemoryType::Summary,
+        content: "Thematic cross-session summary of restoring an old car.".into(),
+        metadata: HashMap::from([
+            ("topic_label".into(), json!("Auto restoration")),
+            ("source_session_time".into(), json!("2023-06-27")),
+        ]),
+        ..Default::default()
+    };
+    assert_eq!(
+        memstation_service::memory::rerank_document_text(&sum_doc),
+        "[summary] Thematic cross-session summary of restoring an old car."
+    );
+    assert_eq!(
+        format_attributed_evidence_line(&sum_doc),
+        "[recorded 2023-06-27] Thematic cross-session summary of restoring an old car."
+    );
+    let mut cands = Vec::new();
+    for i in 0..12 {
+        cands.push(SearchCandidate {
+            document: MemoryDocument {
+                id: format!("crowded-f{i}"),
+                node_id: format!("crowded-f{i}"),
+                conversation_id: "conv-crowded".into(),
+                memory_type: MemoryType::Fact,
+                content: format!("Verbose fact {i} from one single session"),
+                ..Default::default()
+            },
+            preliminary_score: 0.90 - (i as f64) * 0.01,
+            base_semantic_score: 0.90 - (i as f64) * 0.01,
+            keyword_score: 0.80 - (i as f64) * 0.01,
+            entity_score: 0.0,
+            relation_expansion: 0.0,
+            supersession_boost: 0.0,
+            conversation_boost: 0.0,
+        });
+    }
+    for s in 0..5 {
+        cands.push(SearchCandidate {
+            document: MemoryDocument {
+                id: format!("seg-{s}"),
+                node_id: format!("seg-{s}"),
+                conversation_id: format!("conv-seg-{s}"),
+                memory_type: MemoryType::Segment,
+                content: format!("Verbatim multi-turn dialogue passage {s}"),
+                ..Default::default()
+            },
+            preliminary_score: 0.55 - (s as f64) * 0.02,
+            base_semantic_score: 0.55 - (s as f64) * 0.02,
+            keyword_score: 0.50 - (s as f64) * 0.02,
+            entity_score: 0.0,
+            relation_expansion: 0.0,
+            supersession_boost: 0.0,
+            conversation_boost: 0.0,
+        });
+    }
+    for h in 0..4 {
+        cands.push(SearchCandidate {
+            document: MemoryDocument {
+                id: format!("hop-f{h}"),
+                node_id: format!("hop-f{h}"),
+                conversation_id: format!("conv-hop-{h}"),
+                memory_type: MemoryType::Fact,
+                content: format!("Complementary multi-hop fact {h}"),
+                ..Default::default()
+            },
+            preliminary_score: 0.62 - (h as f64) * 0.01,
+            base_semantic_score: 0.62 - (h as f64) * 0.01,
+            keyword_score: 0.60 - (h as f64) * 0.01,
+            entity_score: 0.0,
+            relation_expansion: 0.0,
+            supersession_boost: 0.0,
+            conversation_boost: 0.0,
+        });
+    }
+
+    let admitted = balance_rerank_channels(&cands, 15);
+    let top15 = &admitted[..15];
+    let seg_count = top15
+        .iter()
+        .filter(|c| c.document.memory_type == MemoryType::Segment)
+        .count();
+    assert!(
+        seg_count >= 2,
+        "expected >= 2 segments in 15-slot mixed rerank pool, got {seg_count}"
+    );
+    let hop_count = top15
+        .iter()
+        .filter(|c| c.document.conversation_id.starts_with("conv-hop-"))
+        .count();
+    assert_eq!(
+        hop_count, 4,
+        "all 4 distinct multi-hop sessions must survive crowded-session anti-monopoly"
+    );
+
+    // 3. Verify Passage <-> Derived co-activation & Sufficiency-Guided Top-N (`top_n = 10`)
+    let store = Arc::new(InMemoryStore::new());
+    let ws = personal_workspace_id("u-div");
+    let gen_id = "gen-div";
+
+    // Conv-A has a strong seed fact citing sequence_num 2, a grounding segment [1..4],
+    // an ungrounded sibling fact at sequence_num 12, plus 4 redundant facts in Conv-A.
+    store
+        .store_document(MemoryDocument {
+            id: "a-seed-fact".into(),
+            node_id: "node:a-seed-fact".into(),
+            generation_id: gen_id.into(),
+            user_id: "u-div".into(),
+            workspace_id: ws.clone(),
+            conversation_id: "conv-a".into(),
+            memory_type: MemoryType::Fact,
+            content: "Melanie went camping in Yosemite mountains.".into(),
+            importance: 1.0,
+            decay_factor: 1.0,
+            metadata: HashMap::from([(
+                "source_quotes".into(),
+                json!([{"source_id": "msg-2", "sequence_num": 2, "quote": "camping in Yosemite"}]),
+            )]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    store
+        .store_document(MemoryDocument {
+            id: "a-grounding-seg".into(),
+            node_id: "node:a-grounding-seg".into(),
+            generation_id: gen_id.into(),
+            user_id: "u-div".into(),
+            workspace_id: ws.clone(),
+            conversation_id: "conv-a".into(),
+            memory_type: MemoryType::Segment,
+            content: "user: I took the kids camping in Yosemite mountains.".into(),
+            importance: 1.0,
+            decay_factor: 1.0,
+            metadata: HashMap::from([
+                ("start_sequence".into(), json!(1)),
+                ("end_sequence".into(), json!(4)),
+            ]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    store
+        .store_document(MemoryDocument {
+            id: "a-ungrounded-fact".into(),
+            node_id: "node:a-ungrounded-fact".into(),
+            generation_id: gen_id.into(),
+            user_id: "u-div".into(),
+            workspace_id: ws.clone(),
+            conversation_id: "conv-a".into(),
+            memory_type: MemoryType::Fact,
+            content: "Bought groceries downtown.".into(),
+            importance: 1.0,
+            decay_factor: 1.0,
+            metadata: HashMap::from([(
+                "source_quotes".into(),
+                json!([{"source_id": "msg-12", "sequence_num": 12, "quote": "groceries"}]),
+            )]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for k in 0..5 {
+        store
+            .store_document(MemoryDocument {
+                id: format!("a-dup-{k}"),
+                node_id: format!("node:a-dup-{k}"),
+                generation_id: gen_id.into(),
+                user_id: "u-div".into(),
+                workspace_id: ws.clone(),
+                conversation_id: "conv-a".into(),
+                memory_type: MemoryType::Fact,
+                content: format!("Melanie camping trip detail {k} in Yosemite"),
+                importance: 1.0,
+                decay_factor: 1.0,
+                metadata: HashMap::from([(
+                    "source_quotes".into(),
+                    json!([{"source_id": "msg-2", "sequence_num": 2, "quote": "camping"}]),
+                )]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    for b in 0..5 {
+        store
+            .store_document(MemoryDocument {
+                id: format!("other-conv-{b}"),
+                node_id: format!("node:other-conv-{b}"),
+                generation_id: gen_id.into(),
+                user_id: "u-div".into(),
+                workspace_id: ws.clone(),
+                conversation_id: format!("conv-b-{b}"),
+                memory_type: MemoryType::Fact,
+                content: format!("Melanie pottery workshop in Seattle session {b}"),
+                importance: 1.0,
+                decay_factor: 1.0,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    // First verify raw preliminary co-activation without reranker: grounding segment outranks ungrounded sibling fact!
+    let engine_no_rr =
+        MemoryEngine::new(Arc::clone(&store) as Arc<dyn MemoryRepository>, None, None);
+    let res_no_rr = engine_no_rr
+        .search(SearchInput {
+            user_id: "u-div".into(),
+            workspace_id: ws.clone(),
+            generation_id: gen_id.into(),
+            query: "Yosemite".into(),
+            top_n: 10,
+            include_segments: true,
+            include_conversation: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let seg_score = res_no_rr
+        .memories
+        .iter()
+        .find(|m| m.id == "a-grounding-seg")
+        .unwrap()
+        .effective_score;
+    let ungrounded_score = res_no_rr
+        .memories
+        .iter()
+        .find(|m| m.id == "a-ungrounded-fact")
+        .unwrap()
+        .effective_score;
+    assert!(
+        seg_score > ungrounded_score,
+        "grounding segment ({seg_score}) must outrank ungrounded sibling fact ({ungrounded_score})"
+    );
+
+    // Next verify sufficiency-guided Top-10 under reranker promotes uncovered pottery sessions over 5th Conv-A duplicate!
+    struct FixedReranker;
+    #[async_trait]
+    impl Reranker for FixedReranker {
+        async fn rerank(&self, input: RerankInput) -> DomainResult<Vec<RerankResult>> {
+            Ok(input
+                .documents
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    let score = if d.id == "node:a-seed-fact" {
+                        0.96
+                    } else if d.id == "node:a-grounding-seg" {
+                        0.91
+                    } else if d.id.starts_with("node:a-dup-") {
+                        0.68
+                    } else if d.id.starts_with("node:other-conv-") {
+                        0.60
+                    } else {
+                        0.10
+                    };
+                    RerankResult {
+                        document_id: d.id.clone(),
+                        index: i,
+                        score,
+                    }
+                })
+                .collect())
+        }
+    }
+
+    let engine_rr = Arc::new(
+        MemoryEngine::new(Arc::clone(&store) as Arc<dyn MemoryRepository>, None, None)
+            .with_reranker(Arc::new(FixedReranker)),
+    );
+    engine_rr.set_rerank_config(RerankConfig {
+        model: "mlx:test-reranker".into(),
+        ..Default::default()
+    });
+    let res = engine_rr
+        .search(SearchInput {
+            user_id: "u-div".into(),
+            workspace_id: ws,
+            generation_id: gen_id.into(),
+            query: "Melanie camping Yosemite and pottery Seattle".into(),
+            top_n: 10,
+            include_segments: true,
+            include_conversation: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.memories[0].id, "a-seed-fact");
+    assert_eq!(res.memories[1].id, "a-grounding-seg");
+    let uncovered_pottery_admitted = res
+        .memories
+        .iter()
+        .filter(|m| m.conversation_id.starts_with("conv-b-"))
+        .count();
+    assert_eq!(
+        uncovered_pottery_admitted, 5,
+        "all 5 uncovered pottery sessions must enter top-10 ahead of redundant same-quote Conv-A duplicates"
+    );
+
+    // Finally verify zero side-effect guarantee: thematic Summaries and distinct-turn facts
+    // from the same multi-fact session are never penalized below lower-scored candidates!
+    let store_multi = Arc::new(InMemoryStore::new());
+    let ws_multi = personal_workspace_id("u-multi");
+    store_multi
+        .store_document(MemoryDocument {
+            id: "m-seg".into(),
+            node_id: "node:m-seg".into(),
+            generation_id: gen_id.into(),
+            user_id: "u-multi".into(),
+            workspace_id: ws_multi.clone(),
+            conversation_id: "conv-m".into(),
+            memory_type: MemoryType::Segment,
+            content: "user: Jon and Gina shared music preferences.".into(),
+            importance: 1.0,
+            decay_factor: 1.0,
+            metadata: HashMap::from([
+                ("start_sequence".into(), json!(1)),
+                ("end_sequence".into(), json!(2)),
+            ]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    store_multi
+        .store_document(MemoryDocument {
+            id: "m-sum".into(),
+            node_id: "node:m-sum".into(),
+            generation_id: gen_id.into(),
+            user_id: "u-multi".into(),
+            workspace_id: ws_multi.clone(),
+            conversation_id: "conv-m".into(),
+            memory_type: MemoryType::Summary,
+            content: "Jon and Gina discussed hip-hop, pop, and Japanese music.".into(),
+            importance: 1.0,
+            decay_factor: 1.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for t in 0..8 {
+        store_multi
+            .store_document(MemoryDocument {
+                id: format!("m-fact-{t}"),
+                node_id: format!("node:m-fact-{t}"),
+                generation_id: gen_id.into(),
+                user_id: "u-multi".into(),
+                workspace_id: ws_multi.clone(),
+                conversation_id: "conv-m".into(),
+                memory_type: MemoryType::Fact,
+                content: format!("Distinct music fact {t} from turn {}", t + 3),
+                importance: 1.0,
+                decay_factor: 1.0,
+                metadata: HashMap::from([(
+                    "source_quotes".into(),
+                    json!([{"source_id": format!("msg-{}", t + 3), "sequence_num": t + 3, "quote": "music"}]),
+                )]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    for n in 0..4 {
+        store_multi
+            .store_document(MemoryDocument {
+                id: format!("noise-{n}"),
+                node_id: format!("node:noise-{n}"),
+                generation_id: gen_id.into(),
+                user_id: "u-multi".into(),
+                workspace_id: ws_multi.clone(),
+                conversation_id: format!("conv-noise-{n}"),
+                memory_type: MemoryType::Fact,
+                content: format!("Unrelated music mention {n}"),
+                importance: 1.0,
+                decay_factor: 1.0,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    struct MultiFactReranker;
+    #[async_trait]
+    impl Reranker for MultiFactReranker {
+        async fn rerank(&self, input: RerankInput) -> DomainResult<Vec<RerankResult>> {
+            Ok(input
+                .documents
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    let score = if d.id == "node:m-seg" {
+                        0.92
+                    } else if d.id == "node:m-sum" {
+                        0.85
+                    } else if d.id.starts_with("node:m-fact-") {
+                        0.72
+                    } else {
+                        0.55
+                    };
+                    RerankResult {
+                        document_id: d.id.clone(),
+                        index: i,
+                        score,
+                    }
+                })
+                .collect())
+        }
+    }
+
+    let engine_multi = Arc::new(
+        MemoryEngine::new(
+            Arc::clone(&store_multi) as Arc<dyn MemoryRepository>,
+            None,
+            None,
+        )
+        .with_reranker(Arc::new(MultiFactReranker)),
+    );
+    engine_multi.set_rerank_config(RerankConfig {
+        model: "mlx:test-reranker".into(),
+        ..Default::default()
+    });
+    let multi_res = engine_multi
+        .search(SearchInput {
+            user_id: "u-multi".into(),
+            workspace_id: ws_multi,
+            generation_id: gen_id.into(),
+            query: "music preferences".into(),
+            top_n: 10,
+            include_segments: true,
+            include_conversation: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        multi_res.memories.iter().any(|m| m.id == "m-sum"),
+        "thematic summary must not be penalized out of top-10"
+    );
+    let multi_facts = multi_res
+        .memories
+        .iter()
+        .filter(|m| m.id.starts_with("m-fact-"))
+        .count();
+    assert_eq!(
+        multi_facts, 8,
+        "all 8 distinct-turn facts from the same session must survive without penalty ahead of lower-scored noise"
+    );
+}

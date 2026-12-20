@@ -1092,21 +1092,30 @@ fn validate_summary_output(out: &SummaryOutput) -> DomainResult<()> {
     Ok(())
 }
 
-fn conversation_session_time(conv: &ConversationRecord) -> Option<DateTime<Utc>> {
-    if conv.created_at.timestamp() != 0 {
-        return Some(conv.created_at);
+/// Resolves the canonical session occurrence timestamp of a conversation.
+///
+/// A session cannot begin after its own earliest observed message (`occurred_at`),
+/// so when historical messages are ingested later (`conv.created_at > earliest_observed`),
+/// `earliest_observed` takes precedence over the database insertion wall-clock timestamp;
+/// when a live session started prior to its first message (`conv.created_at <= earliest_observed`),
+/// `conv.created_at` is preserved.
+pub fn conversation_session_time(conv: &ConversationRecord) -> Option<DateTime<Utc>> {
+    let earliest_observed = conv
+        .messages
+        .iter()
+        .filter_map(|msg| {
+            let src = msg.source.as_ref()?;
+            DateTime::parse_from_rfc3339(src.occurred_at.trim())
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc))
+        })
+        .min();
+    match (conv.created_at.timestamp() != 0, earliest_observed) {
+        (true, Some(obs)) => Some(conv.created_at.min(obs)),
+        (true, None) => Some(conv.created_at),
+        (false, Some(obs)) => Some(obs),
+        (false, None) => (conv.updated_at.timestamp() != 0).then_some(conv.updated_at),
     }
-    if conv.updated_at.timestamp() != 0 {
-        return Some(conv.updated_at);
-    }
-    for msg in &conv.messages {
-        if let Some(src) = &msg.source
-            && let Ok(dt) = DateTime::parse_from_rfc3339(src.occurred_at.trim())
-        {
-            return Some(dt.with_timezone(&Utc));
-        }
-    }
-    None
 }
 
 fn build_sources(conv: &ConversationRecord) -> Vec<AnalysisSource> {

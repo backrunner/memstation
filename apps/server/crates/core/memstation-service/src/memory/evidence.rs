@@ -159,6 +159,97 @@ pub fn format_evidence_document(doc: &MemoryDocument) -> String {
     format_evidence_content(doc, doc.content.trim())
 }
 
+/// Formats a single-line evidence body with compact, deduplicated bi-temporal and attribution tags
+/// (`recorded`, `valid_from`, `valid_to`, `time_anchor`, `subject`, `status`) for derived memories,
+/// leaving verbatim `Segment` and hydrated `source_context` turns untouched.
+pub fn format_attributed_evidence_line(doc: &MemoryDocument) -> String {
+    let text = doc.content.trim();
+    if text.is_empty()
+        || doc.memory_type == MemoryType::Segment
+        || metadata_bool(&doc.metadata, "source_context")
+    {
+        return text.to_string();
+    }
+
+    let compact_ts = |raw: &str| -> String {
+        let trimmed = raw.trim();
+        if let Some(date_prefix) = trimmed
+            .strip_suffix("T00:00:00Z")
+            .or_else(|| trimmed.strip_suffix("T00:00:00+00:00"))
+        {
+            date_prefix.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+
+    let text_lower = text.to_ascii_lowercase();
+    let mut tags: Vec<String> = Vec::new();
+
+    let mut recorded = String::new();
+    for key in ["source_session_time", "session_date", "source_time"] {
+        let val = metadata_string(&doc.metadata, key);
+        if !val.is_empty() {
+            recorded = compact_ts(&val);
+            break;
+        }
+    }
+    if !recorded.is_empty() && !text.contains(&recorded) {
+        tags.push(format!("recorded {recorded}"));
+    }
+
+    let valid_from = doc
+        .valid_from
+        .map(|dt| compact_ts(&dt.to_rfc3339()))
+        .unwrap_or_else(|| compact_ts(&metadata_string(&doc.metadata, "valid_from")));
+    let valid_to = doc
+        .valid_to
+        .map(|dt| compact_ts(&dt.to_rfc3339()))
+        .unwrap_or_else(|| compact_ts(&metadata_string(&doc.metadata, "valid_to")));
+    // Always preserve bounded historical validity intervals (`valid_from..valid_to`) and fallback
+    // anchors when `recorded` is absent, while avoiding write-time guessed point offsets from
+    // overriding natural relative-time expressions already anchored by `recorded`.
+    if !valid_from.is_empty()
+        && (!valid_to.is_empty() || recorded.is_empty())
+        && valid_from != recorded
+        && !text.contains(&valid_from)
+    {
+        tags.push(format!("valid_from {valid_from}"));
+    }
+    if !valid_to.is_empty() && !text.contains(&valid_to) {
+        tags.push(format!("valid_to {valid_to}"));
+    }
+
+    let anchor = compact_ts(&metadata_string(&doc.metadata, "time_anchor"));
+    if !anchor.is_empty()
+        && anchor != recorded
+        && anchor != valid_from
+        && !text_lower.contains(&anchor.to_ascii_lowercase())
+    {
+        tags.push(format!("time_anchor {anchor}"));
+    }
+
+    let subject = metadata_string(&doc.metadata, "subject");
+    if !subject.is_empty() && !text_lower.contains(&subject.to_ascii_lowercase()) {
+        tags.push(format!("subject: {subject}"));
+    }
+
+    let status = metadata_string(&doc.metadata, "status");
+    if !status.is_empty() && !matches!(status.as_str(), "current" | "active" | "auto" | "completed")
+    {
+        tags.push(format!("status: {status}"));
+    }
+    if metadata_bool(&doc.metadata, "is_superseded") {
+        tags.push("superseded".into());
+    }
+
+    if tags.is_empty() {
+        text.to_string()
+    } else {
+        format!("[{}] {text}", tags.join(" | "))
+    }
+}
+
 fn format_evidence_content(doc: &MemoryDocument, content: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
 

@@ -411,6 +411,13 @@ impl AdminService {
         let summary_out = analysis
             .summarize_conversation(user_id, &conversation)
             .await?;
+        let mut summary_meta = HashMap::new();
+        if let Some(dt) = crate::analysis::conversation_session_time(&conversation) {
+            summary_meta.insert(
+                "source_session_time".into(),
+                Value::String(dt.format("%Y-%m-%d").to_string()),
+            );
+        }
         let summary_doc = MemoryDocument {
             id: format!("preview-summary:{}", conversation.conversation_id),
             node_id: format!("node:summary:preview:{}", conversation.conversation_id),
@@ -422,6 +429,8 @@ impl AdminService {
             content: summary_out.summary.clone(),
             importance: summary_out.importance,
             decay_factor: summary_out.decay_factor,
+            activity_at: Some(conversation.updated_at),
+            metadata: summary_meta,
             ..Default::default()
         };
 

@@ -23,8 +23,9 @@ pub use engine::{DebugSearchResult, MemoryEngine, SearchTimings, SeedAdmissionDi
 pub use evidence::{
     EvidenceConfig, EvidenceCoverage, EvidenceDiagnostics, EvidenceOptions, EvidencePacket,
     build_evidence_system_prompt, build_injection_system_prompt, build_memory_prompt,
-    estimate_evidence_tokens, format_evidence_document, injection_eligible,
-    measure_evidence_coverage, merge_injection_memories, pack_evidence, pack_injection_memories,
+    estimate_evidence_tokens, format_attributed_evidence_line, format_evidence_document,
+    injection_eligible, measure_evidence_coverage, merge_injection_memories, pack_evidence,
+    pack_injection_memories,
 };
 pub use graph::{
     ExpandedRelations, RelationRecallConfig, apply_entity_seeds, expand_relation_paths,

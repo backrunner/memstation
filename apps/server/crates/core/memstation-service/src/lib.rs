@@ -54,7 +54,7 @@ pub use aibroker::{AiBrokerClient, AiBrokerConfig, AiUsageBucket, AiUsageReport,
 pub use analysis::{
     AnalysisInput, AnalysisResult, AnalysisService, AnalysisSource, ExtractedEpisode,
     ExtractedFact, ExtractedGenericItem, ExtractedItem, ExtractedRelation, ExtractionBatch,
-    MemoryScoreOutput, MemoryWritePolicy, QuoteRef, SummaryOutput,
+    MemoryScoreOutput, MemoryWritePolicy, QuoteRef, SummaryOutput, conversation_session_time,
 };
 pub use apikey::{ApiKeyService, CreateApiKeyOptions, CredentialAccess};
 pub use audit::{AuditListOptions, AuditService};

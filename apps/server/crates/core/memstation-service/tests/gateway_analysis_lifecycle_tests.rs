@@ -2345,3 +2345,58 @@ async fn analysis_service_normalizes_point_in_time_intervals_and_typographic_ver
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn conversation_session_time_prefers_observed_message_occurred_at_over_ingestion_wall_clock() {
+    use memstation_domain::MessageSource;
+    use memstation_service::conversation_session_time;
+
+    let wall_clock: chrono::DateTime<Utc> = "2026-12-20T04:00:00Z".parse().unwrap();
+    let observed_conv = ConversationRecord {
+        conversation_id: "conv-hist-2023".into(),
+        user_id: "u-hist".into(),
+        created_at: wall_clock,
+        updated_at: wall_clock,
+        messages: vec![
+            UnifiedMessage {
+                role: MessageRole::User,
+                text: "Hey! Long time no talk.".into(),
+                source: Some(MessageSource {
+                    occurred_at: "2023-06-27T10:37:00Z".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            UnifiedMessage {
+                role: MessageRole::User,
+                text: "How was your trip last Friday?".into(),
+                source: Some(MessageSource {
+                    occurred_at: "2023-06-27T10:39:00Z".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    assert_eq!(
+        conversation_session_time(&observed_conv),
+        Some("2023-06-27T10:37:00Z".parse().unwrap()),
+        "observed message timestamp must take precedence over DB ingestion wall-clock created_at"
+    );
+
+    let live_conv = ConversationRecord {
+        conversation_id: "conv-live".into(),
+        user_id: "u-hist".into(),
+        created_at: wall_clock,
+        updated_at: wall_clock,
+        messages: vec![UnifiedMessage {
+            role: MessageRole::User,
+            text: "Live gateway chat without external source".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert_eq!(conversation_session_time(&live_conv), Some(wall_clock));
+}

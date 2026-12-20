@@ -82,10 +82,247 @@ fn apply_graph_evidence(doc: &mut MemoryDocument, path: Option<&RecallPath>, tim
 fn split_ranked_pool(
     mut ranked: Vec<MemoryDocument>,
     top_n: usize,
+    query: &str,
+    rerank_applied: bool,
 ) -> (Vec<MemoryDocument>, Vec<MemoryDocument>) {
     ranked.truncate(MAX_RANKED_POOL);
-    let primary = ranked[..ranked.len().min(top_n)].to_vec();
+    let primary = if rerank_applied && top_n >= 10 && ranked.len() > top_n {
+        select_sufficiency_top_n(&ranked, top_n, query)
+    } else {
+        ranked[..ranked.len().min(top_n)].to_vec()
+    };
     (primary, ranked)
+}
+
+/// Extracts localized 1-based message sequence numbers for a memory document:
+/// - `Segment`: contiguous `start_sequence..=end_sequence` range (capped to 64 turns).
+/// - Derived items (`Fact`, `Event`, `Task`, `Episode`, `Artifact`, `Impression`):
+///   `source_quotes[*].sequence_num` (or `msg-<seq>` parsed from `source_id`).
+/// - `Summary`: empty (session-wide summary spans an entire conversation rather than specific anchor turns).
+fn localized_doc_sequences(doc: &MemoryDocument) -> Vec<i64> {
+    let mut seqs = Vec::new();
+    if doc.memory_type == MemoryType::Segment {
+        let start = doc.metadata.get("start_sequence").and_then(Value::as_i64);
+        let end = doc.metadata.get("end_sequence").and_then(Value::as_i64);
+        if let (Some(s), Some(e)) = (start, end)
+            && s > 0
+            && e >= s
+        {
+            for seq in s..=e.min(s + 63) {
+                seqs.push(seq);
+            }
+        }
+        return seqs;
+    }
+    if doc.memory_type == MemoryType::Summary {
+        return seqs;
+    }
+    if let Some(Value::Array(quotes)) = doc.metadata.get("source_quotes") {
+        for q in quotes {
+            if let Some(seq) = q.get("sequence_num").and_then(Value::as_i64)
+                && seq > 0
+            {
+                seqs.push(seq);
+            } else if let Some(sid) = q.get("source_id").and_then(Value::as_str)
+                && let Some(num_str) = sid.strip_prefix("msg-")
+                && let Ok(seq) = num_str.parse::<i64>()
+                && seq > 0
+            {
+                seqs.push(seq);
+            }
+        }
+    }
+    seqs.sort_unstable();
+    seqs.dedup();
+    seqs
+}
+
+/// Tokenizes a query into informative lowercase content terms for marginal aspect-coverage scoring.
+fn extract_query_aspect_terms(query: &str) -> Vec<String> {
+    const STOPWORDS: &[&str] = &[
+        "about", "after", "again", "also", "are", "been", "before", "between", "both", "can",
+        "could", "did", "does", "doing", "during", "each", "for", "from", "had", "has", "have",
+        "having", "her", "here", "hers", "him", "his", "how", "into", "its", "just", "kind",
+        "like", "make", "many", "more", "most", "much", "not", "only", "other", "our", "out",
+        "over", "same", "she", "should", "some", "such", "than", "that", "the", "their", "them",
+        "then", "there", "these", "they", "this", "those", "through", "under", "very", "was",
+        "were", "what", "when", "where", "which", "while", "who", "whom", "whose", "why", "will",
+        "with", "would", "you", "your",
+    ];
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in query.split(|c: char| !c.is_alphanumeric()) {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.chars().count() < 3 || STOPWORDS.contains(&lower.as_str()) {
+            continue;
+        }
+        if seen.insert(lower.clone()) {
+            out.push(lower);
+        }
+    }
+    out
+}
+
+/// Submodular sufficiency-guided selection over a cross-encoder-reranked candidate pool.
+///
+/// Preserves the top-5 highest-relevance records unconditionally (protecting `Hit@1`, `Recall@3`,
+/// `MRR`, thematic `Summary` hits, and lead-summary reinforcement) and selects slots `6..=top_n`
+/// without penalizing `Summary` records or distinct-turn sibling facts from the same session:
+/// 1. Folds redundant verbatim `Segment` chunks whose full turn span is already covered by a
+///    higher-ranked `Segment`,
+/// 2. Discounts 3rd+ duplicate-quote restatements of the exact same message turn (`valid_from`
+///    absent and non-superseding) once every cited `(conversation_id, sequence_num)` is already
+///    covered at least twice, and
+/// 3. Rewards confident (`>= 0.30`) candidates that cover uncovered query-aspect terms.
+fn select_sufficiency_top_n(
+    ranked: &[MemoryDocument],
+    top_n: usize,
+    query: &str,
+) -> Vec<MemoryDocument> {
+    let has_segments = ranked.iter().any(|d| d.memory_type == MemoryType::Segment);
+    let has_derived = ranked
+        .iter()
+        .any(|d| d.memory_type != MemoryType::Segment && d.memory_type != MemoryType::KeyMemory);
+    let has_convs = ranked.iter().any(|d| !d.conversation_id.trim().is_empty());
+    if !has_segments || !has_derived || !has_convs || ranked.len() <= top_n {
+        return ranked[..ranked.len().min(top_n)].to_vec();
+    }
+
+    let fixed_prefix = 5.min(top_n).min(ranked.len());
+    let aspect_terms = extract_query_aspect_terms(query);
+
+    struct SufficiencyState<'a> {
+        picked: Vec<bool>,
+        selected: Vec<MemoryDocument>,
+        seq_cover_counts: HashMap<(&'a str, i64), usize>,
+        seg_covered_seqs: HashSet<(&'a str, i64)>,
+        covered_aspects: Vec<bool>,
+    }
+
+    impl<'a> SufficiencyState<'a> {
+        fn record_pick(
+            &mut self,
+            idx: usize,
+            ranked: &'a [MemoryDocument],
+            doc_seqs: &[Vec<i64>],
+            doc_texts_lower: &[String],
+            aspect_terms: &[String],
+        ) {
+            self.picked[idx] = true;
+            let doc = &ranked[idx];
+            let conv = doc.conversation_id.trim();
+            if !conv.is_empty() {
+                for &seq in &doc_seqs[idx] {
+                    *self.seq_cover_counts.entry((conv, seq)).or_insert(0) += 1;
+                    if doc.memory_type == MemoryType::Segment {
+                        self.seg_covered_seqs.insert((conv, seq));
+                    }
+                }
+            }
+            let lower = &doc_texts_lower[idx];
+            for (t_idx, term) in aspect_terms.iter().enumerate() {
+                if !self.covered_aspects[t_idx] && lower.contains(term.as_str()) {
+                    self.covered_aspects[t_idx] = true;
+                }
+            }
+            self.selected.push(doc.clone());
+        }
+    }
+
+    let mut state = SufficiencyState {
+        picked: vec![false; ranked.len()],
+        selected: Vec::with_capacity(top_n),
+        seq_cover_counts: HashMap::new(),
+        seg_covered_seqs: HashSet::new(),
+        covered_aspects: vec![false; aspect_terms.len()],
+    };
+
+    let doc_texts_lower: Vec<String> = ranked
+        .iter()
+        .map(|d| d.content.to_ascii_lowercase())
+        .collect();
+    let doc_seqs: Vec<Vec<i64>> = ranked.iter().map(localized_doc_sequences).collect();
+
+    for idx in 0..fixed_prefix {
+        state.record_pick(idx, ranked, &doc_seqs, &doc_texts_lower, &aspect_terms);
+    }
+
+    while state.selected.len() < top_n {
+        let mut best_idx = None;
+        let mut best_utility = f64::NEG_INFINITY;
+
+        for (idx, doc) in ranked.iter().enumerate() {
+            if state.picked[idx] {
+                continue;
+            }
+            let base = doc.effective_score;
+            if base <= 0.0 {
+                if best_idx.is_none() {
+                    best_idx = Some(idx);
+                    best_utility = 0.0;
+                }
+                continue;
+            }
+
+            let conv = doc.conversation_id.trim();
+            let is_superseding = doc
+                .metadata
+                .get("supersedes_fact_ids")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+
+            let seqs = &doc_seqs[idx];
+            let redundancy_factor =
+                if !conv.is_empty() && !is_superseding && doc.memory_type != MemoryType::Summary {
+                    if doc.memory_type == MemoryType::Segment {
+                        if !seqs.is_empty()
+                            && seqs
+                                .iter()
+                                .all(|&s| state.seg_covered_seqs.contains(&(conv, s)))
+                        {
+                            0.45
+                        } else {
+                            1.0
+                        }
+                    } else if !seqs.is_empty()
+                        && doc.valid_from.is_none()
+                        && seqs.iter().all(|&s| {
+                            state.seq_cover_counts.get(&(conv, s)).copied().unwrap_or(0) >= 2
+                        })
+                    {
+                        0.55
+                    } else {
+                        1.0
+                    }
+                } else {
+                    1.0
+                };
+
+            let mut uncovered_hits = 0usize;
+            if base >= 0.30 && !aspect_terms.is_empty() {
+                let lower = &doc_texts_lower[idx];
+                for (t_idx, term) in aspect_terms.iter().enumerate() {
+                    if !state.covered_aspects[t_idx] && lower.contains(term.as_str()) {
+                        uncovered_hits += 1;
+                    }
+                }
+            }
+            let aspect_factor = 1.0 + 0.12 * (uncovered_hits.min(2) as f64);
+
+            let utility = base * redundancy_factor * aspect_factor;
+            if utility > best_utility {
+                best_utility = utility;
+                best_idx = Some(idx);
+            }
+        }
+
+        let Some(chosen) = best_idx else {
+            break;
+        };
+        state.record_pick(chosen, ranked, &doc_seqs, &doc_texts_lower, &aspect_terms);
+    }
+
+    state.selected
 }
 
 /// Pre-graph seed admission diagnostics.
@@ -820,7 +1057,12 @@ impl MemoryEngine {
                 now,
             );
         }
-        let (memories, pool) = split_ranked_pool(memories, input.top_n);
+        let (memories, pool) = split_ranked_pool(
+            memories,
+            input.top_n,
+            &query,
+            rerank_diag.status == "applied",
+        );
 
         timings.ranking_millis = phase.elapsed().as_secs_f64() * 1000.0;
         timings.total_millis = started.elapsed().as_secs_f64() * 1000.0;
@@ -1197,7 +1439,12 @@ impl MemoryEngine {
                 .then_with(|| a.node_id.cmp(&b.node_id))
         });
 
-        let (filtered, pool) = split_ranked_pool(filtered, input.top_n);
+        let (filtered, pool) = split_ranked_pool(
+            filtered,
+            input.top_n,
+            &input.query,
+            rerank_diag.status == "applied",
+        );
         let total = filtered.len();
         let rerank_val = serde_json::to_value(&rerank_diag).ok();
         Ok(DebugSearchResult {
@@ -1368,6 +1615,7 @@ impl MemoryEngine {
         Vec<MemoryDocument>,
     )> {
         let mut conv_seeds: HashMap<String, f64> = HashMap::new();
+        let mut seq_anchors: HashMap<(String, i64), f64> = HashMap::new();
         let mut seen_nodes: HashSet<String> = HashSet::with_capacity(docs.len());
         for doc in &docs {
             seen_nodes.insert(doc.node_id.clone());
@@ -1378,6 +1626,12 @@ impl MemoryEngine {
             if s > 0.0 {
                 let entry = conv_seeds.entry(doc.conversation_id.clone()).or_insert(0.0);
                 *entry = entry.max(s);
+                for seq in localized_doc_sequences(doc) {
+                    let a_entry = seq_anchors
+                        .entry((doc.conversation_id.clone(), seq))
+                        .or_insert(0.0);
+                    *a_entry = a_entry.max(s);
+                }
             }
         }
         if conv_seeds.is_empty() {
@@ -1409,7 +1663,25 @@ impl MemoryEngine {
                 {
                     continue;
                 }
-                let boost = seed_score * conversation_companion_factor(&companion.memory_type);
+                let comp_seqs = localized_doc_sequences(&companion);
+                let grounded_anchor = comp_seqs
+                    .iter()
+                    .filter_map(|&seq| seq_anchors.get(&(conv_id.clone(), seq)).copied())
+                    .fold(0.0_f64, f64::max);
+
+                let base_factor = conversation_companion_factor(&companion.memory_type);
+                let boost = if grounded_anchor > 0.0 {
+                    // Passage <-> derived co-activation: directly grounded verbatim segments
+                    // and co-located derived records receive preferential coupling without penalizing siblings.
+                    let co_factor = if companion.memory_type == MemoryType::Segment {
+                        0.66
+                    } else {
+                        0.64
+                    };
+                    (grounded_anchor * co_factor).max(seed_score * base_factor)
+                } else {
+                    seed_score * base_factor
+                };
                 if boost <= 0.0 {
                     continue;
                 }
