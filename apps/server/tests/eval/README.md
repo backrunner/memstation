@@ -17,33 +17,20 @@ Datasets
 - `testdata/longmemeval_fixture.json`: tiny LongMemEval-shaped adapter fixture used only for parser smoke.
 - [Graph evidence cases](testdata/graph_evidence.json) check that a stronger private edge cannot displace a visible edge under a one-edge limit in either store. For a fixed visible path, increasing the direct signal must never lower relevance. Verify the winning contribution, the hop limit and the no-relations control independently.
 - [Summary support](testdata/summary_support.json) checks citation direction, uniqueness, explicit conversation expansion, stale or conflicting evidence, incidental overlap and the auxiliary text bound. Include links below the traversal cutoff. Check live revocation and a valid zero rerank score.
-- [Period coverage](testdata/period_coverage.json) checks current and previous periods, dated reports across intervals, relative dates, time zones and later accounts. Test unrelated dates, negation, multiple events, questions and protected statements. A requested quantity alone can yield to a dated report. Keep a request with a personal constraint, ownership or a weekday in both the text and the source views. Count uncovered intervals separately from out-of-period material already visible.
-  Both graph deadlines must preserve direct evidence and discard partial paths. Check a successful empty traversal separately. Stored paths, neighbor lists and timeout flags cannot supply current graph results. Access failures and other storage errors must still propagate.
 - [Lexical isolation cases](testdata/lexical_scope.json) require the same public top hit, term count and score before and after adding private matches. Check literal queries, partial words and unit alternatives in memory and on PostgreSQL. Granting the partition makes the additional hits searchable. Invalidating the sources must restore the original results even while the old postings exist.
-- [Aggregate evidence cases](testdata/aggregate_evidence.json) exercise English and Chinese payment questions, including omitted categories, quoted prices and ambiguous follow-ups. Each case specifies required and excluded zero-based turn positions for optional excerpts. Verify both the quoted text and selected source nodes. Repeated positions in one conversation cannot establish independent support for an omitted category.
-- [Quoted payment cases](testdata/quoted_payments.json) pair two fixed records with one additional report at a time. A quotation cannot stand in for a second independent receipt. Keep a speaker named in the question, an addressee's payment, shared charges and further qualifications within a single sentence. Separate clause boundaries from decimal and thousands separators. Check independent payments across tense and wording changes, and conditional examples separately. Verify both source visibility and intact wording in excerpts and in both gateway formats. A bare acknowledgement must leave the decision unchanged even when it shares a character with the question. A refund following that acknowledgement must remain visible.
-- [Event reconciliation cases](testdata/event_reconciliation.json) check the final gateway guidance for repeated events, quantities, contributions, group comparisons and reporting windows. They distinguish sums of measured units from counts of purchases and verify that the final user message contains the memory block followed by the unmodified question. The query date is March 1, 2024 at 00:10 UTC+13. Coexisting dates must not force an arbitrary cutoff. Counts of possessions use the general instructions. An ongoing activity in a verified opening can supply context without establishing a new transaction.
-- [Activity evidence cases](testdata/activity_evidence.json) exercise repeated activities, competing paid items, broad categories, mixed statements and quoted or conditional alternatives. A bare category cannot confirm a specific item. The smoke tests check both the visible excerpts and the associated source nodes. Keep a whole exchange if its segment identity, revision, speaker or reply boundaries are uncertain.
-- [Excerpt time cases](testdata/excerpt_time.json) check whole-record upgrades and overlapping quotations. A statement about yesterday must keep its original local date and UTC offset when the window grows. Cover missing clocks, equal instants across midnight and the recording time used when the session time is unavailable.
-- [Conditional comparison cases](testdata/event_comparisons.json) check both display orders and the complete set of tied groups at each extreme. A conditional charge can leave the leader unchanged, create a tie or reverse the ranking. Each row contains the group, state, quantity and optional condition. Preserve uncertain amounts in the report.
-- [Conditional total cases](testdata/event_ranges.json) check sums and counts in both orders. Each row gives the original statement, state, quantity and optional condition. Apply a shared charge and refund together. Check separate conditions in combination, exact zero, absent bases, unknowns, estimates and minimums.
-- [Counterexamples](testdata/event_counterexamples.json) verify the smallest set of recorded conditions that changes a total or the full membership of a tie. Replay each example in both orders. Check exact arithmetic and leave uncertain bases unresolved.
-- [Reply cases](testdata/reply_context.json) test complementary terms, repeated notes and common background phrases in English and Chinese. [Dialogue windows](testdata/reply_window.json) cover longer exchanges, quoted role labels, clocks, stale spans and overlapping budget limits. In both injection formats verify the exact source positions and order, including the assistant position. Vary the other primary records and compare with the same input without reply offsets. Confirm that a wider window keeps the supported answer.
-- [Choice statements](testdata/choice_context.json), [overlapping positions](testdata/choice_continuity.json) and [bounded successor reads](testdata/choice_successor.json) exercise the topic and its follow-up together. Vary the speaker, identity, clocks, segment order and available candidate slots. Check that direct search stays unchanged and a larger window retains the visible positions.
-- [Joint rebalance cases](testdata/joint_rebalance.json) check over-concentrated multi-turn conversations under a full excerpt budget. Redundant third-and-later unqualified follow-up questions may yield space to the initial-segment opening of a conversation already corroborated by three or more visible turns, or to one omitted internal declarative statement inside a four-turn conversation. Verify that two-turn and singleton sources, covered query terms, declarative turns, qualified questions, named speakers and narrow windows keep their original positions.
-- `testdata/daily_chat/daily_chat_dev_v1.json`: repo-native multilingual daily-chat suite (development split). See [Daily-chat multilingual suite](#daily-chat-multilingual-suite).
+- [Complementary derived injection](testdata/complementary_derived_injection.json) and [novel derived deduplication](testdata/novel_derived_dedup.json) verify that provenance-grounded derived memories rescue uncovered overflow facts without duplicating already-visible verbatim turns or crowding out primary segments.
+- [Source access cases](testdata/source_access.json) verify Actor/Agent private partition visibility and live revocation.
+- `testdata/daily_chat/daily_chat_dev_v1.json` and `testdata/daily_chat/daily_chat_dev_v2.json`: repo-native multilingual daily-chat suite (development splits; sealed held-out split remains in private ignored storage). See [Daily-chat multilingual suite](#daily-chat-multilingual-suite).
 - Raw LOCOMO data is not committed to this repository.
-- Raw LongMemEval data is not committed to this repository.
-- Raw MemoryArena data is not committed to this repository. The [external memory guide](EXTERNAL-MEMORY.md) describes paired LongMemEval-S and sequential MemoryArena math/physics evaluations, fixed input selection, model budgets, error denominators and protocol limits.
+- Raw LongMemEval data is not committed to this repository. See the [paired LongMemEval guide](EXTERNAL-MEMORY.md) for offline preflight and paired control checks.
 
-**Evidence and calculation smoke tests**
+**Core contract smoke tests**
 
 Run these checks from the repository root without a provider or external dataset.
 
 ```sh
 cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-service --lib memory::
 cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-service --test injection_user_turns
-cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-service --test event_decisions
 cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-service --test scoring_rerank_memory_tests graph_evidence
 cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-service --test scoring_rerank_memory_tests summary::
 cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-store --test measurement_lookup --test graph_scope
@@ -52,114 +39,6 @@ cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-store -
 The [storage checks](../../../../docs/guides/ci.md#storage-contracts) also run
 the PostgreSQL cases. Use the same authorized inputs and search limits for
 each comparison.
-
-- **Splits and windows.** Run the Worker segmenter with a 2,000-byte target and
-  one message of overlap. A complete message may exceed the target. Compare the
-  ranked pool, selected views and final prompt separately. Count an original
-  position once, only when its view and prompt both contain the complete message.
-  Test overlap, independent positions inside a revision, insufficient support,
-  conflicting scopes and growth from 2,048 to 4,096 and 16,000 estimated tokens.
-  Between doublings, check the first few extra tokens, intermediate budgets
-  and the last token before doubling. Every such window must retain the user
-  statements and replies of the preceding full step. Match their identities
-  in the selected records and the final message, keep the question intact
-  and check both byte and token limits without reading sources again.
-- **Quantities.** Check actual events, corrections, countable units, group totals,
-  inventory, rates, elapsed time and differences. Distinguish a count attached
-  to an item from an unrelated drawer or document number. Include openings followed by a
-  first-person statement, counted possessions in a request and equal-length
-  controls without the requested unit. Keep explicit measurements, selected counts
-  and earlier windows when a stronger statement competes for space. An indirect
-  question or a quoted title must not erase an independent report.
-- **Prices.** Separate actual competing payments from conditional and reported
-  prices. Cover an omitted category, two requested subjects, an unspecified payer,
-  repeated positions from one source and a payment unrelated to attendance. Test
-  both prompt formats with standalone exchanges, substantive replies, reused node
-  IDs, conflicting revisions, deposits, adjustments, dated questions and uncertain
-  boundaries. Removing a distraction must not introduce another incidental
-  quotation. For retrospective totals without a named payer, preserve reported
-  prices and distinguish unrelated items only with independent support. Check
-  time, location and shared-use modifiers, mixed charges and short acknowledgments
-  followed by corrections. For Chinese item names, check shared characters,
-  two- and three-character category names and overlapping modifiers in both
-  excerpts and complete exchanges. Protect names on either side of a conjunction
-  even when a location precedes one of the names in a payment.
-  If a charge omits its category, test a shared boundary character with and
-  without an independently supported payment on the other side.
-  Ensure neither the competing charge itself nor another unrelated payment
-  can be the only evidence for the category.
-  With eight full records and one additional matching
-  receipt, cover both an exact-fit budget and a larger window. An unrelated
-  ninth receipt alone must not displace an otherwise complete reply.
-  For performance-only changes, verify both directions of a change in visible
-  corroboration. Check exact prompt bytes and source views, including duplicates
-  and overlapping positions, at each budget. Time the initial and repeated
-  injections separately with alternating control and candidate order.
-- **Activity counts.** [Recurring reports](testdata/recurring_reports.json)
-  check the subject, speaker, source revision, intent and local date. In
-  [selection tests](testdata/report_selection.json), compare the actual visible
-  messages and source views at each budget. A repeated lookup can yield to a
-  report. Preserve the first request, distinct subjects and competing charges.
-- **Complementary reports.** [Topic coverage](testdata/topic_coverage.json)
-  pairs an existing statement with a longer report in the same revision.
-  Check elapsed-time questions, hypothetical reports, unrelated statements,
-  named speakers, date offsets, costs and earlier selections. Keep requests
-  with an embedded personal situation or dietary restriction. A short plea
-  for help followed by an ordinary question can still yield space. During growth,
-  compare the retained positions with a separate control at each width.
-  Check that a larger window restores displaced requests without introducing
-  an unrelated expense. When one conversation occupies three or more excerpt
-  slots, check [joint rebalance](testdata/joint_rebalance.json) across
-  initial-segment openings, internal declarative bridges and protected
-  follow-up qualifiers.
-- **Repeated replies.** [Exact and edited exchanges](testdata/repeated_replies.json)
-  cover two independent timelines, both output formats, additional user turns,
-  roles, clock errors and answer budgets. Compare tiny increases against the
-  ordinary selection and verify the entire exchange returns when it fits.
-- **Inventory counts.** [Direct reports](testdata/held_items.json) cover
-  subject matches, independent support, corrections and transfers.
-  [Group references](testdata/group_links.json) and
-  [qualifiers](testdata/link_modifiers.json) separate literal phrase matches
-  from retrieval keys. Change one supporting clause at a time. Test ordinary
-  questions and teaching requests against personal or dated requests.
-  [Repeated answers](testdata/verified_room.json) and
-  [multiple copies](testdata/several_copies.json) cover both roles, source
-  labels and times. Check that widening restores full records before the
-  space can go to another statement or charge. Sweep [small budget increases](testdata/inventory_growth.json)
-  and [newly available details](testdata/inventory_additions.json) to check
-  the earlier selection, dates, amounts and the set of eligible positions.
-- **Expense windows.** Check [period boundaries](testdata/period_to_date.json)
-  alongside the [recording-date controls](testdata/current_recency.json).
-  The [receipt tests](testdata/receipt_frame.json) count label, date and sequence
-  costs on exact fits, one-token deficits and expansions. The
-  [numeric controls](testdata/related_numbers.json) protect payments, uncertain
-  units, corrections and follow-ups when the topic differs. Check both ranked
-  candidates and merged full records. A hidden position reserves room when
-  expanding and must not reappear merely because the budget grew.
-  [Price targets](testdata/proposed_amounts.json) distinguish a hoped-for price
-  from an actual charge. The former can still be shown as ordinary context.
-- **Cross-session evidence.** In [event boundaries](testdata/event_boundaries.json),
-  each pair keeps the question and first session fixed. Replace only the second
-  user statement. Check that both original statements reach the gateway with
-  the right source and time under the same budget, even with long replies.
-  Keep conflicts visible. A record of a cancellation, a possible refund or
-  an inconsistent date can change the answer. These checks measure what
-  reaches the reader. They do not grade the answer.
-- **Event decisions.** Pair each history above with its [offline checks](testdata/event_decisions.json)
-  in file order. Keep the checks out of every model input. For each pair, verify
-  the change of actor, status, identity, window, correction, conflicting date,
-  refund or unit. Check both the event decision and the computed amount, including
-  the conditional result when the dates disagree. Repeat with reversed display
-  order. A matching amount alone cannot establish that the right events were used.
-  Check [additional histories](testdata/event_eligibility.json) and their
-  [separate key](testdata/event_eligibility_checks.json) for a distinct handoff,
-  a pending credit, a partially overlapping month, an included subtotal and a
-  unit conversion. The question time for both suites is 2026-03-16T08:00:00+08:00.
-  Keep the two suites separate when comparing iterations.
-- **Reader.** When only guidance changes, freeze the full selected records, source
-  mapping and input budget. Compare bytes outside the guidance slot and
-  fingerprint both final prompts. Report coverage, answer quality, execution
-  errors and provider usage separately.
 
 **DeepSeek 1214 reader profile**
 
@@ -208,7 +87,7 @@ Commands
   Override the dataset source with `LONGMEMEVAL_DATASET_PATH` or `LONGMEMEVAL_DATASET_URL`, and granularity with `LONGMEMEVAL_GRANULARITY=session|turn|round`. A round groups a user turn with the following replies before the next user turn.
 - LongMemEval QA auto-eval: `./scripts/eval/run-memory-longmemeval-qa.sh path/to/hypotheses.jsonl`
   This expects `LONGMEMEVAL_QA_JUDGE_MODEL`, `LONGMEMEVAL_QA_JUDGE_BASE_URL`, and `LONGMEMEVAL_QA_JUDGE_API_KEY`.
-- LongMemEval-S + MemoryArena formal tracks: prepare an immutable plan with `cargo run --release -p memstation-cli --bin memstation -- eval prepare-external`, then run `bash scripts/eval/run-memory-external.sh /absolute/fresh/output` with the private provider environment described in [EXTERNAL-MEMORY.md](EXTERNAL-MEMORY.md). This invokes real retrieval and reading with paired no-memory controls; it does not re-run summary/fact ingestion workers or cover the shopping/search/travel environments.
+- Paired LongMemEval preflight & guard: `memstation eval longmemeval-preflight` and `memstation eval longmemeval-guard` (see [EXTERNAL-MEMORY.md](EXTERNAL-MEMORY.md#check-paired-longmemeval-results)).
 - Nightly bundle: `./scripts/eval/run-memory-nightly.sh`
 - Worker recovery smoke: `./scripts/ops/run-worker-recovery-smoke.sh`
 - Worker recovery nightly: `./scripts/ops/run-worker-recovery-nightly.sh`
@@ -236,22 +115,6 @@ temporary client keys on completion, and write private reports under `.artifacts
 They do not reset databases or Redis. Keep credentials in environment variables and
 keep external benchmark data and raw reports outside Git. Relative output paths are
 resolved from `apps/server`; prefer an absolute output directory.
-
-## Source-bound event reading
-
-`memstation eval event-read` prepares a single model call or checks its
-response offline. It never contacts a provider or writes memory. See the
-[input, response and audit contract](EVENT-READER.md). Keep each source
-map and raw response in a private evaluation directory. The model receives
-only the prepared messages, with the same selected evidence and user text
-as the plain reader.
-
-Run the source and arithmetic checks from the repository root.
-
-```sh
-cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-service --test event_decisions
-cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-cli event_read
-```
 
 ## Daily-chat multilingual suite
 
@@ -547,8 +410,7 @@ instructions with their SHA-256 digests (`memstation eval locomo-pipeline --froz
 with `--baseline-answer-prompt-sha256` and `--expected-answer-prompt-sha256`). Check both before
 the first model request. Keep the question, wording and order of the selected records, rendered
 context bytes, temporary labels and the exact out-of-band mapping identical.
-The [event reader](EVENT-READER.md) accepts source-bound inputs for offline
-preparation and response checks. A fresh end-to-end pipeline run can retrieve
+A fresh end-to-end pipeline run can retrieve
 different records and cannot by itself establish a reader-only effect.
 
 For a layout comparison use `same_selected_records` (`--frozen-reader-report ... --same-selected-records`).
@@ -649,8 +511,6 @@ tracked files.
 
 See [reranking setup and diagnostic methods](../../../../docs/architecture/reranking.md). Preserve input order and pool fingerprints when testing provider ordering. Report ordering, production ranking and end-to-end QA separately.
 
-For a fixed failure-enriched, real-worker development cohort spanning LOCOMO, LongMemEval and MemoryArena, see [Mixed memory regression](REGRESSION.md). This is a manual diagnostic; it does not become a default CI gate.
-
 ### Candidate acceptance before replacement
 
 Use `scripts/eval/check-locomo-candidate.sh` as the required offline acceptance
@@ -733,40 +593,6 @@ Token checks cover reported reader/judge usage on the frozen cohort. They do
 not retroactively stop provider spending or measure ingestion, hidden retries,
 latency or currency cost; retain the runner's independent pre-call budget and
 attempt ledger. No quality score alone can authorize higher runtime budgets.
-
-### Protected regression evidence replay
-
-`TestReplayLOCOMORegressionEvidence` is an opt-in, zero-inference check of a
-frozen development cohort. Set `MEMSTATION_EVAL_REGRESSION_EVIDENCE_PLAN` to a
-private JSON plan and `MEMSTATION_EVAL_DATABASE_URL` to the original dedicated
-read-only corpus. The plan has `dataset`, `dataset_sha256`, `sample`, `baseline`,
-`baseline_sha256`, `candidate`, `candidate_sha256`, `cases` (question IDs), and a
-fresh `output` path. Limit each plan to one conversation and at most 128 cases.
-
-Freeze every known regression plus a small previously-correct control cohort
-before evaluating another candidate. The evidence diagnostic rejects missing or
-unjudged rows, execution errors, changed question/reference/model identity and
-any protected correct-to-incorrect transition. Aggregate gains cannot override
-these failures. `MEMSTATION_ENFORCE_BENCHMARKS=true` explicitly makes these
-manual observations blocking; they remain excluded from ordinary CI/nightly.
-This diagnostic does not issue candidate acceptance receipts. Use the required
-candidate acceptance step above for adoption decisions.
-
-The helper also runs current production evidence preparation using the frozen
-baseline reranked candidates and original source store. Its replay context and
-source mapping must exactly match the baseline. It constructs no embedding,
-entity, rerank, reader or judge client. Annotation-based coverage is observed
-only after preparation; labels and historical scores never route retrieval.
-An identical context proves input stability after fixed retrieval, not a new
-correct answer, fresh retrieval equivalence or performance on unseen questions.
-Keep failures in the frozen denominator and retain the original rejected trial.
-
-`TestExportFrozenProcessingSourceWindows` accepts
-`MEMSTATION_EVAL_PROCESSING_SOURCE_PLAN` with `owner`, up to two `conversations`,
-and a fresh private `output` path. It reads stored originals and applies the
-production lightweight window builder without ingestion, QA, or model calls.
-This supports bounded encoder failure diagnosis without re-running generation
-or overwriting an incomplete benchmark.
 
 ### Source index readiness
 

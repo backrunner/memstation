@@ -102,14 +102,10 @@ The pure-Rust server ships as one binary with `serve`, `worker`, `scheduler`, `m
 See [architecture](docs/architecture/overview.md), [LLM generation](docs/architecture/llm-memory.md) and
 [graph memory](docs/architecture/graph-memory.md) for details and current limits.
 
-For questions about totals, possessions, elapsed time or repeated activities,
-[context selection](docs/architecture/memory-processing.md) keeps original
-messages, dates and sources together within the configured budget. A related
-first-person account or a corroborated conversation opening can take the place
-of a general question, a redundant follow-up question in an over-represented
-dialogue, or a duplicate reply. A question can carry evidence of its own, such
-as a date, a count or a personal constraint. The reader still needs to decide
-whether two mentions describe the same item or event.
+[Context selection](docs/architecture/memory-processing.md) preserves `KeyMemory`,
+provenance-grounded complementary derived memories and verbatim source segments
+within the configured token budget, then fills spare budget (up to 12 KiB) with
+verified user turns labeled by request-local opaque source IDs and original timestamps.
 
 Memory-quality candidates use a [manual, offline acceptance check](apps/server/tests/eval/README.md#candidate-acceptance-before-replacement)
 with a frozen cohort, per-case regression protection and explicit token budgets.
@@ -121,10 +117,6 @@ The [LongMemEval preflight and guard](apps/server/tests/eval/EXTERNAL-MEMORY.md#
 estimate how many misses an input edit could address before a model run, then
 compare visible evidence with every annotated message and isolate score changes
 on identical inputs.
-The [event reader](apps/server/tests/eval/README.md#source-bound-event-reading)
-checks a single model response against frozen user turns and calculates
-subtotals for eligible events. It runs under `eval`. Normal chat responses,
-tool calls and streams keep their provider format.
 
 ## Quick start
 
@@ -183,7 +175,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 | Configure Manager | [Service connections, sessions and network policy](docs/manager/connections.md), [components](docs/manager/components.md) |
 | Understand memory | [Architecture](docs/architecture/overview.md), [LLM generation](docs/architecture/llm-memory.md), [graph and fact history](docs/architecture/graph-memory.md), [reranking](docs/architecture/reranking.md) |
 | Workspaces and Agents | [Memory service contract](docs/contracts/memory-service.md), [deployment and integration](docs/contracts/independent-memory-integration.md) |
-| Verify behavior | [CI and testing](docs/guides/ci.md), [retrieval evaluation](apps/server/tests/eval/README.md), [real-worker failure-cohort protocol](apps/server/tests/eval/REGRESSION.md) |
+| Verify behavior | [CI and testing](docs/guides/ci.md), [retrieval evaluation](apps/server/tests/eval/README.md), [paired LongMemEval guard](apps/server/tests/eval/EXTERNAL-MEMORY.md) |
 | Deploy and operate | [Compose](deploy/compose/DEVELOPMENT.md), [Kubernetes baseline](deploy/k8s), [Nginx](deploy/nginx), [telemetry](deploy/otel), [backup and restore](deploy/compose/BACKUP_RESTORE.md) |
 | Open-source scope | [Publication policy and licensing boundaries](docs/guides/open-source.md), [third-party notices](THIRD_PARTY_NOTICES.md) |
 

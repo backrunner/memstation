@@ -58,10 +58,8 @@ The summary tests use a dedicated workspace, PostgreSQL documents and fixed
 test vectors. They verify the change from a conversation match to a direct
 citation and then check that a contradiction removes the scoring bonus.
 They also check that hidden links cannot change the visible link count.
-The injection test reads one active follow-up across a Worker boundary.
-It rejects a private or invalidated segment, a different generation or
-revision, stale content, missing overlap and an exhausted candidate budget.
-Ordinary search must remain unchanged.
+The injection test verifies workspace, user and private-partition isolation
+and opaque request-local conversation labels during PostgreSQL segment injection.
 
 The eight opt-in storage tests also exercise observed events with the Worker
 and PostgreSQL. A failed vector write must block the contiguous index even

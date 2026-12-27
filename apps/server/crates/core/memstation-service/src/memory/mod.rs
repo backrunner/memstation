@@ -2,16 +2,10 @@
 //! evidence packing, and live-revalidated `MemoryService`.
 
 mod admission;
-mod aggregate;
-mod calendar;
 pub mod engine;
-pub mod events;
 pub mod evidence;
 pub mod graph;
-mod measurements;
-mod receipts;
 pub mod reranking;
-mod salience;
 pub mod scoring;
 pub mod service;
 mod source_turns;

@@ -123,7 +123,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 | 配置 Manager | [服务连接、会话与网络策略](docs/manager/connections.md)、[组件组织](docs/manager/components.md) |
 | 理解记忆机制 | [架构](docs/architecture/overview.md)、[LLM 生成](docs/architecture/llm-memory.md)、[图关系与事实历史](docs/architecture/graph-memory.md)、[重排与本地 Metal KV](docs/architecture/reranking.md) |
 | 工作区与多 Agent | [独立记忆服务契约](docs/contracts/memory-service.md)、[部署与接入说明](docs/contracts/independent-memory-integration.md) |
-| 验证功能 | [CI 与测试](docs/guides/ci.md)、[检索评测](apps/server/tests/eval/README.md)、[真实 Worker 失败小集协议](apps/server/tests/eval/REGRESSION.md) |
+| 验证功能 | [CI 与测试](docs/guides/ci.md)、[检索评测](apps/server/tests/eval/README.md)、[LongMemEval 配对门禁](apps/server/tests/eval/EXTERNAL-MEMORY.md) |
 | 部署与运维 | [Compose](deploy/compose/DEVELOPMENT.md)、[Kubernetes 基线](deploy/k8s)、[Nginx](deploy/nginx)、[Telemetry](deploy/otel)、[备份恢复](deploy/compose/BACKUP_RESTORE.md) |
 | 开源范围 | [发布政策与许可边界](docs/guides/open-source.md)、[第三方声明](THIRD_PARTY_NOTICES.md) |
 

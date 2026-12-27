@@ -97,7 +97,7 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eval::{EvalCommand, ExternalTracks, IntegrationCommand};
+    use crate::eval::{EvalCommand, IntegrationCommand};
 
     #[test]
     fn clap_parses_all_operational_and_eval_subcommands() {
@@ -185,112 +185,6 @@ mod tests {
             Commands::Integration {
                 command: IntegrationCommand::TwoGroups(a)
             } if a.dry_run
-        ));
-
-        let eval_prof = Cli::try_parse_from([
-            "memstation",
-            "eval",
-            "summarize-profile",
-            "--profile",
-            "/tmp/p",
-            "--parent",
-            "/tmp/parent",
-        ])
-        .unwrap();
-        assert!(matches!(
-            eval_prof.command,
-            Commands::Eval {
-                command: EvalCommand::SummarizeProfile(_)
-            }
-        ));
-
-        let eval_reg = Cli::try_parse_from([
-            "memstation",
-            "eval",
-            "summarize-regression",
-            "--run",
-            "/tmp/run",
-        ])
-        .unwrap();
-        assert!(matches!(
-            eval_reg.command,
-            Commands::Eval {
-                command: EvalCommand::SummarizeRegression(_)
-            }
-        ));
-
-        let eval_ext = Cli::try_parse_from([
-            "memstation",
-            "eval",
-            "summarize-external",
-            "--run",
-            "/tmp/run",
-        ])
-        .unwrap();
-        assert!(matches!(
-            eval_ext.command,
-            Commands::Eval {
-                command: EvalCommand::SummarizeExternal(_)
-            }
-        ));
-
-        let eval_seal = Cli::try_parse_from([
-            "memstation",
-            "eval",
-            "seal-external",
-            "--run",
-            "/tmp/run",
-            "--process-exit-code",
-            "0",
-        ])
-        .unwrap();
-        assert!(matches!(
-            eval_seal.command,
-            Commands::Eval {
-                command: EvalCommand::SealExternal(a)
-            } if a.process_exit_code == 0
-        ));
-
-        let eval_prep_ext = Cli::try_parse_from([
-            "memstation",
-            "eval",
-            "prepare-external",
-            "--output",
-            "/tmp/out",
-            "--tracks",
-            "longmemeval",
-            "--per-group",
-            "6",
-        ])
-        .unwrap();
-        assert!(matches!(
-            eval_prep_ext.command,
-            Commands::Eval {
-                command: EvalCommand::PrepareExternal(a)
-            } if a.tracks == ExternalTracks::Longmemeval && a.per_group == 6
-        ));
-
-        let eval_prep_reg = Cli::try_parse_from([
-            "memstation",
-            "eval",
-            "prepare-regression",
-            "--output",
-            "/tmp/out",
-            "--locomo-results",
-            "/tmp/r1.json",
-            "--locomo-dataset",
-            "/tmp/locomo.json",
-            "--longmem-run",
-            "/tmp/lm",
-            "--arena-run",
-            "/tmp/arena",
-        ])
-        .unwrap();
-        assert!(matches!(
-            eval_prep_reg.command,
-            Commands::Eval {
-                command: EvalCommand::PrepareRegression(_)
-            }
         ));
 
         let eval_run = Cli::try_parse_from([

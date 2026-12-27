@@ -81,7 +81,7 @@ Memory processing defaults to an initial output budget of 16,384 tokens and a de
 
 Only an explicit length/max-tokens finish reason permits one retry of the same input at the configured ceiling. Both attempts share the deadline and their token usage is added. Partial output is never accepted as a complete memory. Schema/source-grounding correction remains separately bounded and never receives rejected output as evidence. Reasoning effort and output limits are part of the analysis checkpoint identity. Internal model adapters use at least the memory deadline, so the gateway's shorter provider timeout does not silently cap a worker call. Broker-backed summary/analysis calls use this generation deadline too; broker embedding and rerank calls retain the shorter provider timeout.
 
-Manual failure-cohort evaluation is documented in [the evaluation guide](../../apps/server/tests/eval/REGRESSION.md). Dataset files, selections, model outputs and reports remain under ignored `.agents/archive/`; the failure-enriched cohort is a development diagnostic and is not a representative benchmark score.
+Manual retrieval, observed-history and QA evaluations are documented in [the evaluation guide](../../apps/server/tests/eval/README.md). Dataset files, selections, model outputs and reports remain under ignored `.agents/archive/` and `.artifacts/`; diagnostic cohorts are for locating mechanisms and are not representative benchmark scores.
 
 Native images, audio and other attachments follow the selected model and transport capability policy. Supported media is attached to Summary/Fact requests; unsupported media becomes a text marker and cannot support a fact. See [Native media input](multimodal-input.md).
 

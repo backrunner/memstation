@@ -11,7 +11,7 @@ tests=(
   tests::postgres_unified_fact_bm25_and_halfvec_2560_hnsw_contract
   postgres_graph_excludes_hidden_endpoints_before_limits
   postgres_measurement_matches_respect_scope_and_exact_weight
-  dialogue::postgres_scoped_follow_up
+  postgres_scoped_injection_isolation
   summary::postgres_summary_support
   observed::postgres_observed_stream_waits_for_indexed_prefix
   queue::delivery_tests::redis_delivery_recovery
