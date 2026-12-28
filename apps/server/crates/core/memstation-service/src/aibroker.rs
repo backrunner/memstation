@@ -169,6 +169,8 @@ pub struct AiUsageReport {
     pub by_model: Vec<AiUsageBucket>,
 }
 
+const USAGE_PAGE_SIZE: usize = 100;
+
 /// Queries, aggregates, and reconciles internal memory AI call ledger records.
 pub struct AiUsageService {
     ledger: Arc<dyn AICallRepository>,
@@ -187,15 +189,12 @@ impl AiUsageService {
         after: &str,
         limit: usize,
     ) -> DomainResult<Vec<AICall>> {
-        if !access.allows(CAPABILITY_USAGE_READ) {
-            return Err(DomainError::AccessDenied);
-        }
-        let mut q = normalize_usage_query(query)?;
-        if !q.workspace_id.is_empty() && q.workspace_id != access.effective_workspace() {
-            return Err(DomainError::AccessDenied);
-        }
-        q.workspace_id = access.effective_workspace();
-        let limit = if limit == 0 { 50 } else { limit.min(200) };
+        let q = normalize_usage_query(access, query)?;
+        let limit = if limit == 0 {
+            50
+        } else {
+            limit.min(USAGE_PAGE_SIZE)
+        };
         self.ledger
             .list_ai_calls(&access.user_id, q, after, limit)
             .await
@@ -206,43 +205,53 @@ impl AiUsageService {
         access: &AccessContext,
         query: AIUsageQuery,
     ) -> DomainResult<AiUsageReport> {
-        if !access.allows(CAPABILITY_USAGE_READ) {
-            return Err(DomainError::AccessDenied);
-        }
-        let mut q = normalize_usage_query(query)?;
-        if !q.workspace_id.is_empty() && q.workspace_id != access.effective_workspace() {
-            return Err(DomainError::AccessDenied);
-        }
-        q.workspace_id = access.effective_workspace();
-        let calls = self
-            .ledger
-            .list_ai_calls(&access.user_id, q, "", 10_000)
-            .await?;
-
+        let q = normalize_usage_query(access, query)?;
         let mut report = AiUsageReport::default();
         let mut stages: HashMap<String, AiUsageBucket> = HashMap::new();
         let mut models: HashMap<String, AiUsageBucket> = HashMap::new();
 
-        for call in calls {
-            report.total_calls += 1;
-            report.input_tokens += call.input_tokens as i64;
-            report.output_tokens += call.output_tokens as i64;
-            report.cached_input_tokens += call.cached_input_tokens as i64;
-            report.cache_creation_tokens += call.cache_creation_tokens as i64;
-            report.total_duration_ms += call.duration_ms;
-            match call.status.as_str() {
-                "complete" => report.complete_calls += 1,
-                "failed" => report.failed_calls += 1,
-                _ => report.unknown_calls += 1,
+        // Keep one half-open time interval across pages. Storage caps a page
+        // at 100 and does not use a large limit to mean "all records".
+        let mut after = String::new();
+        loop {
+            let calls = self
+                .ledger
+                .list_ai_calls(&access.user_id, q.clone(), &after, USAGE_PAGE_SIZE)
+                .await?;
+            let more = calls.len() == USAGE_PAGE_SIZE;
+            if more {
+                let next = &calls[USAGE_PAGE_SIZE - 1].id;
+                if next.is_empty() || next == &after {
+                    return Err(DomainError::Unavailable(
+                        "usage cursor did not advance".into(),
+                    ));
+                }
+                after.clone_from(next);
             }
+            for call in calls {
+                report.total_calls += 1;
+                report.input_tokens += call.input_tokens as i64;
+                report.output_tokens += call.output_tokens as i64;
+                report.cached_input_tokens += call.cached_input_tokens as i64;
+                report.cache_creation_tokens += call.cache_creation_tokens as i64;
+                report.total_duration_ms += call.duration_ms;
+                match call.status.as_str() {
+                    "complete" => report.complete_calls += 1,
+                    "failed" => report.failed_calls += 1,
+                    _ => report.unknown_calls += 1,
+                }
 
-            let stage_key = if call.stage.is_empty() {
-                call.role.clone()
-            } else {
-                call.stage.clone()
-            };
-            accumulate_bucket(&mut stages, &stage_key, &call);
-            accumulate_bucket(&mut models, &call.model_alias, &call);
+                let stage_key = if call.stage.is_empty() {
+                    call.role.clone()
+                } else {
+                    call.stage.clone()
+                };
+                accumulate_bucket(&mut stages, &stage_key, &call);
+                accumulate_bucket(&mut models, &call.model_alias, &call);
+            }
+            if !more {
+                break;
+            }
         }
 
         let mut by_stage: Vec<AiUsageBucket> = stages.into_values().collect();
@@ -264,6 +273,7 @@ impl AiUsageService {
             .ledger
             .get_ai_call(&access.user_id, &ws, call_id)
             .await?
+            .filter(|call| call.in_partition(&access.partition_id))
             .ok_or_else(|| DomainError::NotFound(format!("ai call not found: {call_id}")))?;
         if call.status != "unknown" || call.usage_authority != "broker" {
             return Ok(call);
@@ -291,7 +301,17 @@ fn accumulate_bucket(map: &mut HashMap<String, AiUsageBucket>, key: &str, call: 
     }
 }
 
-fn normalize_usage_query(mut q: AIUsageQuery) -> DomainResult<AIUsageQuery> {
+fn normalize_usage_query(
+    access: &AccessContext,
+    mut q: AIUsageQuery,
+) -> DomainResult<AIUsageQuery> {
+    if !access.allows(CAPABILITY_USAGE_READ)
+        || (!q.workspace_id.is_empty() && q.workspace_id != access.effective_workspace())
+    {
+        return Err(DomainError::AccessDenied);
+    }
+    q.workspace_id = access.effective_workspace();
+    q.partition_id.clone_from(&access.partition_id);
     let until = q.until.unwrap_or_else(Utc::now);
     let since = q.since.unwrap_or_else(|| until - ChronoDuration::days(30));
     if until <= since
@@ -307,3 +327,6 @@ fn normalize_usage_query(mut q: AIUsageQuery) -> DomainResult<AIUsageQuery> {
     q.until = Some(until);
     Ok(q)
 }
+
+#[cfg(test)]
+mod usage_tests;

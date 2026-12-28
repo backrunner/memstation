@@ -1764,6 +1764,7 @@ impl QueryRoot {
                 &access,
                 AIUsageQuery {
                     workspace_id: access.workspace_id.clone(),
+                    partition_id: access.partition_id.clone(),
                     since,
                     until,
                     stage: stage.unwrap_or_default(),
@@ -1800,6 +1801,7 @@ impl QueryRoot {
                 &access,
                 AIUsageQuery {
                     workspace_id: access.workspace_id.clone(),
+                    partition_id: access.partition_id.clone(),
                     since,
                     until,
                     stage: stage.unwrap_or_default(),

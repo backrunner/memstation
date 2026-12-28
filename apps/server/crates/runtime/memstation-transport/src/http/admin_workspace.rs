@@ -1091,7 +1091,7 @@ pub async fn admin_ws_lifecycle_usage_handler(
     let items = state
         .services
         .ai_usage
-        .list(&access, q, &params.after, 100)
+        .list(&access, q, &params.after, params.limit)
         .await
         .map_err(map_lifecycle_error)?;
     Ok((

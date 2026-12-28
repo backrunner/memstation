@@ -9,6 +9,7 @@ cd "$ROOT_DIR/apps/server"
 cargo test --locked --workspace --test conversation_consistency -- --ignored
 tests=(
   tests::postgres_unified_fact_bm25_and_halfvec_2560_hnsw_contract
+  postgres::aicall::tests::postgres_usage_matches_service_clock_and_scope
   postgres_graph_excludes_hidden_endpoints_before_limits
   postgres_measurement_matches_respect_scope_and_exact_weight
   postgres_scoped_injection_isolation

@@ -4304,7 +4304,11 @@ impl AICallRepository for InMemoryStore {
             call.created_at = now;
         }
         call.updated_at = now;
-        self.state.write().ai_calls.insert(call.id.clone(), call);
+        let mut state = self.state.write();
+        if state.ai_calls.contains_key(&call.id) {
+            return Err(DomainError::AccessConflict);
+        }
+        state.ai_calls.insert(call.id.clone(), call);
         Ok(())
     }
 
@@ -4313,7 +4317,11 @@ impl AICallRepository for InMemoryStore {
         let existing = guard
             .ai_calls
             .get_mut(&call.id)
-            .filter(|c| c.user_id == call.user_id)
+            .filter(|c| {
+                c.user_id == call.user_id
+                    && c.workspace_id == resolve_workspace(&call.user_id, &call.workspace_id)
+                    && c.partition_id == call.partition_id
+            })
             .ok_or_else(|| DomainError::NotFound(format!("ai call {} not found", call.id)))?;
 
         if existing.status != "started" && existing.status != "unknown" {
@@ -4332,6 +4340,7 @@ impl AICallRepository for InMemoryStore {
         call.created_at = existing.created_at;
         call.updated_at = Utc::now();
         call.workspace_id = existing.workspace_id.clone();
+        call.partition_ids.clone_from(&existing.partition_ids);
         *existing = call;
         Ok(())
     }
@@ -4368,6 +4377,7 @@ impl AICallRepository for InMemoryStore {
             .filter(|c| {
                 c.user_id == user_id
                     && c.workspace_id == ws
+                    && c.in_partition(&query.partition_id)
                     && (after.is_empty() || c.id.as_str() > after)
                     && query.since.map(|s| c.created_at >= s).unwrap_or(true)
                     && query.until.map(|u| c.created_at < u).unwrap_or(true)
@@ -4384,6 +4394,12 @@ impl AICallRepository for InMemoryStore {
                         || c.model_version == query.model)
             })
             .cloned()
+            .map(|mut call| {
+                if call.status == "started" {
+                    call.status = "unknown".into();
+                }
+                call
+            })
             .collect();
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out.truncate(limit);

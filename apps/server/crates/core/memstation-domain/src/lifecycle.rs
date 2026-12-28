@@ -229,9 +229,18 @@ pub struct AICall {
     pub updated_at: DateTime<Utc>,
 }
 
+impl AICall {
+    pub fn in_partition(&self, partition: &str) -> bool {
+        self.partition_id == partition && self.partition_ids.iter().all(|id| id == partition)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AIUsageQuery {
     pub workspace_id: String,
+    /// Taken from the authenticated access scope by the usage service.
+    #[serde(skip)]
+    pub partition_id: String,
     pub since: Option<DateTime<Utc>>,
     pub until: Option<DateTime<Utc>>,
     pub stage: String,

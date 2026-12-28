@@ -537,6 +537,7 @@ pub fn build_usage_query(
 ) -> Result<AIUsageQuery, ApiError> {
     Ok(AIUsageQuery {
         workspace_id: workspace_id.to_string(),
+        partition_id: String::new(),
         since: parse_optional_rfc3339(&params.since)?,
         until: parse_optional_rfc3339(&params.until)?,
         stage: params.stage.clone(),

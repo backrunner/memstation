@@ -48,6 +48,13 @@ impl AICallRepository for PostgresStore {
             call.id = Uuid::new_v4().to_string();
         }
         let ws = resolve_workspace(&call.user_id, &call.workspace_id);
+        // Filters and report windows use the service clock. Preserve the
+        // original start even when PostgreSQL runs in another VM.
+        let created_at = if call.created_at.timestamp() == 0 {
+            chrono::Utc::now()
+        } else {
+            call.created_at
+        };
         let part_ids = if call.partition_ids.is_empty() {
             json!([call.partition_id])
         } else {
@@ -66,7 +73,7 @@ impl AICallRepository for PostgresStore {
                 model_alias, trace_id, job_id, attempt, usage_authority,
                 stage, strategy, status, created_at, updated_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'started', NOW(), NOW())
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'started', $14, $14)
             "#,
         )
         .bind(&call.id)
@@ -82,6 +89,7 @@ impl AICallRepository for PostgresStore {
         .bind(authority)
         .bind(&call.stage)
         .bind(&call.strategy)
+        .bind(created_at)
         .execute(&self.pool)
         .await
         .map_err(|e| map_sqlx_err("start_ai_call", e))?;
@@ -106,7 +114,7 @@ impl AICallRepository for PostgresStore {
                 failure_code = $15,
                 duration_ms = $16,
                 usage_known = $17,
-                updated_at = NOW()
+                updated_at = GREATEST(updated_at, $18)
             WHERE id = $1 AND user_id = $2 AND workspace_id = $3 AND partition_id = $4
               AND status IN ('started', 'unknown')
             "#,
@@ -128,6 +136,7 @@ impl AICallRepository for PostgresStore {
         .bind(&call.failure_code)
         .bind(call.duration_ms.max(0))
         .bind(call.usage_known)
+        .bind(chrono::Utc::now())
         .execute(&self.pool)
         .await
         .map_err(|e| map_sqlx_err("finish_ai_call", e))?;
@@ -226,6 +235,8 @@ impl AICallRepository for PostgresStore {
             FROM memory_ai_calls
             WHERE user_id = $1
               AND workspace_id = $2
+              AND partition_id = $11
+              AND partition_ids <@ jsonb_build_array($11::text)
               AND ($3 = '' OR id > $3)
               AND ($4::TIMESTAMPTZ IS NULL OR created_at >= $4)
               AND ($5::TIMESTAMPTZ IS NULL OR created_at < $5)
@@ -247,6 +258,7 @@ impl AICallRepository for PostgresStore {
         .bind(&query.status)
         .bind(&query.model)
         .bind(limit)
+        .bind(&query.partition_id)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| map_sqlx_err("list_ai_calls", e))?;
@@ -340,5 +352,96 @@ impl AICallRepository for PostgresStore {
             })),
             None => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{IdentityRepository, UserRepository, default_migrations_dir, run_migrations};
+    use chrono::{Duration, Utc};
+    use memstation_domain::{UserRecord, personal_workspace_id};
+
+    #[tokio::test]
+    #[ignore = "requires live PostgreSQL via MEMSTATION_TEST_DATABASE_URL"]
+    async fn postgres_usage_matches_service_clock_and_scope() {
+        let url = std::env::var("MEMSTATION_TEST_DATABASE_URL").unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(3)
+            .connect(&url)
+            .await
+            .unwrap();
+        run_migrations(&pool, &default_migrations_dir())
+            .await
+            .unwrap();
+        let store = PostgresStore::new(pool);
+        let owner = format!("usage-{}", Uuid::new_v4().simple());
+        let ws = personal_workspace_id(&owner);
+        store
+            .upsert_user(
+                UserRecord {
+                    id: owner.clone(),
+                    name: "Usage test".into(),
+                    email: format!("{owner}@example.test"),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        store
+            .ensure_personal_workspace(&owner, "Usage test")
+            .await
+            .unwrap();
+        // Reporting cutoffs use the service clock. A delayed write or a
+        // different database clock must not move the call across the cutoff.
+        let at = Utc::now() - Duration::minutes(2);
+        for (index, part, parts) in [
+            (0, "private", vec!["private"]),
+            (1, "", vec!["", "private"]),
+            (2, "", vec![""]),
+        ] {
+            let call = AICall {
+                id: format!("{owner}-{index}"),
+                user_id: owner.clone(),
+                workspace_id: ws.clone(),
+                partition_id: part.into(),
+                partition_ids: parts.into_iter().map(String::from).collect(),
+                usage_authority: "broker".into(),
+                model_alias: "memory.summary".into(),
+                role: "summary".into(),
+                status: "complete".into(),
+                stage: "summary.chunk".into(),
+                input_tokens: 10,
+                cached_input_tokens: 4,
+                cache_creation_tokens: 1,
+                usage_known: true,
+                created_at: at,
+                ..Default::default()
+            };
+            store.start_ai_call(call.clone()).await.unwrap();
+            store.finish_ai_call(call).await.unwrap();
+        }
+        let query = AIUsageQuery {
+            workspace_id: ws,
+            since: Some(at - Duration::seconds(1)),
+            until: Some(at + Duration::seconds(1)),
+            ..Default::default()
+        };
+        let list = store
+            .list_ai_calls(&owner, query.clone(), "", 1)
+            .await
+            .unwrap();
+        assert_eq!(list.len(), 1, "service time must be preserved");
+        assert_eq!(list[0].id, format!("{owner}-2"));
+        assert_eq!(list[0].created_at.timestamp_micros(), at.timestamp_micros());
+        assert_eq!(list[0].cache_creation_tokens, 1);
+        assert!(
+            store
+                .list_ai_calls(&owner, query, &list[0].id, 100)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

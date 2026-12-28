@@ -1123,6 +1123,7 @@ async fn execute_usage_query(
         .map_err(|_| Status::invalid_argument("invalid until timestamp"))?;
     let query = AIUsageQuery {
         workspace_id: access.effective_workspace(),
+        partition_id: access.partition_id.clone(),
         since,
         until,
         stage: req.stage.trim().to_string(),
