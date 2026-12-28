@@ -755,7 +755,7 @@ async fn covered_single_turn_derived_facts_are_suppressed_while_uncovered_overfl
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL test database"]
 async fn postgres_scoped_injection_isolation() {
-    use memstation_domain::UserRecord;
+    use memstation_domain::{Agent, Partition, UserRecord};
     use memstation_store::{
         IdentityRepository, UserRepository, default_migrations_dir, run_migrations,
     };
@@ -785,9 +785,31 @@ async fn postgres_scoped_injection_isolation() {
         store.ensure_personal_workspace(uid, "Test").await.unwrap();
     }
     let ws = personal_workspace_id(&owner);
-    let generation = MemoryGenerationService::current_generation_id(&ws);
+    let agent = store
+        .create_agent(
+            Agent {
+                user_id: owner.clone(),
+                name: "Private notes".into(),
+                ..Default::default()
+            },
+            vec!["memory.read".into()],
+        )
+        .await
+        .unwrap()
+        .agent;
+    let private = store
+        .create_partition(Partition {
+            user_id: owner.clone(),
+            workspace_id: ws.clone(),
+            agent_id: agent.id,
+            audience_actor_ids: vec![agent.actor_id],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
 
     let make_seg = |cid: &str, uid: &str, wsid: &str, part: &str, text: &str| {
+        let generation = MemoryGenerationService::current_generation_id(wsid);
         let conv = ConversationRecord {
             user_id: uid.to_string(),
             workspace_id: wsid.to_string(),
@@ -843,7 +865,7 @@ async fn postgres_scoped_injection_isolation() {
             "private-conv",
             &owner,
             &ws,
-            "private-agent-partition",
+            &private.id,
             "orchard trellis secret private partition note",
         ))
         .await
