@@ -50,7 +50,9 @@ pub use admin::{
     AdminOverview, AdminService, AdminUserDetail, AdminUserSummary, ConversationMemoryView,
     MemoryPreview,
 };
-pub use aibroker::{AiBrokerClient, AiBrokerConfig, AiUsageBucket, AiUsageReport, AiUsageService};
+pub use aibroker::{
+    AiBrokerClient, AiBrokerConfig, AiUsageBucket, AiUsageReport, AiUsageService, BrokerScope,
+};
 pub use analysis::{
     AnalysisInput, AnalysisResult, AnalysisService, AnalysisSource, ExtractedEpisode,
     ExtractedFact, ExtractedGenericItem, ExtractedItem, ExtractedRelation, ExtractionBatch,
@@ -170,6 +172,9 @@ impl Services {
     /// Constructs and cross-wires all MemStation services, including live `SystemConfigHooks`.
     pub fn build(deps: ServiceDeps) -> DomainResult<Self> {
         let cfg = &deps.config;
+        let broker = AiBrokerConfig::from_config(cfg)?
+            .map(|config| AiBrokerClient::new(config, Arc::clone(&deps.ai_call_repo)).map(Arc::new))
+            .transpose()?;
         let encryptor = AesGcmEncryptor::new(&cfg.master_key).ok();
 
         let provider_config = Arc::new(ProviderConfigService::from_config(
@@ -231,7 +236,8 @@ impl Services {
 
         let mut rerank_svc =
             RerankService::new(rerank_resolver, &cfg.rerank_model, cfg.provider_timeout())
-                .with_ledger(Arc::clone(&deps.ai_call_repo));
+                .with_ledger(Arc::clone(&deps.ai_call_repo))
+                .with_broker(broker.clone());
         if let Some(ref rt) = deps.local_runtime {
             rerank_svc = rerank_svc.with_local_runtime(Arc::clone(rt));
         }
@@ -250,7 +256,8 @@ impl Services {
         )
         .with_settings(Arc::clone(&settings))
         .with_default_dimensions(cfg.embedding_dimensions)
-        .with_ledger(Arc::clone(&deps.ai_call_repo));
+        .with_ledger(Arc::clone(&deps.ai_call_repo))
+        .with_broker(broker.clone());
         if let Some(ref rt) = deps.local_runtime {
             embedding_svc = embedding_svc.with_local_runtime(Arc::clone(rt));
         }
@@ -377,7 +384,8 @@ impl Services {
                     default_analysis_model: cfg.analysis_model.clone(),
                 },
             )
-            .with_ledger(Arc::clone(&deps.ai_call_repo)),
+            .with_ledger(Arc::clone(&deps.ai_call_repo))
+            .with_broker(broker.clone()),
         );
 
         let analysis = Arc::new(AnalysisService::new(
@@ -399,7 +407,16 @@ impl Services {
             deps.task_publisher.clone(),
         ));
 
-        let ai_usage = Arc::new(AiUsageService::new(Arc::clone(&deps.ai_call_repo), None));
+        if let Some(client) = &broker {
+            lifecycle.set_runtime(memstation_domain::MemoryRuntime {
+                ai_backend: "broker".into(),
+                usage_authority: "broker".into(),
+                role_aliases: client.config().roles.clone(),
+                embedding: client.config().embedding.clone(),
+                processing: processing.policy(),
+            });
+        }
+        let ai_usage = Arc::new(AiUsageService::new(Arc::clone(&deps.ai_call_repo), broker));
 
         let models = deps
             .model_registry

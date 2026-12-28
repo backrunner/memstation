@@ -651,6 +651,7 @@ async fn processing_service_in_process_extraction_and_hybrid_promotion() {
     let obs = svc
         .extract(
             "u1",
+            "ws1",
             &["Alice works on MemStation".into()],
             memstation_extractor::ExtractionPurpose::Source,
         )

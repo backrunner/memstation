@@ -408,6 +408,34 @@ impl MemoryService {
             .await
     }
 
+    /// Resolve an opaque node in the active generation, without a page-size
+    /// limit or inferring a document kind from the format of an identifier.
+    pub async fn inspect_node(
+        &self,
+        access: &memstation_domain::AccessContext,
+        id: &str,
+    ) -> DomainResult<Option<MemoryDocument>> {
+        if !access.allows(memstation_domain::CAPABILITY_MEMORY_READ) {
+            return Err(DomainError::AccessDenied);
+        }
+        let ws = access.effective_workspace();
+        let generation = self.resolve_generation_id(&access.user_id, &ws, "").await?;
+        let docs = self
+            .repo
+            .list_documents_by_node_ids(&access.user_id, &generation, &[id.to_owned()])
+            .await?;
+        for mut doc in docs {
+            if doc.node_id == id
+                && doc.workspace_id == ws
+                && doc.partition_id == access.partition_id
+                && SourceAccess::from_access(access).project(&mut doc)
+            {
+                return Ok(Some(doc));
+            }
+        }
+        Ok(None)
+    }
+
     pub async fn get_document(
         &self,
         user_id: &str,

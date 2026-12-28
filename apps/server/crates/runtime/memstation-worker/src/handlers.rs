@@ -23,8 +23,8 @@ use memstation_domain::{
 };
 use memstation_extractor::{ExtractionPurpose, MAX_WINDOW_CHARS, Observation, Span};
 use memstation_service::{
-    AnalysisInput, AnalysisService, Embedder, MemoryGenerationService, MemoryWritePolicy,
-    ProcessingService, TaskPublisher, build_conversation_segments,
+    AnalysisInput, AnalysisService, BrokerScope, Embedder, MemoryGenerationService,
+    MemoryWritePolicy, ProcessingService, TaskPublisher, build_conversation_segments,
 };
 use memstation_store::{
     AuditRepository, BlobStore, ConversationRepository, ConversationStateUpdate, DeletionJournal,
@@ -905,8 +905,9 @@ async fn handle_summary_generate(services: &WorkerServices, job: &QueuedJob) -> 
         ));
     };
 
-    let generated = match analysis
-        .summarize_conversation(&payload.user_id, &conv)
+    let generated = match gen_info
+        .broker_scope(job, &payload.user_id, &ws, "")
+        .run(analysis.summarize_conversation(&payload.user_id, &conv))
         .await
     {
         Ok(out) => out,
@@ -1154,14 +1155,15 @@ async fn handle_embedding_generate(services: &WorkerServices, job: &QueuedJob) -
     };
     let content_hash = hex::encode(Sha256::digest(text.as_bytes()));
 
-    let embed_res = embedder
-        .embed(EmbeddingInput {
+    let embed_res = gen_info
+        .broker_scope(job, &payload.user_id, &ws, &partition_id)
+        .run(embedder.embed(EmbeddingInput {
             user_id: payload.user_id.clone(),
             model: gen_info.embedding_model.clone(),
             text,
             input_type: "document".into(),
             dimensions: services.embedding_dimensions,
-        })
+        }))
         .await?;
 
     if let Some(revision) = indexed_revision {
@@ -1319,8 +1321,9 @@ async fn handle_analysis_extract(services: &WorkerServices, job: &QueuedJob) -> 
         ..Default::default()
     };
 
-    let result = match analysis
-        .analyze_conversation(&AnalysisInput {
+    let result = match gen_info
+        .broker_scope(job, &payload.user_id, &ws, "")
+        .run(analysis.analyze_conversation(&AnalysisInput {
             user_id: payload.user_id.clone(),
             workspace_id: ws.clone(),
             generation_id: gen_info.generation_id.clone(),
@@ -1329,7 +1332,7 @@ async fn handle_analysis_extract(services: &WorkerServices, job: &QueuedJob) -> 
             summary: summary_doc.clone(),
             existing_facts: existing_facts.clone(),
             write_policy,
-        })
+        }))
         .await
     {
         Ok(res) => res,
@@ -1924,7 +1927,7 @@ async fn handle_memory_rebuild_conversation(
                     && s.content_status == "active"
             })
             .ok_or(DomainError::MemoryTaskObsolete)?;
-        replay_snapshot_into_generation(services, &generation, &snapshot, &ws).await
+        replay_snapshot_into_generation(services, &generation, &snapshot, &ws, job).await
     }
     .await;
     match result {
@@ -1958,6 +1961,7 @@ async fn replay_snapshot_into_generation(
     generation: &MemoryGeneration,
     snapshot: &MemorySourceSnapshot,
     ws: &str,
+    job: &QueuedJob,
 ) -> DomainResult<usize> {
     // The snapshot timestamp describes capture. The session time and the
     // source revision must come from the matching, still authorized window.
@@ -2096,7 +2100,10 @@ async fn replay_snapshot_into_generation(
             dimensions: services.embedding_dimensions,
         })
         .collect();
-    let results = embedder.embed_batch(inputs).await?;
+    let results = gen_info
+        .broker_scope(job, &snapshot.user_id, ws, &snapshot.partition_id)
+        .run(embedder.embed_batch(inputs))
+        .await?;
     if results.len() != docs_to_embed.len() {
         return Err(DomainError::Unavailable(
             "incomplete rebuild embedding batch".into(),
@@ -2383,6 +2390,26 @@ struct GenerationInfo {
     is_active: bool,
 }
 
+impl GenerationInfo {
+    fn broker_scope(
+        &self,
+        job: &QueuedJob,
+        user_id: &str,
+        workspace_id: &str,
+        partition_id: &str,
+    ) -> BrokerScope {
+        BrokerScope {
+            user_id: user_id.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+            partition_id: partition_id.to_owned(),
+            generation_id: self.generation_id.clone(),
+            embedding_version: self.embedding_version,
+            job_id: job.id.clone(),
+            attempt: job.retried,
+        }
+    }
+}
+
 async fn resolve_generation_info(
     services: &WorkerServices,
     user_id: &str,
@@ -2566,7 +2593,12 @@ async fn run_lightweight_extraction(
 
     let texts: Vec<String> = windows.iter().map(|w| w.text.clone()).collect();
     let observations: Vec<Observation> = processing
-        .extract(&conv.user_id, &texts, ExtractionPurpose::Source)
+        .extract(
+            &conv.user_id,
+            &conv.workspace_id,
+            &texts,
+            ExtractionPurpose::Source,
+        )
         .await?;
 
     let policy = processing.policy();

@@ -114,6 +114,7 @@ impl ProcessingService {
     pub async fn extract(
         &self,
         user_id: &str,
+        workspace_id: &str,
         texts: &[String],
         purpose: ExtractionPurpose,
     ) -> DomainResult<Vec<Observation>> {
@@ -135,7 +136,9 @@ impl ProcessingService {
 
         let mut out = Vec::with_capacity(texts.len());
         for chunk in texts.chunks(EXTRACT_BATCH_WINDOWS) {
-            let batch = self.extract_batch(user_id, chunk, purpose).await?;
+            let batch = self
+                .extract_batch(user_id, workspace_id, chunk, purpose)
+                .await?;
             out.extend(batch);
         }
         Ok(out)
@@ -169,6 +172,7 @@ impl ProcessingService {
     async fn extract_batch(
         &self,
         user_id: &str,
+        workspace_id: &str,
         texts: &[String],
         purpose: ExtractionPurpose,
     ) -> DomainResult<Vec<Observation>> {
@@ -184,7 +188,7 @@ impl ProcessingService {
         };
 
         let started = std::time::Instant::now();
-        let ledger_call = self.start_ledger_call(user_id, stage).await;
+        let ledger_call = self.start_ledger_call(user_id, workspace_id, stage).await;
 
         let res = if let Some(extractor) = &self.in_process {
             let fut = extractor.extract_batch_async(texts, purpose);
@@ -283,12 +287,18 @@ impl ProcessingService {
         validate_observations_batch(texts, parsed.observations)
     }
 
-    async fn start_ledger_call(&self, user_id: &str, stage: &str) -> Option<AICall> {
+    async fn start_ledger_call(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        stage: &str,
+    ) -> Option<AICall> {
         let ledger = self.ledger.as_ref()?;
         let now = Utc::now();
         let call = AICall {
             id: Uuid::new_v4().to_string(),
             user_id: user_id.to_string(),
+            workspace_id: workspace_id.to_owned(),
             role: "extraction".into(),
             stage: stage.into(),
             strategy: self.config.strategy.clone(),
@@ -368,7 +378,12 @@ impl QueryEntityExtractor for ProcessingService {
         }
 
         let observations = self
-            .extract(user_id, &[trimmed.to_string()], ExtractionPurpose::Query)
+            .extract(
+                user_id,
+                workspace_id,
+                &[trimmed.to_string()],
+                ExtractionPurpose::Query,
+            )
             .await?;
 
         let mut names = Vec::new();

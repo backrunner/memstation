@@ -445,6 +445,7 @@ struct State {
     processing: HashMap<String, std::collections::BTreeMap<i64, (String, String)>>,
     progress: HashMap<String, ingestion::progress::Progress>,
     external_members: HashMap<(String, String), HashSet<String>>,
+    external_namespaces: HashMap<(String, String), String>,
     streams: HashMap<String, StreamState>,
     receipts: HashMap<String, ReceiptEntry>,
     receipt_by_idem: HashMap<(String, String, String, String), String>, // (user, ws, stream, idem) -> receipt_id
@@ -3213,7 +3214,28 @@ impl IngestionRepository for InMemoryStore {
             };
             let mut conversation_id = String::new();
             if update {
-                let actor = guard.observe_actor(user_id, &namespace, ev, &mut actors)?;
+                let actor =
+                    guard.observe_actor(user_id, &namespace, ev.speaker.as_ref(), &mut actors)?;
+                let mut parts = ev.parts.clone();
+                for part in parts.iter_mut().filter(|p| p.part_type == "mention") {
+                    if let Some(who) = &part.author {
+                        let id =
+                            guard.observe_actor(user_id, &namespace, Some(who), &mut actors)?;
+                        ingestion::set_mention(part, id)?;
+                    } else {
+                        let key = (user_id.to_owned(), part.actor_id.clone());
+                        if !actors.contains_key(&key)
+                            && (guard.external_namespaces.get(&key) != Some(&namespace)
+                                || !guard
+                                    .external_members
+                                    .get(&key)
+                                    .is_some_and(|ws| ws.contains(&workspace_id))
+                                || !guard.actors.get(&key).is_some_and(|a| a.status == "active"))
+                        {
+                            return Err(DomainError::AccessDenied);
+                        }
+                    }
+                }
                 let entry = (ev.event_type != "message.deleted")
                     .then(|| ingestion::windows::Entry::decode(ev, &source_id, &actor))
                     .transpose()?;
@@ -3228,7 +3250,7 @@ impl IngestionRepository for InMemoryStore {
                     integration_id: batch.integration_id.clone(),
                     revision: ev.source_revision,
                     speaker_actor_id: actor,
-                    parts: ev.parts.clone(),
+                    parts,
                     reply_to: ev.reply_to.clone(),
                     occurred_at,
                 });
@@ -3273,6 +3295,9 @@ impl IngestionRepository for InMemoryStore {
         }
         guard.apply_windows(&mut stream, plan);
         for (key, actor) in actors {
+            guard
+                .external_namespaces
+                .insert(key.clone(), namespace.clone());
             guard
                 .external_members
                 .entry(key.clone())
@@ -4389,10 +4414,17 @@ impl AICallRepository for InMemoryStore {
             profile.generation_id.clone(),
             profile.embedding_version,
         );
-        self.state
-            .write()
-            .embedding_profiles
-            .insert(key, profile.clone());
+        let mut guard = self.state.write();
+        if let Some(existing) = guard.embedding_profiles.get(&key) {
+            if existing.model_version != profile.model_version
+                || existing.dimensions != profile.dimensions
+                || existing.fingerprint != profile.fingerprint
+            {
+                return Err(DomainError::AccessConflict);
+            }
+            return Ok(existing.clone());
+        }
+        guard.embedding_profiles.insert(key, profile.clone());
         Ok(profile)
     }
 

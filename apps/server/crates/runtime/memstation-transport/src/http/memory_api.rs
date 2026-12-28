@@ -745,18 +745,8 @@ pub async fn inspect_memory_record(
     if !access.allows(CAPABILITY_MEMORY_READ) {
         return Err(DomainError::AccessDenied);
     }
-    let ws = access.effective_workspace();
-    let docs = state
-        .services
-        .memory
-        .list_documents(&access.user_id, &ws, "", &[], 500)
-        .await?;
-    if let Some(found) = docs.into_iter().find(|d| d.id == id || d.node_id == id) {
-        return state
-            .services
-            .lifecycle
-            .inspect(access, &found.id, found.memory_type)
-            .await;
+    if let Some(doc) = state.services.memory.inspect_node(access, id).await? {
+        return Ok(doc);
     }
     for kind in MemoryType::default_search_types(true) {
         if let Ok(doc) = state.services.lifecycle.inspect(access, id, kind).await {

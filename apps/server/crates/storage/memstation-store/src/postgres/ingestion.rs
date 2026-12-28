@@ -301,7 +301,7 @@ impl IngestionRepository for PostgresStore {
                     user_id,
                     &workspace_id,
                     &namespace,
-                    ev,
+                    ev.speaker.as_ref(),
                     &mut actors,
                 )
                 .await?;
@@ -309,7 +309,34 @@ impl IngestionRepository for PostgresStore {
                     .then(|| ingestion::windows::Entry::decode(ev, &msg_row_id, &speaker_actor))
                     .transpose()?;
                 conversation_id = plan.observe(observer, &msg_row_id, entry)?;
-                let parts_json = serde_json::to_value(&ev.parts).unwrap_or_else(|_| json!([]));
+                let mut parts = ev.parts.clone();
+                for part in parts.iter_mut().filter(|p| p.part_type == "mention") {
+                    if let Some(who) = &part.author {
+                        let id = windows::observe_actor(
+                            &mut tx,
+                            user_id,
+                            &workspace_id,
+                            &namespace,
+                            Some(who),
+                            &mut actors,
+                        )
+                        .await?;
+                        ingestion::set_mention(part, id)?;
+                    } else if !actors.contains_key(&part.actor_id) {
+                        let active = sqlx::query_scalar::<_, bool>(
+                            "SELECT EXISTS (SELECT 1 FROM actor_identities ai
+                            JOIN actors a ON a.user_id=ai.user_id AND a.id=ai.actor_id AND a.status='active'
+                            JOIN workspace_members m ON m.user_id=a.user_id AND m.actor_id=a.id AND m.status='active'
+                            WHERE ai.user_id=$1 AND ai.identity_namespace_id=$2 AND m.workspace_id=$3 AND ai.actor_id=$4)"
+                        ).bind(user_id).bind(&namespace).bind(&workspace_id).bind(&part.actor_id)
+                            .fetch_one(&mut *tx).await.map_err(|e| map_sqlx_err("check external mention", e))?;
+                        if !active {
+                            return Err(DomainError::AccessDenied);
+                        }
+                    }
+                }
+                let parts_json = serde_json::to_value(&parts)
+                    .map_err(|_| DomainError::Validation("invalid source parts".into()))?;
                 let reply_json = ev
                     .reply_to
                     .as_ref()

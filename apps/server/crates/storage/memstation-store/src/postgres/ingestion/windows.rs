@@ -37,10 +37,10 @@ pub(super) async fn observe_actor(
     user: &str,
     ws: &str,
     namespace: &str,
-    ev: &SourceEvent,
+    who: Option<&memstation_domain::SourceSpeaker>,
     known: &mut std::collections::HashMap<String, String>,
 ) -> DomainResult<String> {
-    let Some(actor) = ingestion::speaker(user, namespace, ev)? else {
+    let Some(actor) = ingestion::actor(user, namespace, who)? else {
         return Ok(String::new());
     };
     if let Some(kind) = known.get(&actor.id) {
@@ -50,11 +50,7 @@ pub(super) async fn observe_actor(
             Err(DomainError::AccessDenied)
         };
     }
-    let external = &ev
-        .speaker
-        .as_ref()
-        .ok_or(DomainError::AccessDenied)?
-        .external_id;
+    let external = &who.ok_or(DomainError::AccessDenied)?.external_id;
     let written=sqlx::query(
         "WITH matched AS (
              INSERT INTO actors(id,user_id,kind,display_name) VALUES ($1,$2,$3,$4)
@@ -74,7 +70,7 @@ pub(super) async fn observe_actor(
          WHERE workspace_members.status='active'"
     ).bind(&actor.id).bind(user).bind(&actor.kind).bind(&actor.display_name)
         .bind(namespace).bind(external).bind(ws).execute(conn).await
-        .map_err(|e|map_sqlx_err("observe speaker identity",e))?;
+        .map_err(|e|map_sqlx_err("observe external identity",e))?;
     if written.rows_affected() != 1 {
         return Err(DomainError::AccessDenied);
     }
@@ -128,7 +124,7 @@ pub(super) async fn load(
     let ids: Vec<_> = plan.rows.keys().collect();
     let rows = sqlx::query(
         "SELECT l.conversation_id,l.sequence_num,l.source_message_id,l.source_revision,
-            jsonb_array_length(s.parts) AS part_count,
+            s.speaker_actor_id, jsonb_array_length(s.parts) AS part_count,
             m.role,m.content_blocks,COALESCE(m.text_content,'') AS text_content,
             m.tool_calls,m.tool_result,m.provider_payload,m.message_source
          FROM ingestion_window_sources l
@@ -154,6 +150,7 @@ pub(super) async fn load(
                 message_id: get_col(&row, "source_message_id")?,
                 revision: get_col(&row, "source_revision")?,
                 parts: get_col(&row, "part_count")?,
+                speaker: get_col(&row, "speaker_actor_id")?,
             },
             message: decode_message(&row)?,
         };

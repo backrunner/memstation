@@ -130,6 +130,7 @@ pub struct MemoryLlmClient {
     providers: Arc<ProviderRegistry>,
     settings: Option<Arc<SettingsService>>,
     ledger: Option<Arc<dyn AICallRepository>>,
+    broker: Option<Arc<crate::AiBrokerClient>>,
     options: MemoryLlmOptions,
 }
 
@@ -143,8 +144,14 @@ impl MemoryLlmClient {
             providers,
             settings,
             ledger: None,
+            broker: None,
             options,
         }
+    }
+
+    pub(crate) fn with_broker(mut self, broker: Option<Arc<crate::AiBrokerClient>>) -> Self {
+        self.broker = broker;
+        self
     }
 
     pub fn with_ledger(mut self, ledger: Arc<dyn AICallRepository>) -> Self {
@@ -232,19 +239,6 @@ impl MemoryLlmGenerator for MemoryLlmClient {
             ));
         }
 
-        let (provider, model) = self.resolve_model(&request.user_id, request.role).await?;
-        let adapter = self.providers.resolve(&provider)?;
-        if !self.options.reasoning_effort.trim().is_empty()
-            && !matches!(
-                adapter.name(),
-                Provider::OpenAICompatible | Provider::OpenAIResponses
-            )
-        {
-            return Err(DomainError::Validation(
-                "memory reasoning effort requires an OpenAI-compatible provider".into(),
-            ));
-        }
-
         let mut messages = vec![
             UnifiedMessage {
                 role: MessageRole::System,
@@ -282,6 +276,37 @@ impl MemoryLlmGenerator for MemoryLlmClient {
             });
         }
 
+        if let Some(broker) = &self.broker {
+            let role = match request.role {
+                MemoryLlmRole::AnalysisModel => "analysis",
+                MemoryLlmRole::SummaryModel => "summary",
+            };
+            let mut body = json!({
+                "stream":false,
+                "messages":messages.iter().map(|m|json!({"role":m.role,"content":m.text})).collect::<Vec<_>>(),
+                "response_format":{"type":"json_object"},
+                "max_tokens":self.effective_output_tokens(request.max_output_tokens),
+            });
+            if !self.options.reasoning_effort.trim().is_empty() {
+                body["reasoning_effort"] = json!(self.options.reasoning_effort);
+            }
+            return broker
+                .text(&request.user_id, role, &request.task, body)
+                .await;
+        }
+
+        let (provider, model) = self.resolve_model(&request.user_id, request.role).await?;
+        let adapter = self.providers.resolve(&provider)?;
+        if !self.options.reasoning_effort.trim().is_empty()
+            && !matches!(
+                adapter.name(),
+                Provider::OpenAICompatible | Provider::OpenAIResponses
+            )
+        {
+            return Err(DomainError::Validation(
+                "memory reasoning effort requires an OpenAI-compatible provider".into(),
+            ));
+        }
         // Route all batches of the same user + task family (e.g. analysis.batch.*) to one
         // OpenAI cache shard and enable Anthropic ephemeral breakpoints automatically.
         let task_family = request

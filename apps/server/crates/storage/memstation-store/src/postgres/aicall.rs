@@ -275,10 +275,10 @@ impl AICallRepository for PostgresStore {
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), NOW())
             ON CONFLICT (user_id, workspace_id, generation_id, embedding_version) DO UPDATE SET
-                model_version = EXCLUDED.model_version,
-                dimensions = EXCLUDED.dimensions,
-                fingerprint = EXCLUDED.fingerprint,
                 updated_at = NOW()
+            WHERE embedding_index_profiles.model_version = EXCLUDED.model_version
+              AND embedding_index_profiles.dimensions = EXCLUDED.dimensions
+              AND embedding_index_profiles.fingerprint = EXCLUDED.fingerprint
             RETURNING id, created_at, updated_at
             "#,
         )
@@ -290,9 +290,10 @@ impl AICallRepository for PostgresStore {
         .bind(&profile.model_version)
         .bind(profile.dimensions)
         .bind(&profile.fingerprint)
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
-        .map_err(|e| map_sqlx_err("upsert_embedding_profile", e))?;
+        .map_err(|e| map_sqlx_err("upsert_embedding_profile", e))?
+        .ok_or(DomainError::AccessConflict)?;
 
         profile.id = get_col(&row, "id")?;
         profile.created_at = get_col(&row, "created_at")?;

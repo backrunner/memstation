@@ -81,6 +81,7 @@ pub struct EmbeddingService {
     l2_hits: AtomicU64,
     misses: AtomicU64,
     ledger: Option<Arc<dyn AICallRepository>>,
+    broker: Option<Arc<crate::AiBrokerClient>>,
     processing_strategy: RwLock<String>,
 }
 
@@ -103,6 +104,7 @@ impl EmbeddingService {
             l2_hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             ledger: None,
+            broker: None,
             processing_strategy: RwLock::new("generative".into()),
         }
     }
@@ -124,6 +126,11 @@ impl EmbeddingService {
 
     pub fn with_l2_cache(mut self, store: JsonStore) -> Self {
         self.l2_cache = Some(store);
+        self
+    }
+
+    pub(crate) fn with_broker(mut self, broker: Option<Arc<crate::AiBrokerClient>>) -> Self {
+        self.broker = broker;
         self
     }
 
@@ -567,6 +574,16 @@ impl Embedder for EmbeddingService {
             return Ok(Vec::new());
         }
 
+        if let Some(broker) = &self.broker {
+            // The broker API accepts exactly one input per scoped, accounted call.
+            let mut results = Vec::with_capacity(inputs.len());
+            for input in inputs {
+                let mut result = broker.embed(input).await?;
+                l2_normalize_inplace(&mut result.vector);
+                results.push(result);
+            }
+            return Ok(results);
+        }
         let mut results: Vec<Option<EmbeddingResult>> = vec![None; inputs.len()];
 
         #[derive(Debug, Clone, PartialEq, Eq, Hash)]

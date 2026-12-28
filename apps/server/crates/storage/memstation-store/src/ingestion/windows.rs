@@ -14,6 +14,7 @@ pub(crate) struct Link {
     pub message_id: String,
     pub revision: i64,
     pub parts: i32,
+    pub speaker: String,
 }
 
 impl Link {
@@ -56,6 +57,16 @@ pub(crate) fn attach_links(
         link.attach(doc);
     }
     if doc.memory_type == MemoryType::Segment {
+        // A segment is the original text. Only its actual senders are
+        // attributable here, never a quoted or merely mentioned participant.
+        doc.subject_actor_ids = links
+            .iter()
+            .map(|l| &l.speaker)
+            .filter(|id| !id.is_empty())
+            .cloned()
+            .collect();
+        doc.subject_actor_ids.sort_unstable();
+        doc.subject_actor_ids.dedup();
         if !refs.is_empty() && refs != doc.source_refs {
             return Err(DomainError::AccessConflict);
         }
@@ -95,6 +106,7 @@ impl Entry {
                 message_id: id.into(),
                 revision: ev.source_revision,
                 parts: ev.parts.len() as i32,
+                speaker: actor.into(),
             },
             message: UnifiedMessage {
                 role: if bot {

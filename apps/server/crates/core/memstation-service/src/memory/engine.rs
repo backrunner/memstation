@@ -1105,14 +1105,14 @@ impl MemoryEngine {
         let (Some(vectors), Some(embedder)) = (&self.vectors, &self.embedder) else {
             return Ok((Vec::new(), 0));
         };
-        let emb = embedder
-            .embed(EmbeddingInput {
+        let emb = crate::BrokerScope::search(input, embedding_version)
+            .run(embedder.embed(EmbeddingInput {
                 user_id: input.user_id.clone(),
                 text: query.to_string(),
                 model: embedding_model.to_string(),
                 input_type: "query".into(),
                 dimensions: 0,
-            })
+            }))
             .await?;
         if emb.vector.is_empty() {
             return Ok((Vec::new(), emb.tokens));

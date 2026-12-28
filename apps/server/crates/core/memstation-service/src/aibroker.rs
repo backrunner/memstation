@@ -12,9 +12,11 @@ use memstation_domain::{
 use memstation_store::AICallRepository;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
+mod client;
+pub use client::BrokerScope;
 
 /// Configuration for calling an external AI broker runtime.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AiBrokerConfig {
     pub strategy: String,
     pub base_url: String,
@@ -25,6 +27,41 @@ pub struct AiBrokerConfig {
 }
 
 impl AiBrokerConfig {
+    pub fn from_config(cfg: &memstation_config::Config) -> DomainResult<Option<Self>> {
+        if cfg.memory_ai_backend == "direct" {
+            return Ok(None);
+        }
+        if cfg.memory_ai_backend != "broker"
+            || cfg.memory_broker_credential == cfg.master_key
+            || cfg.memory_broker_credential == cfg.admin_token
+        {
+            return Err(DomainError::Validation(
+                "invalid AI backend or shared credential".into(),
+            ));
+        }
+        let config = Self {
+            strategy: cfg.processing.strategy.clone(),
+            base_url: cfg.memory_broker_base_url.clone(),
+            credential: cfg.memory_broker_credential.clone(),
+            roles: HashMap::from([
+                ("summary".into(), cfg.memory_broker_summary_alias.clone()),
+                ("analysis".into(), cfg.memory_broker_analysis_alias.clone()),
+                (
+                    "embedding".into(),
+                    cfg.memory_broker_embedding_alias.clone(),
+                ),
+                ("rerank".into(), cfg.memory_broker_rerank_alias.clone()),
+            ]),
+            embedding: EmbeddingIdentity {
+                model_version: cfg.memory_broker_embedding_model.clone(),
+                dimensions: cfg.memory_broker_embedding_dimensions,
+                fingerprint: cfg.memory_broker_embedding_fingerprint.clone(),
+            },
+            timeout: cfg.memory_llm_timeout(),
+        };
+        config.validate()?;
+        Ok(Some(config))
+    }
     pub fn validate(&self) -> DomainResult<()> {
         let parsed = Url::parse(self.base_url.trim())
             .map_err(|_| DomainError::Validation("invalid AI broker base_url".into()))?;
@@ -43,7 +80,7 @@ impl AiBrokerConfig {
             ));
         }
         if self.embedding.fingerprint.trim().is_empty()
-            || self.embedding.dimensions < 1
+            || !(1..=65536).contains(&self.embedding.dimensions)
             || self.embedding.model_version.trim().is_empty()
         {
             return Err(DomainError::Validation(
@@ -63,7 +100,7 @@ impl AiBrokerConfig {
     }
 }
 
-/// External AI broker client supporting reconciliation of `"unknown"` status ledger calls.
+/// Authenticated client for scoped memory inference and usage reconciliation.
 pub struct AiBrokerClient {
     config: AiBrokerConfig,
     http: reqwest::Client,
@@ -82,7 +119,9 @@ impl AiBrokerClient {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .map_err(|_| {
+                DomainError::Unavailable("cannot configure AI broker HTTP client".into())
+            })?;
         Ok(Self {
             config,
             http,
@@ -92,84 +131,6 @@ impl AiBrokerClient {
 
     pub fn config(&self) -> &AiBrokerConfig {
         &self.config
-    }
-
-    /// Queries the broker reconciliation endpoint for an `"unknown"` status AI call
-    /// and updates the ledger record atomically.
-    pub async fn reconcile_call(&self, mut call: AICall) -> DomainResult<AICall> {
-        let endpoint = format!(
-            "{}/v1/calls/{}",
-            self.config.base_url.trim_end_matches('/'),
-            call.id
-        );
-        let resp = self
-            .http
-            .get(&endpoint)
-            .header(
-                "Authorization",
-                format!("Bearer {}", self.config.credential),
-            )
-            .header("X-MemStation-Broker-Version", "1")
-            .send()
-            .await
-            .map_err(|_| DomainError::Unavailable("broker reconciliation unavailable".into()))?;
-
-        if !resp.status().is_success() {
-            return Err(DomainError::Unavailable(format!(
-                "broker reconciliation rejected (HTTP {})",
-                resp.status().as_u16()
-            )));
-        }
-
-        #[derive(Deserialize)]
-        struct ReconcilePayload {
-            status: String,
-            #[serde(default)]
-            provider_request_id: String,
-            #[serde(default)]
-            broker_usage_id: String,
-            #[serde(default)]
-            input_tokens: i32,
-            #[serde(default)]
-            output_tokens: i32,
-            #[serde(default)]
-            reported_cost: String,
-            #[serde(default)]
-            currency: String,
-            #[serde(default)]
-            failure_code: String,
-        }
-
-        let payload: ReconcilePayload = resp.json().await.map_err(|_| {
-            DomainError::Unavailable("invalid broker reconciliation payload".into())
-        })?;
-        if !matches!(payload.status.as_str(), "complete" | "failed" | "unknown") {
-            return Err(DomainError::Unavailable(
-                "invalid broker reconciliation status".into(),
-            ));
-        }
-
-        call.status = payload.status;
-        if !payload.provider_request_id.is_empty() {
-            call.provider_request_id = payload.provider_request_id;
-        }
-        if !payload.broker_usage_id.is_empty() {
-            call.broker_usage_id = payload.broker_usage_id;
-        }
-        call.input_tokens = payload.input_tokens.max(0);
-        call.output_tokens = payload.output_tokens.max(0);
-        call.usage_known = call.input_tokens > 0 || call.output_tokens > 0;
-        if !payload.reported_cost.is_empty() {
-            call.reported_cost = payload.reported_cost;
-        }
-        if !payload.currency.is_empty() {
-            call.currency = payload.currency;
-        }
-        call.failure_code = payload.failure_code;
-        call.updated_at = Utc::now();
-
-        self.ledger.finish_ai_call(call.clone()).await?;
-        Ok(call)
     }
 }
 
@@ -230,9 +191,10 @@ impl AiUsageService {
             return Err(DomainError::AccessDenied);
         }
         let mut q = normalize_usage_query(query)?;
-        if q.workspace_id.trim().is_empty() {
-            q.workspace_id = access.effective_workspace();
+        if !q.workspace_id.is_empty() && q.workspace_id != access.effective_workspace() {
+            return Err(DomainError::AccessDenied);
         }
+        q.workspace_id = access.effective_workspace();
         let limit = if limit == 0 { 50 } else { limit.min(200) };
         self.ledger
             .list_ai_calls(&access.user_id, q, after, limit)
@@ -248,9 +210,10 @@ impl AiUsageService {
             return Err(DomainError::AccessDenied);
         }
         let mut q = normalize_usage_query(query)?;
-        if q.workspace_id.trim().is_empty() {
-            q.workspace_id = access.effective_workspace();
+        if !q.workspace_id.is_empty() && q.workspace_id != access.effective_workspace() {
+            return Err(DomainError::AccessDenied);
         }
+        q.workspace_id = access.effective_workspace();
         let calls = self
             .ledger
             .list_ai_calls(&access.user_id, q, "", 10_000)

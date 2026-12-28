@@ -262,10 +262,10 @@ impl State {
         &self,
         uid: &str,
         namespace: &str,
-        event: &memstation_domain::SourceEvent,
+        who: Option<&memstation_domain::SourceSpeaker>,
         staged: &mut HashMap<(String, String), ActorRecord>,
     ) -> DomainResult<String> {
-        let Some(actor) = ingestion::speaker(uid, namespace, event)? else {
+        let Some(actor) = ingestion::actor(uid, namespace, who)? else {
             return Ok(String::new());
         };
         let key = (uid.to_owned(), actor.id.clone());

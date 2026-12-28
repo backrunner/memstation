@@ -468,6 +468,9 @@ fn validate_ai_backend_config(cfg: &mut Config) -> Result<()> {
                     "AI broker requires a dedicated MEMSTATION_MEMORY_BROKER_CREDENTIAL distinct from admin token and master key"
                 ));
             }
+            memstation_service::AiBrokerConfig::from_config(cfg)?;
+            cfg.embedding_dimensions = cfg.memory_broker_embedding_dimensions as usize;
+            cfg.rerank_stage2_model.clear();
             cfg.summary_model = format!("openai_compatible:{}", cfg.memory_broker_summary_alias);
             cfg.analysis_model = format!("openai_compatible:{}", cfg.memory_broker_analysis_alias);
             cfg.embedding_model =

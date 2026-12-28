@@ -29,12 +29,12 @@ pub(crate) fn namespace(user: &str, integration: &str) -> String {
 
 /// A display label is never an identity. An external service can only
 /// introduce actors in its own namespace, separate from local agents.
-pub(crate) fn speaker(
+pub(crate) fn actor(
     user: &str,
     namespace: &str,
-    event: &memstation_domain::SourceEvent,
+    who: Option<&memstation_domain::SourceSpeaker>,
 ) -> DomainResult<Option<crate::ActorRecord>> {
-    let Some(who) = &event.speaker else {
+    let Some(who) = who else {
         return Ok(None);
     };
     let kind = match who.kind.as_str() {
@@ -64,6 +64,18 @@ pub(crate) fn speaker(
         created_at: now,
         updated_at: now,
     }))
+}
+
+/// Resolve external mentions using the same identity as future senders.
+pub(crate) fn set_mention(
+    part: &mut memstation_domain::SourcePart,
+    id: String,
+) -> DomainResult<()> {
+    if id.is_empty() || (!part.actor_id.is_empty() && part.actor_id != id) {
+        return Err(DomainError::AccessDenied);
+    }
+    part.actor_id = id;
+    Ok(())
 }
 
 pub(crate) fn payload_hash(payload: &impl Serialize) -> DomainResult<String> {
@@ -134,4 +146,46 @@ pub(crate) fn should_update_source(
         ));
     }
     Ok(true)
+}
+#[cfg(test)]
+mod actor_tests {
+    use super::*;
+    use memstation_domain::{SourcePart, SourceSpeaker};
+    #[test]
+    fn stable_external_mention_matches_the_speaker_only_in_its_namespace() {
+        let ns = namespace("u", "i");
+        let speaker = SourceSpeaker {
+            external_id: "actor-1".into(),
+            kind: "human".into(),
+            ..Default::default()
+        };
+        let id = actor("u", &ns, Some(&speaker)).unwrap().unwrap().id;
+        assert_eq!(
+            id,
+            "external-f62dd7c4bfdb71ae395b22e4c751e3e543688ae7e481a223239fa7f212709897"
+        );
+        let mut mention = SourcePart {
+            part_type: "mention".into(),
+            author: Some(speaker.clone()),
+            ..Default::default()
+        };
+        set_mention(&mut mention, id.clone()).unwrap();
+        assert_eq!(mention.actor_id, id);
+        let outside = actor("u", &namespace("u", "other"), Some(&speaker))
+            .unwrap()
+            .unwrap()
+            .id;
+        assert!(set_mention(&mut mention, outside.clone()).is_err());
+        assert!(
+            actor(
+                "u",
+                &ns,
+                Some(&SourceSpeaker {
+                    actor_id: outside,
+                    ..speaker
+                })
+            )
+            .is_err()
+        );
+    }
 }

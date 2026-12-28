@@ -38,7 +38,7 @@ impl PostgresStore {
         }
         let rows=sqlx::query(
             "SELECT c.user_id,c.workspace_id,c.partition_id,c.finalize_status,l.source_message_id,
-                l.source_revision,jsonb_array_length(s.parts) AS parts,cs.start_sequence,cs.end_sequence
+                l.source_revision,s.speaker_actor_id,jsonb_array_length(s.parts) AS parts,cs.start_sequence,cs.end_sequence
              FROM conversations c
              LEFT JOIN conversation_segments cs ON cs.id=$2 AND cs.user_id=c.user_id AND cs.conversation_id=c.id
                 AND cs.generation_id=$3 AND cs.content=$4
@@ -76,6 +76,7 @@ impl PostgresStore {
             links.push(crate::ingestion::windows::Link {
                 message_id: get_col(&r, "source_message_id")?,
                 revision: get_col(&r, "source_revision")?,
+                speaker: get_col(&r, "speaker_actor_id")?,
                 parts,
             });
         }

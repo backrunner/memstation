@@ -47,7 +47,7 @@ HTTP Header 同名多值和非法受众 JSON 均拒绝。gRPC 使用小写同名
 
 `workspace:true` 的 forget 指整个选定 partition，不隐式擦除不可见私有分区。删除所有分区需要逐分区显式管理操作。导出权限不自动包含原文读取：缺少 `sources.read` 时剔除原文 segment、证据正文和源 metadata，保留派生内容与 sourceRefs。普通 recall/inspect 同样遵守这个边界。
 
-能力键包括 `server_isolation`、`multi_workspace`、`private_audience`、`independent_ingestion`、`actor_attribution`、`external_actor_mentions`、`batch_idempotency`、`source_retraction`、`forget`、`source_read`、`processing_watermarks`、`candidates`、`candidate_review`、`memory_inspect`、`recall_explanation`、`usage`、`broker`、`export`、`publishing`。隔离粒度为服务端 owner + Workspace + partition；发布和批准只对有管理权限的入口声明。存储或删除恢复不可用时全部关闭。直连模式不虚报 broker 用量能力。
+能力键包括 `server_isolation`、`multi_workspace`、`private_audience`、`memory_search`、`independent_ingestion`、`actor_attribution`、`external_actor_mentions`、`batch_idempotency`、`source_retraction`、`forget`、`source_read`、`processing_watermarks`、`candidates`、`candidate_review`、`memory_inspect`、`recall_explanation`、`usage`、`broker`、`export`、`publishing`。隔离粒度为服务端 owner + Workspace + partition；发布和批准只对有管理权限的入口声明。存储或删除恢复不可用时全部关闭。直连模式不虚报 broker 用量能力。
 
 ## 事件、来源与窗口
 

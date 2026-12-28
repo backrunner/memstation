@@ -1,5 +1,6 @@
 //! API key issuance, SHA-256 authentication, revocation, and dynamic capability intersection.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -30,6 +31,37 @@ pub struct CreateApiKeyOptions {
 pub struct CredentialAccess {
     pub credential: Credential,
     pub effective_capabilities: Vec<String>,
+}
+
+/// A private audience must match exactly one partition of the authenticated agent.
+/// The request contains a set of recipients, not an invitation to choose a first match.
+fn partition_for_audience(
+    agent: &str,
+    audience: &Audience,
+    partitions: &[memstation_domain::Partition],
+) -> DomainResult<String> {
+    let ids: HashSet<_> = audience.actor_ids.iter().collect();
+    if !matches!(audience.kind.as_str(), "direct" | "private")
+        || ids.is_empty()
+        || ids.len() > 64
+        || ids.len() != audience.actor_ids.len()
+        || ids
+            .iter()
+            .any(|id| id.is_empty() || id.trim() != id.as_str())
+    {
+        return Err(DomainError::AccessDenied);
+    }
+    let mut found = partitions.iter().filter(|p| {
+        p.agent_id == agent
+            && !p.id.is_empty()
+            && p.audience_actor_ids.len() == ids.len()
+            && p.audience_actor_ids.iter().collect::<HashSet<_>>() == ids
+    });
+    let chosen = found.next().ok_or(DomainError::AccessDenied)?;
+    if found.next().is_some() {
+        return Err(DomainError::AccessDenied);
+    }
+    Ok(chosen.id.clone())
 }
 
 /// Manages MemStation API credentials and resolves live [`AccessContext`] principals.
@@ -252,25 +284,18 @@ impl ApiKeyService {
 
         let caps = effective_capabilities(&ceiling, &grant.capabilities, &workspace.capabilities);
 
-        let mut partition_id = principal.partition_id.clone();
-        if let Some(aud) = audience
-            && aud.kind == "private"
-        {
-            // Verify agent owns or participates in matching partition.
-            let partitions = self
-                .identities
-                .list_partitions(&principal.user_id, &workspace.id)
-                .await?;
-            let matched = partitions.into_iter().find(|p| {
-                p.agent_id == principal.agent_id
-                    || (!principal.actor_id.is_empty()
-                        && p.audience_actor_ids.contains(&principal.actor_id))
-            });
-            match matched {
-                Some(p) => partition_id = p.id,
-                None => return Err(DomainError::AccessDenied),
+        let partition_id = match audience {
+            None if ws_id == principal.effective_workspace() => principal.partition_id.clone(),
+            None => String::new(),
+            Some(aud) if aud.kind == "workspace" && aud.actor_ids.is_empty() => String::new(),
+            Some(aud) => {
+                let partitions = self
+                    .identities
+                    .list_partitions(&principal.user_id, &workspace.id)
+                    .await?;
+                partition_for_audience(&principal.agent_id, aud, &partitions)?
             }
-        }
+        };
 
         Ok(AccessContext {
             user_id: principal.user_id.clone(),
@@ -371,5 +396,52 @@ fn record_to_credential(rec: &APIKeyRecord) -> Credential {
         status: status.to_string(),
         created_at: rec.created_at,
         last_used_at: rec.last_used_at,
+    }
+}
+#[cfg(test)]
+mod audience_tests {
+    use super::*;
+    use memstation_domain::Partition;
+
+    #[test]
+    fn private_output_needs_one_agent_and_exact_recipient_set() {
+        let shared = Partition {
+            id: "ok".into(),
+            agent_id: "agent".into(),
+            audience_actor_ids: vec!["a".into(), "b".into()],
+            ..Default::default()
+        };
+        let mut parts = vec![
+            Partition {
+                id: "other".into(),
+                agent_id: "foreign".into(),
+                ..shared.clone()
+            },
+            shared.clone(),
+        ];
+        for kind in ["direct", "private"] {
+            let mut audience = Audience {
+                kind: kind.into(),
+                actor_ids: vec!["b".into(), "a".into()],
+            };
+            assert_eq!(
+                partition_for_audience("agent", &audience, &parts).unwrap(),
+                "ok"
+            );
+            assert!(partition_for_audience("missing", &audience, &parts).is_err());
+            for recipients in [vec![], vec!["a"], vec!["a", "a"], vec!["a", "c"]] {
+                audience.actor_ids = recipients.into_iter().map(str::to_string).collect();
+                assert!(partition_for_audience("agent", &audience, &parts).is_err());
+            }
+        }
+        parts.push(Partition {
+            id: "ambiguous".into(),
+            ..shared
+        });
+        let audience = Audience {
+            kind: "direct".into(),
+            actor_ids: vec!["a".into(), "b".into()],
+        };
+        assert!(partition_for_audience("agent", &audience, &parts).is_err());
     }
 }

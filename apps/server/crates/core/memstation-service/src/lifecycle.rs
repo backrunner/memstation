@@ -585,7 +585,11 @@ impl LifecycleService {
             ("publishing".into(), access.is_admin),
             (
                 "independent_ingestion".into(),
-                access.allows(CAPABILITY_EVENTS_WRITE),
+                access.partition_id.is_empty() && access.allows(CAPABILITY_EVENTS_WRITE),
+            ),
+            (
+                "memory_search".into(),
+                access.partition_id.is_empty() && access.allows(CAPABILITY_MEMORY_READ),
             ),
             ("actor_attribution".into(), true),
             ("external_actor_mentions".into(), true),

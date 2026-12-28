@@ -80,6 +80,7 @@ pub struct RerankService {
     l2_hits: AtomicU64,
     misses: AtomicU64,
     ledger: Option<Arc<dyn AICallRepository>>,
+    broker: Option<Arc<crate::AiBrokerClient>>,
     processing_strategy: RwLock<String>,
 }
 
@@ -100,6 +101,7 @@ impl RerankService {
             l2_hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             ledger: None,
+            broker: None,
             processing_strategy: RwLock::new("generative".into()),
         }
     }
@@ -111,6 +113,11 @@ impl RerankService {
 
     pub fn with_l2_cache(mut self, store: JsonStore) -> Self {
         self.l2_cache = Some(store);
+        self
+    }
+
+    pub(crate) fn with_broker(mut self, broker: Option<Arc<crate::AiBrokerClient>>) -> Self {
+        self.broker = broker;
         self
     }
 
@@ -375,6 +382,9 @@ impl Reranker for RerankService {
             return Ok(Vec::new());
         }
 
+        if let Some(broker) = &self.broker {
+            return broker.rerank(input).await;
+        }
         let rt = self.resolve_runtime(&input.model).await?;
         let query = input.query.trim();
         let query_hash = sha256_hex(query.as_bytes());
@@ -537,6 +547,9 @@ impl Reranker for RerankService {
     ) -> DomainResult<Option<RerankCascadeOutput>> {
         if input.documents.is_empty() {
             return Ok(Some(RerankCascadeOutput::default()));
+        }
+        if self.broker.is_some() {
+            return Ok(None);
         }
         let rt1 = self.resolve_runtime(&input.stage1_model).await?;
         let rt2 = self.resolve_runtime(&input.stage2_model).await?;
@@ -946,6 +959,9 @@ impl Reranker for RerankService {
     }
 
     fn prepare_query(&self, query: &str, models: &[String]) {
+        if self.broker.is_some() {
+            return;
+        }
         let query = query.trim();
         let Some(mgr) = &self.local_runtime else {
             return;

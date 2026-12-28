@@ -39,13 +39,21 @@ MEMSTATION_MEMORY_BROKER_EMBEDDING_FINGERPRINT=<index-fingerprint>
 | `POST /chat/completions` | OpenAI-compatible 非流式 summary/analysis；model 是 alias |
 | `POST /embeddings` | 单条 input、dimensions；响应 actual model、向量长度和指纹必须与 generation profile 一致 |
 | `POST /memory/rerank/v1` | `version:1,model,query,documents:[{id,text}],top_n`；响应完整 results `[{document_id,score}]`，每个 ID 恰好一次，有限分数在 `[0,1]` |
-| `GET /memory/calls/{call_id}` | 对账调用状态与 broker usage；实现形状见模拟 broker 和对账契约测试 |
+| `GET /memory/calls/{call_id}` | 对账调用状态与 broker usage；携带原 Workspace、Role、Job、Attempt 与 Call-Id。仅终态更新本地记录，重复对账不重新推理 |
 
-每次网络尝试携带 `X-MemStation-Internal-Call: memory-broker-v1`、`X-MemStation-Broker-Version: 1`、Role、Workspace、Job、Attempt、Call-Id 和 OTel trace context。响应要求同版本、同 Call-Id、非空 Request-Id/Usage-Id，并提供 Model-Version；embedding 还需 `X-MemStation-Embedding-Fingerprint`。费用通过 Reported-Cost/Currency 返回，详情见 `apps/server/crates/memstation-service` 中的 broker 调用实现。
+每次网络尝试携带 `X-MemStation-Internal-Call: memory-broker-v1`、`X-MemStation-Broker-Version: 1`、Role、Workspace、Job、Attempt、Call-Id 和 OTel trace context。响应要求同版本、同 Call-Id、非空 Request-Id/Usage-Id，并提供 Model-Version；embedding 还需 `X-MemStation-Embedding-Fingerprint`。若 broker 报告费用，Reported-Cost 与 Currency 必须成对返回。输入与输出用量来自 usage.prompt_tokens 和 usage.completion_tokens，缓存读取与写入分别用 cached_input_tokens 和 cache_creation_tokens，不能把缓存读取再计入总输入。实现见 `apps/server/crates/core/memstation-service/src/aibroker/client.rs`。
 
-broker 是费用权威，MemStation 保存调用引用，不把同一 usage 再累计到 TokenUsage。真实重试有不同 call ID；网络结果未知保留 unknown，可在 Manager 对账。服务凭据限制由 broker 强制执行，不能只相信客户端 role Header。模拟 broker 覆盖此拒绝路径，但不能证明实际 Mimic broker 的权限实现。
+broker 是费用权威，MemStation 保存调用引用，不把同一 usage 再累计到 TokenUsage。真实重试有不同 call ID；网络结果未知保留 unknown，可在 Manager 对账。服务凭据限制由 broker 强制执行，不能只相信客户端 role Header。Mimic 仓库的联合测试使用临时 PostgreSQL、Redis、Rust 服务和真实 TypeScript broker，模型提供方使用本机夹具。可选的本地 ONNX 提取记录归属原 Workspace，usage_authority 为 local。
 
 更换 embedding 实际模型/维度/指纹必须创建新 generation 并重建，再激活。已有 profile 不会随 alias 偷换；不匹配直接失败。含人工修正/发布副本的空间采用保留权威记录并重新 embedding 的重建模式；激活再次检查来源、revision、覆盖率和失败任务，避免覆盖并发修正。
+
+## 外部身份和可见范围
+
+接入方用能力返回的 `access.user_id` 和已绑定的 Integration ID 计算命名空间。所有摘要都是小写十六进制 SHA-256，输入为 UTF-8。命名空间为 `ns-` 加 `user_id + ":" + integration_id` 的摘要。人物 ID 为 `external-` 加紧凑 JSON 字符串数组 `[user_id, namespace, external_id]` 的摘要。以 `u`、`i`、`actor-1` 为例，结果为 `external-f62dd7c4bfdb71ae395b22e4c751e3e543688ae7e481a223239fa7f212709897`。身份由服务端在写入事务中校验，昵称不参与映射。
+
+首次提及可提交 `mention.author` 的 kind 和 external_id。读取来源时用 `speaker_actor_id` 核对发言人和 `parts[].actor_id` 核对提及。按人查询传内部 `subject_actor_ids`，只有具备 sources.read 的请求才可包含原文片段。片段仅记录实际发言者，引用或提及不授予权限。
+
+`X-MemStation-Audience` 的 direct 和 private 受众必须属于调用 Agent 且恰好匹配一个分区的完整名单。当前观察流与检索使用工作区范围，非空分区下 `independent_ingestion` 和 `memory_search` 均关闭。私聊可单独绑定隔离 Workspace。接入方必须对照返回的 `access.partition_id`，不可静默放宽受众。
 
 ## Mimic 适配器顺序
 

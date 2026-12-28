@@ -597,6 +597,20 @@ pub async fn rerank_candidates(
     HashMap<String, usize>,
     RerankDiagnostics,
 ) {
+    crate::BrokerScope::search(input, 0)
+        .run(rerank_scoped(reranker, cfg, input, candidates))
+        .await
+}
+async fn rerank_scoped(
+    reranker: Option<&dyn Reranker>,
+    cfg: &RerankConfig,
+    input: &SearchInput,
+    candidates: &[SearchCandidate],
+) -> (
+    HashMap<String, f64>,
+    HashMap<String, usize>,
+    RerankDiagnostics,
+) {
     let start = Instant::now();
     let cfg = cfg.normalized();
     let mut scores = HashMap::new();
