@@ -8,6 +8,11 @@ node_modules/
 .env.*
 !.env.example
 coverage/
+# Local compiler profiles, coverage exports and macOS debug symbols.
+*.profraw
+*.profdata
+*.lcov
+*.dSYM/
 dist/
 build/
 .artifacts/
@@ -17,8 +22,13 @@ apps/manager/.svelte-kit/
 apps/manager/build/
 apps/manager/node_modules/
 apps/manager/output/playwright/
+# Playwright can write to the workspace or Manager package root.
+/playwright-report/
+/test-results/
+/blob-report/
 apps/manager/playwright-report/
 apps/manager/test-results/
+apps/manager/blob-report/
 apps/server/.turbo/
 apps/server/target/
 apps/server/memstation
