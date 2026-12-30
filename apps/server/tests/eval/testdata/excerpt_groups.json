@@ -1,0 +1,9 @@
+{
+  "initial": "orchard path, north entrance",
+  "duplicate": "orchard path, north entrance",
+  "revision": "orchard path, east entrance",
+  "other": "orchard path, west entrance",
+  "excluded": "orchard path, blocked entrance",
+  "expected": ["first", "revised", "different"],
+  "speakers": ["C1-P2", "C2-P2", "C3-P2"]
+}

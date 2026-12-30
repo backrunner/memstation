@@ -126,14 +126,6 @@ fn pack_turns(
         return (text, sources);
     };
 
-    let mut aliases = conversation_numbers(primary);
-    for doc in candidates {
-        if !doc.conversation_id.is_empty() {
-            let next = aliases.len() + 1;
-            aliases.entry(source_key(doc)).or_insert(next);
-        }
-    }
-
     let mut turns = collect_turns(input, candidates, primary, bytes);
     if turns.is_empty() {
         return (text, sources);
@@ -141,18 +133,19 @@ fn pack_turns(
     prioritize(&mut turns, &input.query);
 
     if !required.is_empty() {
-        let pinned = |t: &Turn<'_>| required.contains(&(t.source, t.doc.id.as_str(), t.sequence));
+        let pinned =
+            |t: &Turn<'_>| required.contains(&(source_key(t.doc), t.doc.id.as_str(), t.sequence));
         turns.sort_by_key(|t| !pinned(t));
         if turns.iter().take_while(|t| pinned(t)).count() != required.len() {
             return (text, sources);
         }
     }
-    let mut groups = select_turns(&turns, &aliases, Space { bytes, words }, required.len());
+    let mut groups = select_turns(&turns, Space { bytes, words }, required.len());
     // Trading away a complete reply must expose at least one additional
     // direct match. A larger set of incidental short messages is insufficient.
     if !required.is_empty()
         && !groups.iter().flat_map(|g| &g.turns).any(|(t, _)| {
-            t.direct && !required.contains(&(t.source, t.doc.id.as_str(), t.sequence))
+            t.direct && !required.contains(&(source_key(t.doc), t.doc.id.as_str(), t.sequence))
         })
     {
         return (text, sources);
@@ -353,7 +346,7 @@ struct ConversationTurns<'a> {
 #[derive(Clone, Copy)]
 struct Turn<'a> {
     doc: &'a MemoryDocument,
-    source: SourceKey<'a>,
+    conversation_number: usize,
     rank: usize,
     sequence: i32,
     quote: &'a str,
@@ -366,10 +359,6 @@ struct Turn<'a> {
 struct Space {
     bytes: usize,
     words: usize,
-}
-
-fn format_turn_line(turn: &Turn<'_>, conv_num: usize) -> String {
-    format_excerpt_line(turn.doc, turn.sequence, turn.quote, conv_num)
 }
 
 pub(super) fn format_excerpt_line(
@@ -402,18 +391,17 @@ pub(super) fn format_group_stamp(doc: &MemoryDocument, conv_num: usize) -> Strin
 
 fn select_turns<'a>(
     turns: &[Turn<'a>],
-    aliases: &HashMap<SourceKey<'a>, usize>,
     mut available: Space,
     pinned: usize,
 ) -> Vec<ConversationTurns<'a>> {
-    let mut groups: HashMap<SourceKey<'a>, ConversationTurns<'a>> = HashMap::new();
+    let mut groups: HashMap<usize, ConversationTurns<'a>> = HashMap::new();
     let mut admit = |turn: Turn<'a>, space: &mut Space| {
         if turn.quote.len() > space.bytes {
             return false;
         }
-        let conv_num = aliases.get(&turn.source).copied().unwrap_or(1);
-        let line = format_turn_line(&turn, conv_num);
-        let stamp = if groups.contains_key(&turn.source) {
+        let conv_num = turn.conversation_number;
+        let line = format_excerpt_line(turn.doc, turn.sequence, turn.quote, conv_num);
+        let stamp = if groups.contains_key(&conv_num) {
             String::new()
         } else {
             format_group_stamp(turn.doc, conv_num)
@@ -425,13 +413,11 @@ fn select_turns<'a>(
         }
         space.bytes -= bytes;
         space.words -= words;
-        let group = groups
-            .entry(turn.source)
-            .or_insert_with(|| ConversationTurns {
-                first_rank: turn.rank,
-                stamp,
-                turns: Vec::new(),
-            });
+        let group = groups.entry(conv_num).or_insert_with(|| ConversationTurns {
+            first_rank: turn.rank,
+            stamp,
+            turns: Vec::new(),
+        });
         group.turns.push((turn, line));
         true
     };
@@ -488,12 +474,16 @@ fn collect_turns<'a>(
     primary: &'a [MemoryDocument],
     bytes: usize,
 ) -> Vec<Turn<'a>> {
-    let mut seen: HashSet<(SourceKey<'a>, i32)> = HashSet::new();
+    // Resolve the full source key once per document. Request-local numbers
+    // preserve revision and scope boundaries in every per-turn lookup.
+    let mut aliases = conversation_numbers(primary);
+    let mut seen = HashSet::new();
     for doc in primary {
-        if doc.memory_type == MemoryType::Segment {
-            let sk = source_key(doc);
+        if doc.memory_type == MemoryType::Segment
+            && let Some(&number) = aliases.get(&source_key(doc))
+        {
             for span in verified_spans(doc) {
-                seen.insert((sk, span.sequence));
+                seen.insert((number, span.sequence));
             }
             if metadata_bool(&doc.metadata, "source_context")
                 && let Some(seq) = doc
@@ -502,27 +492,33 @@ fn collect_turns<'a>(
                     .and_then(Value::as_i64)
                     .and_then(|n| i32::try_from(n).ok())
             {
-                seen.insert((sk, seq));
+                seen.insert((number, seq));
             }
         }
     }
 
     let mut turns = Vec::new();
     for (rank, doc) in candidates.iter().enumerate() {
+        if doc.conversation_id.is_empty() {
+            continue;
+        }
+        // Number candidates in their original order, including those whose
+        // turns will be omitted, so speaker labels agree with the primary text.
+        let next = aliases.len() + 1;
+        let number = *aliases.entry(source_key(doc)).or_insert(next);
         if primary
             .iter()
             .any(|m| !m.node_id.is_empty() && m.node_id == doc.node_id)
         {
             continue;
         }
-        let sk = source_key(doc);
         for span in quotable_spans(input, doc) {
-            if span.end - span.start > bytes || !seen.insert((sk, span.sequence)) {
+            if span.end - span.start > bytes || !seen.insert((number, span.sequence)) {
                 continue;
             }
             turns.push(Turn {
                 doc,
-                source: sk,
+                conversation_number: number,
                 rank,
                 sequence: span.sequence,
                 quote: &doc.content[span.start..span.end],
@@ -533,15 +529,12 @@ fn collect_turns<'a>(
         }
     }
 
-    let mut first = HashMap::<SourceKey<'a>, i32>::new();
-    for &(sk, sequence) in &seen {
-        first
-            .entry(sk)
-            .and_modify(|n| *n = (*n).min(sequence))
-            .or_insert(sequence);
+    let mut first = vec![i32::MAX; aliases.len() + 1];
+    for (number, sequence) in seen {
+        first[number] = first[number].min(sequence);
     }
     for turn in &mut turns {
-        turn.earliest = first.get(&turn.source) == Some(&turn.sequence);
+        turn.earliest = first[turn.conversation_number] == turn.sequence;
     }
     turns
 }
@@ -568,12 +561,12 @@ fn prioritize(turns: &mut [Turn<'_>], query: &str) {
             .map(|term| ((1.0 + count) / (1.0 + frequency[term] as f64)).ln())
             .sum();
         turn.priority = 1.0 / (1.0 + turn.rank as f64 / 32.0) + weight / (weight + 3.0);
-        direct.insert((turn.source, turn.sequence), turn.priority);
+        direct.insert((turn.conversation_number, turn.sequence), turn.priority);
     }
     for turn in turns.iter_mut() {
         for step in [1, 2] {
             if let Some(next) = turn.sequence.checked_add(step)
-                && let Some(&score) = direct.get(&(turn.source, next))
+                && let Some(&score) = direct.get(&(turn.conversation_number, next))
             {
                 turn.priority = turn.priority.max(0.75 * score);
                 break;

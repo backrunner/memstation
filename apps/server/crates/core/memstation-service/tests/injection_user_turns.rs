@@ -18,6 +18,8 @@ use serde_json::json;
 
 #[path = "injection_user_turns/expansion.rs"]
 mod expansion;
+#[path = "injection_user_turns/groups.rs"]
+mod groups;
 #[path = "injection_user_turns/query_work.rs"]
 mod query_work;
 
