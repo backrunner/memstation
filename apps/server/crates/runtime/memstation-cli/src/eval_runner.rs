@@ -4763,7 +4763,7 @@ pub async fn run_store_load(args: &EvalStoreLoadArgs) -> Result<StoreLoadReport>
             }
 
             if let Some(first_vec) = templates.first() {
-                let vec_json = serde_json::to_string(first_vec)?;
+                let vec_json = memstation_store::format_pgvector(first_vec);
                 let (vec_col, cast_expr, has_ann) = memstation_store::pgvector_ann_cast(first_vec.len());
                 let dim_clause = if has_ann {
                     format!(" AND vector_dims(e.vector) = {}", first_vec.len())
@@ -4771,7 +4771,7 @@ pub async fn run_store_load(args: &EvalStoreLoadArgs) -> Result<StoreLoadReport>
                     String::new()
                 };
                 let explain_sql = format!(
-                    "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT e.node_id FROM memory_embeddings e JOIN memory_nodes n ON n.id = e.node_id AND n.user_id = e.user_id AND n.workspace_id = e.workspace_id AND n.embedding_status = 'ready' AND n.access_status = 'active' WHERE e.user_id = $1 AND e.embedding_version = 1 AND e.workspace_id = $2 AND e.embedding_model = $3 AND e.generation_id = $4{dim_clause} ORDER BY {vec_col} <=> $5{cast_expr} LIMIT 80"
+                    "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT e.node_id FROM memory_embeddings e JOIN memory_nodes n ON n.id = e.node_id AND n.user_id = e.user_id AND n.workspace_id = e.workspace_id AND n.embedding_status = 'ready' AND n.access_status = 'active' WHERE e.user_id = $1 AND e.embedding_version = 1 AND e.workspace_id = $2 AND e.embedding_model = $3 AND e.generation_id = $4{dim_clause} ORDER BY {vec_col} <=> (SELECT $5{cast_expr}) LIMIT 80"
                 );
                 if let Ok(plan_val) = sqlx::query_scalar::<_, Value>(sqlx::AssertSqlSafe(explain_sql))
                     .bind(&owner)

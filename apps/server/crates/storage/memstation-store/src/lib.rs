@@ -1806,5 +1806,7 @@ mod tests {
             plan_text.contains("idx_memory_embeddings_hnsw_cosine_2560"),
             "expected EXPLAIN to use idx_memory_embeddings_hnsw_cosine_2560, got:\n{plan_text}"
         );
+
+        vector::scope_tests::check_scoped_search(&db_url, &pool, &uid, &ws).await;
     }
 }

@@ -1,7 +1,4 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
-
-use std::time::Duration;
+use std::{fmt::Write as _, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -26,7 +23,7 @@ pub fn format_pgvector(vector: &[f32]) -> String {
         if idx > 0 {
             out.push(',');
         }
-        out.push_str(&format!("{v:.6}"));
+        write!(out, "{v:.6}").expect("writing to a String cannot fail");
     }
     out.push(']');
     out
@@ -139,37 +136,177 @@ fn deterministic_point_uuid(key: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct PgVectorStore {
     pool: PgPool,
-    /// Cached probe of pgvector `hnsw.iterative_scan` support: 0 = unknown, 1 = unsupported, 2 = supported.
-    iterative_scan_probe: Arc<AtomicU8>,
 }
 
 impl PgVectorStore {
     pub fn new(pool: PgPool) -> Self {
-        Self {
-            pool,
-            iterative_scan_probe: Arc::new(AtomicU8::new(0)),
-        }
+        Self { pool }
     }
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
     }
 
-    async fn supports_iterative_scan(&self) -> bool {
-        match self.iterative_scan_probe.load(Ordering::Relaxed) {
-            1 => return false,
-            2 => return true,
-            _ => {}
+    async fn search_indexed(
+        &self,
+        query: &mut QueryBuilder<Postgres>,
+        scope: &PgVectorScope<'_>,
+        limit: i64,
+    ) -> Result<Vec<sqlx::postgres::PgRow>, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let count = probe_vector_scope(&mut tx, scope).await?;
+        let hits = if count == 0 {
+            Vec::new()
+        } else {
+            finish_vector_search(query, limit, count > MAX_EF_SEARCH);
+            query.build().fetch_all(&mut *tx).await?
+        };
+        tx.commit().await?;
+        Ok(hits)
+    }
+}
+
+const MAX_EF_SEARCH: i64 = 1000;
+
+fn filter_vector_types(
+    query: &mut QueryBuilder<Postgres>,
+    column: &'static str,
+    types: &[MemoryType],
+) {
+    if types.is_empty() {
+        return;
+    }
+    query.push(" AND ").push(column).push(" IN (");
+    let mut list = query.separated(", ");
+    for ty in types {
+        list.push_bind(ty.as_str());
+    }
+    list.push_unseparated(")");
+}
+
+// Normalize the embedding metadata once for the bounded probe and the
+// actual distance query. Both apply OR within a field and AND across fields.
+struct PgVectorScope<'a> {
+    input: &'a VectorSearchInput,
+    workspace: &'a str,
+    categories: Vec<String>,
+    topics: Vec<String>,
+}
+
+impl<'a> PgVectorScope<'a> {
+    fn new(input: &'a VectorSearchInput, workspace: &'a str) -> Self {
+        Self {
+            input,
+            workspace,
+            categories: normalized_categories(&input.categories),
+            topics: normalized_topics_filter(&input.topics),
         }
-        let supported = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM pg_settings WHERE name = 'hnsw.iterative_scan')",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .unwrap_or(false);
-        self.iterative_scan_probe
-            .store(if supported { 2 } else { 1 }, Ordering::Relaxed);
-        supported
+    }
+
+    fn filter_metadata(&self, query: &mut QueryBuilder<Postgres>) {
+        if !self.categories.is_empty() {
+            // The nonempty predicate is also required by the partial index.
+            query.push(" AND e.category <> '' AND LOWER(e.category) = ANY(");
+            query.push_bind(self.categories.clone()).push(")");
+        }
+        if !self.topics.is_empty() {
+            query
+                .push(" AND e.topics && ")
+                .push_bind(self.topics.clone());
+        }
+    }
+}
+
+/// In the same round trip as transaction-local HNSW settings, probe the
+/// required node side of the join. Only a zero count is conclusive in this
+/// snapshot. Every positive result still requires live eligibility checks.
+///
+/// A generic plan does not know the dimension required by the partial HNSW
+/// index, or how many rows the requested workspace and filters can match.
+/// Ask PostgreSQL to plan large searches with their actual parameters. The
+/// setting expires with this transaction, including on cancellation.
+async fn probe_vector_scope(
+    conn: &mut sqlx::PgConnection,
+    scope: &PgVectorScope<'_>,
+) -> Result<i64, sqlx::Error> {
+    let input = scope.input;
+    let mut query = QueryBuilder::new("SELECT count(*), set_config('hnsw.ef_search', ");
+    // Once the scope exceeds the exact scan, use the full available
+    // candidate width. A full K after filtering does not imply good recall.
+    query.push_bind(MAX_EF_SEARCH.to_string());
+    query.push(
+        ", true), set_config('hnsw.iterative_scan', 'strict_order', true),
+         CASE WHEN count(*) > ",
+    );
+    query.push_bind(MAX_EF_SEARCH);
+    query.push(
+        " THEN set_config('plan_cache_mode', 'force_custom_plan', true) END
+         FROM (SELECT 1 FROM memory_nodes n WHERE n.user_id = ",
+    );
+    query.push_bind(&input.user_id);
+    query
+        .push(" AND n.workspace_id = ")
+        .push_bind(scope.workspace);
+    query.push(" AND (partition_id = ''");
+    if !input.partition_id.trim().is_empty() {
+        query
+            .push(" OR partition_id = ")
+            .push_bind(&input.partition_id);
+    }
+    query.push(") AND access_status IN ('active', 'current')");
+    filter_vector_types(&mut query, "n.node_type", &input.allowed_types);
+    if !scope.categories.is_empty() || !scope.topics.is_empty() {
+        // A broad node type can have very few matching embeddings. Counting
+        // those rows avoids an approximate scan for a narrow filtered search.
+        query.push(
+            " AND EXISTS (SELECT 1 FROM memory_embeddings e
+                WHERE e.user_id = n.user_id AND e.workspace_id = n.workspace_id
+                  AND e.node_id = n.id AND e.node_type = n.node_type
+                  AND e.embedding_version = ",
+        );
+        query.push_bind(input.embedding_version.max(1));
+        scope.filter_metadata(&mut query);
+        query.push(")");
+    }
+    query.push(" LIMIT ").push_bind(MAX_EF_SEARCH + 1);
+    query.push(") AS visible");
+    query.build_query_scalar().fetch_one(conn).await
+}
+
+/// The approximate scan may stop before finding K *visible* rows. Use the
+/// same statement snapshot and exactly the same eligibility predicate for
+/// both branches. Adding zero prevents the exact sort from using HNSW.
+/// Select the exact sort key once, then score the limited rows from it.
+/// Otherwise the projection and sort can both fetch the stored vector,
+/// convert the query and calculate the same distance.
+fn finish_vector_search(qb: &mut QueryBuilder<Postgres>, limit: i64, use_ann: bool) {
+    if use_ann {
+        qb.push(
+            "), nearest AS MATERIALIZED (
+                     SELECT * FROM eligible ORDER BY distance LIMIT ",
+        );
+        qb.push_bind(limit);
+        qb.push("), filled AS (SELECT count(*) = ");
+        qb.push_bind(limit);
+        qb.push(
+            " AS enough FROM nearest)
+                 SELECT node_id, node_type, 1.0 - distance AS score FROM (
+                     SELECT * FROM nearest WHERE (SELECT enough FROM filled)
+                     UNION ALL
+                     (SELECT node_id, node_type, distance + 0 AS exact_distance
+                      FROM eligible WHERE NOT (SELECT enough FROM filled)
+                      ORDER BY exact_distance, node_id LIMIT ",
+        );
+        qb.push_bind(limit);
+        qb.push(")) hits ORDER BY distance, node_id");
+    } else {
+        qb.push(
+            ") SELECT node_id, node_type, 1.0 - exact_distance AS score FROM (
+                     SELECT node_id, node_type, distance + 0 AS exact_distance
+                     FROM eligible ORDER BY exact_distance, node_id LIMIT ",
+        );
+        qb.push_bind(limit);
+        qb.push(") hits ORDER BY exact_distance, node_id");
     }
 }
 
@@ -303,19 +440,23 @@ impl VectorStore for PgVectorStore {
         let dim = input.query_vector.len();
 
         let (vec_col, cast_expr, has_ann_index) = ann_vector_sql(dim);
-        let categories = normalized_categories(&input.categories);
-        let topics = normalized_topics_filter(&input.topics);
+        let scope = PgVectorScope::new(&input, &workspace);
 
         let mut qb: QueryBuilder<Postgres> =
-            QueryBuilder::new("SELECT e.node_id, e.node_type, 1.0 - (");
+            QueryBuilder::new("WITH eligible AS NOT MATERIALIZED (SELECT e.node_id, e.node_type, ");
         qb.push(vec_col);
-        qb.push(" <=> ");
-        qb.push_bind(literal.clone());
+        // An uncorrelated scalar subquery lets PostgreSQL parse the text
+        // parameter outside the row loop, even with a generic plan. Keep
+        // the indexed expression and the original distance precision.
+        qb.push(" <=> (SELECT ");
+        qb.push_bind(literal);
         qb.push(cast_expr);
-        qb.push(") AS score FROM memory_embeddings e ");
+        qb.push(") AS distance FROM memory_embeddings e ");
         qb.push(
             "JOIN memory_nodes n ON n.id = e.node_id AND n.user_id = e.user_id \
              AND n.workspace_id = e.workspace_id AND n.embedding_status = 'ready' \
+             AND n.embedding_revision = n.revision AND n.node_type = e.node_type \
+             AND (n.generation_id = e.generation_id OR (n.generation_id = '' AND n.node_type = 'key_memory')) \
              AND n.access_status IN ('active', 'current') ",
         );
         qb.push("WHERE e.user_id = ");
@@ -325,10 +466,8 @@ impl VectorStore for PgVectorStore {
         qb.push(" AND e.embedding_version = ");
         qb.push_bind(version);
 
-        if has_ann_index {
-            qb.push(" AND vector_dims(e.vector) = ");
-            qb.push_bind(dim as i32);
-        }
+        qb.push(" AND vector_dims(e.vector) = ");
+        qb.push_bind(dim as i32);
 
         if !input.partition_id.trim().is_empty() {
             qb.push(" AND (n.partition_id = ");
@@ -349,67 +488,19 @@ impl VectorStore for PgVectorStore {
             qb.push_bind(input.embedding_model.clone());
         }
 
-        if !input.allowed_types.is_empty() {
-            qb.push(" AND e.node_type IN (");
-            let mut separated = qb.separated(", ");
-            for ty in &input.allowed_types {
-                separated.push_bind(ty.as_str());
-            }
-            separated.push_unseparated(")");
-        }
+        filter_vector_types(&mut qb, "e.node_type", &input.allowed_types);
 
-        if !categories.is_empty() {
-            qb.push(" AND LOWER(e.category) = ANY(");
-            qb.push_bind(categories);
-            qb.push(")");
-        }
+        scope.filter_metadata(&mut qb);
 
-        if !topics.is_empty() {
-            qb.push(" AND e.topics && ");
-            qb.push_bind(topics);
-        }
-
-        qb.push(" ORDER BY ");
-        qb.push(vec_col);
-        qb.push(" <=> ");
-        qb.push_bind(literal);
-        qb.push(cast_expr);
-        qb.push(" ASC LIMIT ");
-        qb.push_bind(top_k as i64);
-
-        // Execute inside a read transaction with tuned HNSW ef_search and iterative_scan
-        // (pgvector >= 0.8) so selective filters never suffer silent HNSW under-recall.
-        let iterative = has_ann_index && self.supports_iterative_scan().await;
+        let limit = i64::try_from(top_k)
+            .map_err(|_| DomainError::Validation("vector result limit is too large".into()))?;
         let rows = if has_ann_index {
-            let mut tx = self
-                .pool
-                .begin()
-                .await
-                .map_err(|e| DomainError::Internal(format!("pgvector search begin tx: {e}")))?;
-            let ef_search = (top_k.saturating_mul(2)).clamp(100, 1000).to_string();
-            let _ = sqlx::query("SELECT set_config('hnsw.ef_search', $1, true)")
-                .bind(&ef_search)
-                .execute(&mut *tx)
-                .await;
-            if iterative {
-                let _ =
-                    sqlx::query("SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)")
-                        .execute(&mut *tx)
-                        .await;
-            }
-            let rows = qb
-                .build()
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| DomainError::Internal(format!("pgvector search_similar: {e}")))?;
-            let _ = tx.commit().await;
-            rows
+            self.search_indexed(&mut qb, &scope, limit).await
         } else {
-            qb.build()
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| DomainError::Internal(format!("pgvector search_similar: {e}")))?
-        };
+            finish_vector_search(&mut qb, limit, false);
+            qb.build().fetch_all(&self.pool).await
+        }
+        .map_err(|e| DomainError::Internal(format!("pgvector search_similar: {e}")))?;
 
         let mut results = Vec::with_capacity(rows.len());
         for row in rows {
@@ -1167,6 +1258,7 @@ impl VectorStore for InMemoryVectorStore {
             if item.user_id != input.user_id
                 || item.workspace_id != workspace
                 || item.embedding_version != version
+                || item.vector.len() != input.query_vector.len()
             {
                 continue;
             }
@@ -1217,6 +1309,9 @@ impl VectorStore for InMemoryVectorStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+pub(crate) mod scope_tests;
 
 #[cfg(test)]
 mod tests {
