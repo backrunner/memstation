@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use memstation_domain::{
@@ -47,77 +48,75 @@ pub const BM25_B: f64 = 0.75;
 /// `visited` <-> `visit`, `running` <-> `run`, `cities` <-> `city`) without mangling proper nouns,
 /// short words, numbers, or codes.
 pub fn normalize_english_token(word: &str) -> String {
-    let bytes = word.as_bytes();
-    if bytes.len() < 4 || !bytes.iter().all(|b| b.is_ascii_alphabetic()) {
-        return word.to_string();
-    }
-    let mut s = word.to_string();
+    english_stem(word).into_owned()
+}
 
-    if s.len() >= 5 && s.ends_with("ies") {
-        s.truncate(s.len() - 3);
-        s.push('i');
-        return s;
+// Most normalized terms are prefixes of the input. Borrow them while scanning
+// a document, including plurals such as "cities" -> "citi".
+fn english_stem(word: &str) -> Cow<'_, str> {
+    if word.len() < 4 || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Cow::Borrowed(word);
     }
-    if s.len() >= 5 && s.ends_with("ied") {
-        s.truncate(s.len() - 3);
-        s.push('i');
-        return s;
+    if word.len() >= 5 && (word.ends_with("ies") || word.ends_with("ied")) {
+        return Cow::Borrowed(&word[..word.len() - 2]);
     }
-    if s.len() >= 6 && s.ends_with("ing") {
-        s.truncate(s.len() - 3);
-        collapse_double_consonant(&mut s);
-        return s;
-    }
-    if s.len() >= 5 && s.ends_with("ed") && !s.ends_with("eed") {
-        s.truncate(s.len() - 2);
-        collapse_double_consonant(&mut s);
-        return s;
-    }
-    if s.len() >= 5
-        && (s.ends_with("ches")
-            || s.ends_with("shes")
-            || s.ends_with("xes")
-            || s.ends_with("zes")
-            || s.ends_with("sses"))
+    if word.len() >= 6
+        && let Some(base) = word.strip_suffix("ing")
     {
-        s.truncate(s.len() - 2);
-        return s;
+        return Cow::Borrowed(collapse_double_consonant(base));
     }
-    if s.len() >= 4
-        && s.ends_with('s')
-        && !s.ends_with("ss")
-        && !s.ends_with("us")
-        && !s.ends_with("is")
+    if word.len() >= 5
+        && !word.ends_with("eed")
+        && let Some(base) = word.strip_suffix("ed")
     {
-        s.pop();
+        return Cow::Borrowed(collapse_double_consonant(base));
     }
-    if s.len() >= 4 && s.ends_with('y') && !is_ascii_vowel(s.as_bytes()[s.len() - 2]) {
-        s.pop();
-        s.push('i');
-        return s;
-    }
-    if s.len() >= 4
-        && s.ends_with('e')
-        && !s.ends_with("ee")
-        && !is_ascii_vowel(s.as_bytes()[s.len() - 2])
+    if word.len() >= 5
+        && (word.ends_with("ches")
+            || word.ends_with("shes")
+            || word.ends_with("xes")
+            || word.ends_with("zes")
+            || word.ends_with("sses"))
     {
-        s.pop();
+        return Cow::Borrowed(&word[..word.len() - 2]);
     }
-    s
+    let stem = if word.ends_with('s')
+        && !word.ends_with("ss")
+        && !word.ends_with("us")
+        && !word.ends_with("is")
+    {
+        &word[..word.len() - 1]
+    } else {
+        word
+    };
+    if stem.len() >= 4 && !is_ascii_vowel(stem.as_bytes()[stem.len() - 2]) {
+        if let Some(base) = stem.strip_suffix('y') {
+            let mut normalized = stem.to_owned();
+            normalized.truncate(base.len());
+            normalized.push('i');
+            return Cow::Owned(normalized);
+        }
+        if let Some(base) = stem.strip_suffix('e') {
+            return Cow::Borrowed(base);
+        }
+    }
+    Cow::Borrowed(stem)
 }
 
 fn is_ascii_vowel(b: u8) -> bool {
     matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')
 }
 
-fn collapse_double_consonant(s: &mut String) {
+fn collapse_double_consonant(s: &str) -> &str {
     let b = s.as_bytes();
     if b.len() >= 3
         && b[b.len() - 1] == b[b.len() - 2]
         && !is_ascii_vowel(b[b.len() - 1])
         && !matches!(b[b.len() - 1], b'l' | b's' | b'z')
     {
-        s.pop();
+        &s[..s.len() - 1]
+    } else {
+        s
     }
 }
 
@@ -263,134 +262,126 @@ pub fn is_english_stopword(word: &str) -> bool {
 /// - Emits CJK bigrams (weight 1.0), short runs (2–4 chars, weight 1.0), and CJK unigrams (weight 0.55)
 ///   so both multi-character Chinese/Japanese/Korean words and rare single-character nouns recall cleanly.
 pub fn tokenize_weighted(text: &str) -> Vec<(String, f64)> {
-    let filtered = tokenize_weighted_inner(text, true);
-    if !filtered.is_empty() {
-        return filtered;
-    }
-    tokenize_weighted_inner(text, false)
-}
-
-fn tokenize_weighted_inner(text: &str, filter_stopwords: bool) -> Vec<(String, f64)> {
     let mut out = Vec::new();
-    let mut word_start = None;
-    let mut cjk_run: Vec<char> = Vec::new();
-
-    let flush_word = |raw: &str, out: &mut Vec<(String, f64)>| {
-        // Borrow the original UTF-8 range. Only allocate a lowercase copy
-        // for mixed case or Unicode, whose case mapping can change length.
-        let plain = raw.is_ascii() && !raw.bytes().any(|b| b.is_ascii_uppercase());
-        let lower;
-        let lowered = if plain {
-            raw
-        } else {
-            lower = raw.to_lowercase();
-            &lower
-        };
-        let trimmed = lowered.trim_matches(|c| c == '_' || c == '-');
-        if trimmed.is_empty() {
-            return;
-        }
-        if filter_stopwords && is_english_stopword(trimmed) {
-            return;
-        }
-
-        let has_sep = trimmed.contains('_') || trimmed.contains('-');
-        let has_camel = !plain
-            && raw.chars().any(|c| c.is_uppercase())
-            && raw.chars().any(|c| c.is_lowercase());
-
-        if trimmed.chars().count() >= 2 {
-            let norm = normalize_english_token(trimmed);
-            out.push((norm, 1.0));
-            if has_sep {
-                // Keep exact compound identifier (e.g., `ac-17`, `peanut_allergy`) alongside split sub-tokens.
-                for part in trimmed.split(['_', '-']) {
-                    if part.chars().count() >= 2 && !(filter_stopwords && is_english_stopword(part))
-                    {
-                        let pnorm = normalize_english_token(part);
-                        if pnorm != trimmed {
-                            out.push((pnorm, 0.9));
-                        }
-                    }
-                }
-            } else if has_camel {
-                for part in split_camel_case(raw) {
-                    let pl = part.to_lowercase();
-                    if pl.chars().count() >= 2
-                        && pl != trimmed
-                        && !(filter_stopwords && is_english_stopword(&pl))
-                    {
-                        out.push((normalize_english_token(&pl), 0.9));
-                    }
-                }
-            }
-        }
-    };
-
-    let flush_cjk = |run: &mut Vec<char>, out: &mut Vec<(String, f64)>| {
-        if run.is_empty() {
-            return;
-        }
-        if run.len() == 1 {
-            out.push((run.iter().collect(), 0.85));
-        } else {
-            if run.len() <= 4 {
-                out.push((run.iter().collect(), 1.0));
-            }
-            for win in run.windows(2) {
-                out.push((win.iter().collect(), 1.0));
-            }
-            for &ch in run.iter() {
-                out.push((ch.to_string(), 0.55));
-            }
-        }
-        run.clear();
-    };
-
-    for (offset, ch) in text.char_indices() {
-        let cjk = is_cjk(ch);
-        if !cjk && (ch.is_alphanumeric() || ch == '_' || ch == '-') {
-            flush_cjk(&mut cjk_run, &mut out);
-            word_start.get_or_insert(offset);
-            continue;
-        }
-        if let Some(start) = word_start.take() {
-            flush_word(&text[start..offset], &mut out);
-        }
-        if cjk {
-            cjk_run.push(ch);
-        } else {
-            flush_cjk(&mut cjk_run, &mut out);
-        }
-    }
-    if let Some(start) = word_start {
-        flush_word(&text[start..], &mut out);
-    }
-    flush_cjk(&mut cjk_run, &mut out);
-
-    if !filter_stopwords && out.is_empty() {
-        let trimmed = text.trim().to_lowercase();
-        if !trimmed.is_empty() {
-            out.push((trimmed, 1.0));
-        }
-    }
+    visit_terms(text, |term, weight| out.push((term.into_owned(), weight)));
     out
 }
 
-fn split_camel_case(s: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut cur = String::new();
-    let chars: Vec<char> = s.chars().collect();
-    for (i, &ch) in chars.iter().enumerate() {
-        if i > 0 && ch.is_uppercase() && chars[i - 1].is_lowercase() && !cur.is_empty() {
-            parts.push(std::mem::take(&mut cur));
+// The fallback depends on whether tokenization emitted anything, even if the
+// consumer ignored every term (for instance, no word matched the query).
+fn visit_terms(text: &str, mut emit: impl FnMut(Cow<'_, str>, f64)) {
+    for filter_stopwords in [true, false] {
+        let mut emitted = false;
+        let mut send = |term: Cow<'_, str>, weight| {
+            emitted = true;
+            emit(term, weight);
+        };
+        let mut iter = text.char_indices().peekable();
+        while let Some((start, ch)) = iter.next() {
+            let cjk = is_cjk(ch);
+            if !cjk && !word_char(ch) {
+                continue;
+            }
+            let mut end = start + ch.len_utf8();
+            while let Some((_, next)) =
+                iter.next_if(|&(_, ch)| if cjk { is_cjk(ch) } else { word_char(ch) })
+            {
+                end += next.len_utf8();
+            }
+            if cjk {
+                visit_cjk(&text[start..end], &mut send);
+            } else {
+                visit_word(&text[start..end], filter_stopwords, &mut send);
+            }
         }
-        cur.push(ch);
+        if emitted {
+            return;
+        }
     }
-    if !cur.is_empty() {
-        parts.push(cur);
+    let trimmed = text.trim();
+    if !trimmed.is_empty() {
+        emit(Cow::Owned(trimmed.to_lowercase()), 1.0);
     }
-    parts
+}
+
+fn word_char(ch: char) -> bool {
+    ch == '_' || ch == '-' || (ch.is_alphanumeric() && !is_cjk(ch))
+}
+
+fn visit_word(raw: &str, filter_stopwords: bool, emit: &mut impl FnMut(Cow<'_, str>, f64)) {
+    let plain = raw.is_ascii() && !raw.bytes().any(|b| b.is_ascii_uppercase());
+    let lower;
+    let lowered = if plain {
+        raw
+    } else {
+        lower = raw.to_lowercase();
+        &lower
+    };
+    let trimmed = lowered.trim_matches(['_', '-']);
+    let eligible =
+        |s: &str| s.chars().nth(1).is_some() && !(filter_stopwords && is_english_stopword(s));
+    if !eligible(trimmed) {
+        return;
+    }
+    emit(english_stem(trimmed), 1.0);
+    if trimmed.contains(['_', '-']) {
+        for part in trimmed.split(['_', '-']) {
+            if eligible(part) {
+                let stem = english_stem(part);
+                if stem != trimmed {
+                    emit(stem, 0.9);
+                }
+            }
+        }
+    } else if !plain {
+        // Split at lowercase-to-uppercase boundaries in the original string.
+        // Unicode lowercasing may change the byte offsets.
+        let mut start = 0;
+        let mut was_lower = false;
+        let mut part = |s: &str| {
+            let lowered = s.to_lowercase();
+            if lowered != trimmed && eligible(&lowered) {
+                emit(english_stem(&lowered), 0.9);
+            }
+        };
+        for (i, ch) in raw.char_indices() {
+            if was_lower && ch.is_uppercase() {
+                part(&raw[start..i]);
+                start = i;
+            }
+            was_lower = ch.is_lowercase();
+        }
+        if start > 0 {
+            part(&raw[start..]);
+        } else if lowered != trimmed
+            && raw.chars().any(char::is_uppercase)
+            && raw.chars().any(char::is_lowercase)
+            && eligible(lowered)
+        {
+            // A mixed-case word with only outer separators also indexes its
+            // untrimmed spelling, even when it has no interior split.
+            emit(english_stem(lowered), 0.9);
+        }
+    }
+}
+
+fn visit_cjk(run: &str, emit: &mut impl FnMut(Cow<'_, str>, f64)) {
+    let n = run.chars().count();
+    if n == 1 {
+        emit(Cow::Borrowed(run), 0.85);
+        return;
+    }
+    if n <= 4 {
+        emit(Cow::Borrowed(run), 1.0);
+    }
+    let mut start = 0;
+    for (i, ch) in run.char_indices().skip(1) {
+        emit(Cow::Borrowed(&run[start..i + ch.len_utf8()]), 1.0);
+        start = i;
+    }
+    for (i, ch) in run.char_indices() {
+        emit(Cow::Borrowed(&run[i..i + ch.len_utf8()]), 0.55);
+    }
 }
 
 /// Extract deduplicated normalized terms and literal weights.
@@ -450,12 +441,19 @@ pub fn extract_query_terms(query: &str) -> Vec<String> {
 /// Distinct literal hits in text order, borrowing the normalized query.
 /// Evidence selection needs neither weights nor a term table for non-hits.
 pub fn matching_query_terms<'a>(text: &str, query: &'a HashSet<String>) -> Vec<&'a str> {
+    let mut hits = Vec::new();
+    if query.is_empty() {
+        return hits;
+    }
     let mut seen = HashSet::new();
-    tokenize_weighted(text)
-        .into_iter()
-        .filter_map(|(word, _)| query.get(&word).map(String::as_str))
-        .filter(|&word| seen.insert(word))
-        .collect()
+    visit_terms(text, |word, _| {
+        if let Some(hit) = query.get(word.as_ref())
+            && seen.insert(hit.as_str())
+        {
+            hits.push(hit.as_str());
+        }
+    });
+    hits
 }
 
 fn add_field_tokens(acc: &mut HashMap<String, (u32, f64)>, text: &str, field_boost: f64) -> u32 {
@@ -780,6 +778,27 @@ pub fn extract_metadata_keywords(doc: &MemoryDocument) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn literal_matching_keeps_weight_order_and_fallback_boundaries() {
+        let cases: Vec<(String, Vec<(String, f64)>)> = serde_json::from_str(include_str!(
+            "../../../../tests/eval/testdata/lexical_stream.json"
+        ))
+        .unwrap();
+        for (text, expected) in cases {
+            assert_eq!(tokenize_weighted(&text), expected, "{text}");
+            let query: HashSet<_> = expected.iter().map(|(t, _)| t.clone()).collect();
+            let mut seen = HashSet::new();
+            let distinct: Vec<_> = expected
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .filter(|&t| seen.insert(t))
+                .collect();
+            assert_eq!(matching_query_terms(&text, &query), distinct, "{text}");
+        }
+        // No query hit after filtering still counts as a successful scan.
+        let query = HashSet::from([String::from("the")]);
+        assert!(matching_query_terms("the harbour", &query).is_empty());
+    }
 
     #[test]
     fn query_overlap_preserves_order_uniqueness_and_token_fallback() {
