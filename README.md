@@ -104,8 +104,29 @@ See [architecture](docs/architecture/overview.md), [LLM generation](docs/archite
 
 [Context selection](docs/architecture/memory-processing.md) preserves `KeyMemory`,
 provenance-grounded complementary derived memories and verbatim source segments
-within the configured token budget, then fills spare budget (up to 12 KiB) with
-verified user turns labeled by request-local opaque source IDs and original timestamps.
+within the configured token budget. The gateway fills spare space with attributed
+user turns. When whole exchanges compete for space, it can omit a long reply
+only if another retained exchange contains that exact reply. It keeps the leading segment intact and
+checks both the rendered bytes and the estimated tokens against the first layout.
+
+With source access, a selected summary or fact can also lead to a direct
+match in a verified original. The gateway batches these reads. It adds an
+excerpt only if later messages in that source window can also be shown. See
+[the source checks and cost limits](docs/architecture/memory-processing.md#linked-originals).
+
+Each injection resolves one generation and shares the query embedding and
+entity lookup across its searches. Each search still applies its own type
+filters and limits. Conversation expansion and fact revision lookup run in
+batches. Fact scores follow verified revisions of the same key, subject and
+applicability.
+The [evaluation guide](apps/server/tests/eval/README.md#observed-history-replay)
+describes how to measure evidence gained, replies omitted and reader cost.
+
+PostgreSQL filters vector candidates by scope, dimension and ready revision.
+It checks for visible nodes of the requested types first and skips the
+embedding query when there are none.
+If the approximate scan returns fewer than requested, the [vector search](docs/architecture/reranking.md#vector-candidates)
+checks the same eligible rows by exact distance in the same snapshot.
 
 Memory-quality candidates use a [manual, offline acceptance check](apps/server/tests/eval/README.md#candidate-acceptance-before-replacement)
 with a frozen cohort, per-case regression protection and explicit token budgets.

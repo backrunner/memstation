@@ -106,7 +106,9 @@ pub struct SourceContextTurn {
     pub metadata: HashMap<String, Value>,
 }
 
-/// Reads original conversation turns around evidence anchors for `PrepareEvidence`.
+/// Reads the authorized original window around evidence anchors. Supply
+/// one-based positions, role-prefixed text, the source conversation revision
+/// and complete message references in part order. An anchor does not grant access.
 #[async_trait]
 pub trait SourceContextReader: Send + Sync {
     async fn read_turns(

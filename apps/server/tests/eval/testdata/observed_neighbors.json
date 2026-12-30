@@ -1,5 +1,5 @@
 [
-  {"radius": 0, "rendered": []},
-  {"radius": 1, "rendered": ["private-turn-a", "private-turn-b"]},
-  {"radius": 2, "rendered": ["private-turn-a", "private-turn-b", "private-turn-c"]}
+  {"radius": 0, "rendered": [], "one_byte_short": []},
+  {"radius": 1, "rendered": ["private-turn-a", "private-turn-b"], "one_byte_short": ["private-turn-a"]},
+  {"radius": 2, "rendered": ["private-turn-a", "private-turn-b", "private-turn-c"], "one_byte_short": ["private-turn-a", "private-turn-b"]}
 ]

@@ -15,13 +15,14 @@ use uuid::Uuid;
 
 use crate::graph_walk::walk_relations;
 use crate::lexical::{
-    BM25_B, BM25_K1, SearchIndexPayload, SearchIndexScope, bm25_lookup_terms, build_fact_lineage,
-    build_key_memory_search_payload, build_search_index_payload, canonical_fact_lineage_group_id,
-    ensure_fact_lineage_metadata, extract_query_terms, revision_seq_from_metadata,
+    BM25_B, BM25_K1, SearchIndexPayload, SearchIndexScope, bm25_lookup_terms,
+    build_key_memory_search_payload, build_search_index_payload, ensure_fact_lineage_metadata,
+    extract_query_terms, revision_seq_from_metadata,
 };
+use crate::lineage::{FactRevision, lineage_for, workspace_heads};
 use crate::models::{
-    DocumentBatch, EntityNameMatch, KeyMemoryQuery, LexicalSearchInput, LinkProjection,
-    MemoryKeywordRecord,
+    DocumentBatch, EntityNameMatch, FactHead, KeyMemoryQuery, LexicalSearchInput, LinkProjection,
+    MemoryKeywordRecord, WorkspaceRead,
 };
 use crate::postgres::{
     PostgresStore, decode_json, decode_json_map, get_col, map_sqlx_err, resolve_workspace,
@@ -409,6 +410,9 @@ impl PostgresStore {
         let activity =
             derive_activity_at(doc.activity_at, Some(doc.updated_at), Some(doc.created_at));
         let time_tier = classify_time_tier(Some(activity), now);
+        // An import may predate both ingestion and the first fact history entry.
+        // Keep the recording time independent of activity and write clocks.
+        let recorded = (doc.created_at.timestamp() != 0).then_some(doc.created_at);
         let meta = serde_json::to_value(&doc.metadata).unwrap_or_else(|_| json!({}));
 
         // Serialize document creation against source edits. Both paths lock the
@@ -485,7 +489,7 @@ impl PostgresStore {
                         topic_label, summary_version, chunk_index, chunk_total, metadata,
                         created_at, updated_at
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW(), NOW())
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE($12, NOW()), NOW())
                     ON CONFLICT (id) DO UPDATE SET
                         summary = EXCLUDED.summary,
                         topic_label = EXCLUDED.topic_label,
@@ -505,6 +509,7 @@ impl PostgresStore {
                 .bind(chunk_index)
                 .bind(chunk_total)
                 .bind(&meta)
+                .bind(recorded)
                 .execute(&mut **tx)
                 .await
                 .map_err(|e| map_sqlx_err("upsert memory_summaries", e))?;
@@ -523,7 +528,7 @@ impl PostgresStore {
                         subject, subject_type, evaluation, sentiment, familiarity,
                         description, metadata, created_at, updated_at
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW(), NOW())
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, COALESCE($13, NOW()), NOW())
                     ON CONFLICT (id) DO UPDATE SET
                         subject = EXCLUDED.subject,
                         subject_type = EXCLUDED.subject_type,
@@ -547,6 +552,7 @@ impl PostgresStore {
                 .bind(&familiarity)
                 .bind(&doc.content)
                 .bind(&meta)
+                .bind(recorded)
                 .execute(&mut **tx)
                 .await
                 .map_err(|e| map_sqlx_err("upsert impressions", e))?;
@@ -577,7 +583,7 @@ impl PostgresStore {
                         content, confidence, is_superseded, superseded_by_id,
                         valid_from, valid_to, metadata, created_at, updated_at
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, NOW(), NOW())
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, COALESCE($19, NOW()), NOW())
                     ON CONFLICT (id) DO UPDATE SET
                         category = EXCLUDED.category,
                         topics = EXCLUDED.topics,
@@ -613,6 +619,7 @@ impl PostgresStore {
                 .bind(doc.valid_from)
                 .bind(doc.valid_to)
                 .bind(&meta)
+                .bind(recorded)
                 .execute(&mut **tx)
                 .await
                 .map_err(|e| map_sqlx_err("upsert facts", e))?;
@@ -648,7 +655,7 @@ impl PostgresStore {
                         overlap_from_sequence, overlap_message_count,
                         content, content_hash, metadata, created_at, updated_at
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, 0, $9, $10, $11, NOW(), NOW())
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, 0, $9, $10, $11, COALESCE($12, NOW()), NOW())
                     ON CONFLICT (id) DO UPDATE SET
                         content = EXCLUDED.content,
                         content_hash = EXCLUDED.content_hash,
@@ -670,6 +677,7 @@ impl PostgresStore {
                 .bind(&doc.content)
                 .bind(&content_hash)
                 .bind(&meta)
+                .bind(recorded)
                 .execute(&mut **tx)
                 .await
                 .map_err(|e| map_sqlx_err("upsert conversation_segments", e))?;
@@ -742,7 +750,7 @@ impl PostgresStore {
                         valid_from, valid_to, review_status, metadata,
                         created_at, updated_at
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW(), NOW())
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, COALESCE($15, NOW()), NOW())
                     ON CONFLICT (id) DO UPDATE SET
                         title = EXCLUDED.title,
                         content = EXCLUDED.content,
@@ -770,6 +778,7 @@ impl PostgresStore {
                 .bind(doc.valid_to)
                 .bind(&review_status)
                 .bind(&meta)
+                .bind(recorded)
                 .execute(&mut **tx)
                 .await
                 .map_err(|e| map_sqlx_err("upsert memory_items", e))?;
@@ -1248,6 +1257,108 @@ impl MemoryRepository for PostgresStore {
         rows.iter().map(Self::decode_unified_doc_row).collect()
     }
 
+    async fn load_workspace_conversations(
+        &self,
+        scope: WorkspaceRead<'_>,
+        conversation_ids: &[&str],
+        include_segments: bool,
+    ) -> DomainResult<Vec<MemoryDocument>> {
+        if conversation_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(Self::UNIFIED_DOCS_CTE);
+        qb.push(" SELECT * FROM all_docs WHERE user_id = ")
+            .push_bind(scope.user_id)
+            .push(" AND workspace_id = ")
+            .push_bind(scope.workspace_id)
+            .push(" AND generation_id = ")
+            .push_bind(scope.generation_id)
+            .push(" AND partition_id = '' AND status IN ('', 'active', 'current')")
+            .push(" AND conversation_id = ANY(")
+            .push_bind(conversation_ids)
+            .push(")");
+        if !include_segments {
+            qb.push(" AND node_type <> 'segment'");
+        }
+        qb.push(" ORDER BY conversation_id, created_at, id");
+        let rows = qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_sqlx_err("load_workspace_conversations", e))?;
+        rows.iter().map(Self::decode_unified_doc_row).collect()
+    }
+
+    async fn load_source_segments(
+        &self,
+        scope: WorkspaceRead<'_>,
+        conversation_ids: &[&str],
+        limit: usize,
+    ) -> DomainResult<Option<Vec<MemoryDocument>>> {
+        if conversation_ids.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(Self::UNIFIED_DOCS_CTE);
+        qb.push(" SELECT * FROM all_docs WHERE node_type = 'segment' AND user_id = ")
+            .push_bind(scope.user_id)
+            .push(" AND workspace_id = ")
+            .push_bind(scope.workspace_id)
+            .push(" AND generation_id = ")
+            .push_bind(scope.generation_id)
+            .push(" AND partition_id = '' AND status IN ('active', 'current')")
+            .push(" AND conversation_id = ANY(")
+            .push_bind(conversation_ids)
+            .push(") LIMIT ")
+            .push_bind(i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX));
+        let rows = qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_sqlx_err("load_source_segments", e))?;
+        if rows.len() > limit {
+            return Ok(None);
+        }
+        let mut docs = rows
+            .iter()
+            .map(Self::decode_unified_doc_row)
+            .collect::<DomainResult<Vec<_>>>()?;
+        docs.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        Ok(Some(docs))
+    }
+
+    async fn load_workspace_fact_heads(
+        &self,
+        scope: WorkspaceRead<'_>,
+        lineage_group_ids: &[&str],
+    ) -> DomainResult<Vec<FactHead>> {
+        if lineage_group_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let revisions = sqlx::query_as::<_, FactRevision>(
+            r#"
+            SELECT f.id, f.node_id, f.generation_id, COALESCE(f.fact_key, '') AS fact_key,
+                   f.lineage_group_id, n.subject_actor_ids,
+                   COALESCE(f.metadata->'applicability', 'null'::jsonb) AS applicability,
+                   f.revision_seq, f.created_at,
+                   (f.is_superseded OR COALESCE(f.superseded_by_id, '') <> '') AS superseded
+            FROM facts f
+            JOIN memory_nodes n ON n.user_id = f.user_id AND n.id = f.node_id
+                AND n.generation_id = f.generation_id AND n.node_type = 'fact'
+            WHERE f.user_id = $1 AND n.workspace_id = $2 AND f.generation_id = $3
+                AND n.partition_id = '' AND n.access_status IN ('', 'active', 'current')
+                AND f.lineage_group_id = ANY($4)
+            "#,
+        )
+        .bind(scope.user_id)
+        .bind(scope.workspace_id)
+        .bind(scope.generation_id)
+        .bind(lineage_group_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("load_workspace_fact_heads", e))?;
+        Ok(workspace_heads(revisions))
+    }
+
     async fn search(&self, input: SearchInput) -> DomainResult<SearchResult> {
         let top_n = if input.top_n == 0 { 10 } else { input.top_n };
         let allowed_types = if input.memory_types.is_empty() {
@@ -1696,7 +1807,7 @@ impl MemoryRepository for PostgresStore {
             .await?;
         let group_id = metadata_string(&target.metadata, "lineage_group_id");
         if group_id.is_empty() {
-            return Ok(build_fact_lineage(vec![target]));
+            return Ok(lineage_for(&target, [&target]));
         }
 
         let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(Self::UNIFIED_DOCS_CTE);
@@ -1717,38 +1828,7 @@ impl MemoryRepository for PostgresStore {
             .iter()
             .map(Self::decode_unified_doc_row)
             .collect::<DomainResult<_>>()?;
-        Ok(build_fact_lineage(docs))
-    }
-
-    async fn list_fact_lineage_by_key(
-        &self,
-        user_id: &str,
-        generation_id: &str,
-        fact_key: &str,
-    ) -> DomainResult<FactLineage> {
-        let group_id = canonical_fact_lineage_group_id(user_id, fact_key);
-        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(Self::UNIFIED_DOCS_CTE);
-        qb.push(" SELECT * FROM all_docs WHERE user_id = ");
-        qb.push_bind(user_id);
-        qb.push(" AND node_type = 'fact' AND (");
-        qb.push_bind(generation_id);
-        qb.push(" = '' OR generation_id = ");
-        qb.push_bind(generation_id);
-        qb.push(") AND (LOWER(metadata->>'fact_key') = LOWER(");
-        qb.push_bind(fact_key.trim());
-        qb.push(") OR metadata->>'lineage_group_id' = ");
-        qb.push_bind(&group_id);
-        qb.push(")");
-        let rows = qb
-            .build()
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| map_sqlx_err("list_fact_lineage_by_key", e))?;
-        let docs: Vec<MemoryDocument> = rows
-            .iter()
-            .map(Self::decode_unified_doc_row)
-            .collect::<DomainResult<_>>()?;
-        Ok(build_fact_lineage(docs))
+        Ok(lineage_for(&target, &docs))
     }
 
     async fn match_entity_names(

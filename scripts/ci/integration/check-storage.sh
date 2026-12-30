@@ -13,6 +13,7 @@ tests=(
   postgres_graph_excludes_hidden_endpoints_before_limits
   postgres_measurement_matches_respect_scope_and_exact_weight
   postgres_scoped_injection_isolation
+  memory::engine::linked::tests::storage::postgres_source_revisions
   summary::postgres_summary_support
   observed::postgres_observed_stream_waits_for_indexed_prefix
   queue::delivery_tests::redis_delivery_recovery

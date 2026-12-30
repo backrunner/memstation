@@ -17,8 +17,20 @@ Datasets
 - `testdata/longmemeval_fixture.json`: tiny LongMemEval-shaped adapter fixture used only for parser smoke.
 - [Graph evidence cases](testdata/graph_evidence.json) check that a stronger private edge cannot displace a visible edge under a one-edge limit in either store. For a fixed visible path, increasing the direct signal must never lower relevance. Verify the winning contribution, the hop limit and the no-relations control independently.
 - [Summary support](testdata/summary_support.json) checks citation direction, uniqueness, explicit conversation expansion, stale or conflicting evidence, incidental overlap and the auxiliary text bound. Include links below the traversal cutoff. Check live revocation and a valid zero rerank score.
+- [Turn coverage](testdata/turn_coverage.json) tests whole and partial messages, gaps in long segments, revision boundaries and invalid positions during expansion and final ranking. The 24 retrieval smoke expectations stay unchanged.
 - [Lexical isolation cases](testdata/lexical_scope.json) require the same public top hit, term count and score before and after adding private matches. Check literal queries, partial words and unit alternatives in memory and on PostgreSQL. Granting the partition makes the additional hits searchable. Invalidating the sources must restore the original results even while the old postings exist.
 - [Complementary derived injection](testdata/complementary_derived_injection.json) and [novel derived deduplication](testdata/novel_derived_dedup.json) verify that provenance-grounded derived memories rescue uncovered overflow facts without duplicating already-visible verbatim turns or crowding out primary segments.
+- [Rerank channel order](testdata/rerank_channels.json) fixes channel coverage, stable ties, duplicate and empty suppression, and the exact text sent to each stage. The service tests also check that sorting retains references to the original records. The 24 retrieval smoke cases and thresholds stay unchanged.
+- [Context admission](testdata/context_admission.json) checks short statements under pressure, distinct replies to repeated requests, unique replies without query terms, exact source links and direct matches in an authorized window. Compare both prompt layouts at exact byte and token boundaries, including overlaps and mixed record types. For each omitted reply, verify the entire text in a retained assistant turn. Count query embeddings, entity extraction and prefix warmups once per injection, including when multiple retrieval views run. Test two simultaneous requests and a failed request separately.
+- The [query usage smoke case](testdata/context_admission.json) checks one receipt across all views even on a miss, an independent read after a write, zero on blank, lexical-only and known-time reads, and explicit denial on an effective-time read. In order, the four embedding outcomes are a failed call, a zero count, an empty vector and a rejected vector. Neither a query-length estimate nor the number of hits supplies a receipt.
+  Its workspace expansion case checks score inheritance across revisions in
+  both stores. A different subject, private partition, applicability or key
+  with the same normalized spelling must leave the visible head and its
+  history unchanged. For performance comparisons keep the clock and seed
+  set fixed. Compare ranked IDs, scores, source references and revision paths
+  before comparing SQL counts and end-to-end retrieval latency.
+  Packet construction must also reject an out-of-scope record or source
+  reference before rendering, even when neighbor expansion is disabled.
 - [Source access cases](testdata/source_access.json) verify Actor/Agent private partition visibility and live revocation.
 - `testdata/daily_chat/daily_chat_dev_v1.json` and `testdata/daily_chat/daily_chat_dev_v2.json`: repo-native multilingual daily-chat suite (development splits; sealed held-out split remains in private ignored storage). See [Daily-chat multilingual suite](#daily-chat-multilingual-suite).
 - Raw LOCOMO data is not committed to this repository.
@@ -30,7 +42,7 @@ Run these checks from the repository root without a provider or external dataset
 
 ```sh
 cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-service --lib memory::
-cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-service --test injection_user_turns
+cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-service --test injection_user_turns --test linked_evidence
 cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-service --test scoring_rerank_memory_tests graph_evidence
 cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-service --test scoring_rerank_memory_tests summary::
 cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-store --test measurement_lookup --test graph_scope
@@ -463,12 +475,30 @@ run. Extra generation is ineligible for the equal-cost acceptance check.
 
 `MEMSTATION_EVAL_CONTEXT_FORMAT=evidence` enables request-local labels.
 `MEMSTATION_EVAL_SOURCE_NEIGHBOR_TURNS` defaults to zero. A radius of one or
-two is valid only for evidence format. The production evidence reader uses
-verified positions from the same window and revision. Direct citations take
-priority. Already displayed segment turns are excluded from hydration and
-previously admitted records keep their space. The final budget includes all
-labels and added text. Unverified anchors fail closed. Scoring resolves the
-opaque labels to original references only after packing.
+two is valid only for evidence format. At zero, no originals are added.
+Otherwise the shared evidence reader verifies anchors and their immediate
+neighbors within the configured radius. The planner sees the first page.
+Admission preserves its records and labels before adding follow-up results.
+
+After the last search, spare space can admit remaining neighbors of the
+leading citation and direct matches among original messages explicitly
+linked by visible derived records. The latter can lie outside the neighbor
+radius. They require an independently authorized projection of the same
+window and revision, which observed replay supplies in memory. The gateway
+can read those segments in one batch for the selected conversations. Only
+the original query is used. Preserve uninterrupted speech as a unit across
+segment boundaries. Repeated terms, already displayed messages and partial
+references do not justify additional copies. Unverified windows fail closed.
+
+Charge the final UTF-8 lines including labels against the byte budget.
+After deferred neighbors, additional linked originals can use at most
+one fifth of the bytes already rendered. They must retain all subsequent
+messages in the same verified window, even across speakers. Report actual
+reader tokens separately, since filling spare bytes can increase cost.
+Resolve opaque labels to annotations only after packing. Compare first-page
+hashes, retained records, omitted replies, newly visible positions and
+per-group losses separately from answer accuracy. For timings, isolate
+packing, retrieval with injection, and end-to-end model latency.
 
 ### Frozen-context reading diagnostics
 
@@ -605,3 +635,85 @@ the generation, model, version, scope, content hash and actual vector recall
 on the selected backend. Retain that check with the plan. Missing or stale
 vectors disqualify the run. Keep readiness of frozen historical inputs separate
 from fresh ingestion results.
+
+The storage contract uses `testdata/vector_scope.json` to put the nearest
+vectors in an inaccessible partition and restrict the HNSW scan. A fresh
+connection must return all eligible public hits, exclude an obsolete revision
+and ignore other dimensions. The small public scope must break equal distances
+by node ID before truncation. Expand the scope beyond the HNSW search breadth
+and repeat the completeness check. Check that the bounded probe includes
+all requested types and only permitted partitions. An absent type must be
+visible immediately after an insert. Recheck tie ordering for that rare type
+and verify that an empty list of type restrictions allows all types. An
+underfilled search on a populated scope fails this check even if every write
+was acknowledged. Keep the existing 24 smoke queries and their thresholds.
+
+On a single connection that prefers generic plans, reuse a prepared KNN
+query with more private neighbors than the maximum initial search width.
+The large search must plan using its parameters and fill only eligible
+positions. Empty and small scopes must retain the session planning mode.
+Check the plan counters and verify that both commit and rollback restore
+all session settings before the connection returns to the pool.
+
+The exact-search fixture also inspects the production prepared statement
+under a generic plan. Each input vector conversion must run independently
+of the matched rows, including when the top-K sort refers to distance twice.
+Keep the existing serialized vector precision, scores and result order.
+
+On the exact distance path, also assert a single independent vector
+conversion for both ordering and output. Keep the original distance key
+and the node tie-breaker. The existing scores, precision, input binds
+and smoke expectations do not change.
+
+For indexed dimensions, check the bounded search scope after applying
+category and topic predicates. Include overlapping topic values, an
+intersection with a category, duplicate or differently cased inputs,
+an unseen version, a disallowed type, and matching private labels.
+Verify both the scoped count and the ordered visible results. Retain
+the golden smoke expectations for requests without these predicates.
+
+[Recorded segment times](testdata/segment_dates.json) must round-trip through
+both document ingestion and segment replacement. Verify that a later write
+does not move the recording date, that explicit session times survive, and
+that `updated_at` still records the write. Compare rendered timestamps as
+well as source positions when replaying across backends.
+
+Use the same fixture for summaries, impressions, facts and generic items.
+Keep the original recording time on conflict, retain a separate activity
+time, and verify that importing old facts does not backdate the time they
+became known. These storage checks leave the 24 smoke expectations unchanged.
+
+The `workspace_packet` fixture also checks that both evidence passes retain
+the resolved generation. A current source reader must receive no reads when
+originals are disabled or the requested time, actor, topic or category
+cannot be verified on the projected turns. Check the allowed case with the
+same reader and source. The 24 smoke cases and expectations are unchanged.
+
+The `linked_space` fixture probes the cost of a single unseen message.
+Only skip a source read when all unseen references are accounted for and
+none can fit by itself. An unknown part, version mismatch, incomplete
+projection or exact fit still requires the original check. Confirm that
+invalidating a source between selection and injection prevents its use
+even when the ranked pool still contains its earlier text. Preserve the
+smoke suite and compare both the bytes and the source mapping.
+
+The `linked_injection` case in [context admission](testdata/context_admission.json)
+checks the gateway after primary packing. Preserve all prior evidence and
+fit attributable excerpts into the remaining budget. Test the original
+role boundaries, revision, parts, scope and content hash independently.
+Require no source expansion when the request has no source access or no
+room. Keep the 24 smoke queries and existing acceptance thresholds.
+
+The `linked_statement` fixture checks uninterrupted speech in the same
+conversation, including corrections that do not repeat a term from the query.
+The gateway and observed reader must admit every unseen part of a linked
+statement together, or omit the whole addition. Check a missing reference,
+a tight budget, a change of speaker without a role change and anonymous
+messages. Include subsequent messages through the end of the verified
+window even after the speaker changes. Omit the optional addition when
+any subsequent message lacks a link or would overflow. Preserve every
+existing smoke query and expectation.
+
+The `linked_minimum` fixture measures the shortest admissible excerpt
+with the real renderer. Verify that one token less needs no storage
+lookup and that an exact fit remains eligible for a verified read.

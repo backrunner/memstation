@@ -14,11 +14,11 @@ use memstation_domain::{
 
 use crate::models::{
     APIKeyRecord, ActorRecord, BlobObject, ConversationFinalizeInput, ConversationStateUpdate,
-    DeletionEntry, DeletionIntent, DocumentBatch, EmbeddingIndexProfile, EntityNameMatch,
+    DeletionEntry, DeletionIntent, DocumentBatch, EmbeddingIndexProfile, EntityNameMatch, FactHead,
     KeyMemoryQuery, LexicalSearchInput, LinkProjection, MemoryGenerationCarry,
     MemoryGenerationSource, MemoryKeywordRecord, MemorySourceSnapshot, MemoryTombstone,
     ProviderCredentialRecord, SystemSettingRecord, TokenUsageRecord, VectorSearchInput,
-    VectorSearchResult, VectorUpsert,
+    VectorSearchResult, VectorUpsert, WorkspaceRead,
 };
 
 #[async_trait]
@@ -106,6 +106,24 @@ pub trait MemoryRepository: Send + Sync {
         include_segments: bool,
     ) -> DomainResult<Vec<MemoryDocument>>;
 
+    /// Load visible companions in one read, ordered by creation time and
+    /// document ID within each conversation. Seed order belongs to the service.
+    async fn load_workspace_conversations(
+        &self,
+        scope: WorkspaceRead<'_>,
+        conversation_ids: &[&str],
+        include_segments: bool,
+    ) -> DomainResult<Vec<MemoryDocument>>;
+
+    /// Load current, public original segments for authorized evidence expansion.
+    /// Return None on overflow, never a truncated projection.
+    async fn load_source_segments(
+        &self,
+        scope: WorkspaceRead<'_>,
+        conversation_ids: &[&str],
+        limit: usize,
+    ) -> DomainResult<Option<Vec<MemoryDocument>>>;
+
     async fn search(&self, input: SearchInput) -> DomainResult<SearchResult>;
 
     async fn search_keyword_matches(
@@ -122,12 +140,13 @@ pub trait MemoryRepository: Send + Sync {
         fact_id: &str,
     ) -> DomainResult<FactLineage>;
 
-    async fn list_fact_lineage_by_key(
+    /// Resolve multi-version chains in one snapshot. A normalized index key
+    /// may contain more than one chain. Only verified aliases may be remapped.
+    async fn load_workspace_fact_heads(
         &self,
-        user_id: &str,
-        generation_id: &str,
-        fact_key: &str,
-    ) -> DomainResult<FactLineage>;
+        scope: WorkspaceRead<'_>,
+        lineage_group_ids: &[&str],
+    ) -> DomainResult<Vec<FactHead>>;
 
     async fn match_entity_names(
         &self,

@@ -592,7 +592,7 @@ impl ConversationRepository for PostgresStore {
                     overlap_from_sequence, overlap_message_count,
                     content, content_hash, metadata, created_at, updated_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW(), NOW())
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, COALESCE($14, NOW()), NOW())
                 "#,
             )
             .bind(&seg_id)
@@ -608,6 +608,7 @@ impl ConversationRepository for PostgresStore {
             .bind(&seg.content)
             .bind(&seg.content_hash)
             .bind(&meta)
+            .bind((seg.created_at.timestamp() != 0).then_some(seg.created_at))
             .execute(&mut *tx)
             .await
             .map_err(|e| map_sqlx_err("replace_segments insert", e))?;

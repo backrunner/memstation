@@ -1,9 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use memstation_domain::{
-    FactLineage, KeyMemory, MemoryDocument, MemoryType, access_id, extract_doc_category,
-    extract_doc_topics, indexed_document_text, metadata_bool, metadata_string,
-    personal_workspace_id,
+    KeyMemory, MemoryDocument, MemoryType, access_id, extract_doc_category, extract_doc_topics,
+    indexed_document_text, metadata_bool, metadata_string, personal_workspace_id,
 };
 use serde_json::Value;
 
@@ -273,15 +272,20 @@ pub fn tokenize_weighted(text: &str) -> Vec<(String, f64)> {
 
 fn tokenize_weighted_inner(text: &str, filter_stopwords: bool) -> Vec<(String, f64)> {
     let mut out = Vec::new();
-    let mut current = String::new();
+    let mut word_start = None;
     let mut cjk_run: Vec<char> = Vec::new();
 
-    let flush_word = |buf: &mut String, out: &mut Vec<(String, f64)>| {
-        if buf.is_empty() {
-            return;
-        }
-        let raw = std::mem::take(buf);
-        let lowered = raw.to_lowercase();
+    let flush_word = |raw: &str, out: &mut Vec<(String, f64)>| {
+        // Borrow the original UTF-8 range. Only allocate a lowercase copy
+        // for mixed case or Unicode, whose case mapping can change length.
+        let plain = raw.is_ascii() && !raw.bytes().any(|b| b.is_ascii_uppercase());
+        let lower;
+        let lowered = if plain {
+            raw
+        } else {
+            lower = raw.to_lowercase();
+            &lower
+        };
         let trimmed = lowered.trim_matches(|c| c == '_' || c == '-');
         if trimmed.is_empty() {
             return;
@@ -291,8 +295,9 @@ fn tokenize_weighted_inner(text: &str, filter_stopwords: bool) -> Vec<(String, f
         }
 
         let has_sep = trimmed.contains('_') || trimmed.contains('-');
-        let has_camel =
-            raw.chars().any(|c| c.is_uppercase()) && raw.chars().any(|c| c.is_lowercase());
+        let has_camel = !plain
+            && raw.chars().any(|c| c.is_uppercase())
+            && raw.chars().any(|c| c.is_lowercase());
 
         if trimmed.chars().count() >= 2 {
             let norm = normalize_english_token(trimmed);
@@ -309,7 +314,7 @@ fn tokenize_weighted_inner(text: &str, filter_stopwords: bool) -> Vec<(String, f
                     }
                 }
             } else if has_camel {
-                for part in split_camel_case(&raw) {
+                for part in split_camel_case(raw) {
                     let pl = part.to_lowercase();
                     if pl.chars().count() >= 2
                         && pl != trimmed
@@ -342,19 +347,25 @@ fn tokenize_weighted_inner(text: &str, filter_stopwords: bool) -> Vec<(String, f
         run.clear();
     };
 
-    for ch in text.chars() {
-        if is_cjk(ch) {
-            flush_word(&mut current, &mut out);
-            cjk_run.push(ch);
-        } else if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+    for (offset, ch) in text.char_indices() {
+        let cjk = is_cjk(ch);
+        if !cjk && (ch.is_alphanumeric() || ch == '_' || ch == '-') {
             flush_cjk(&mut cjk_run, &mut out);
-            current.push(ch);
+            word_start.get_or_insert(offset);
+            continue;
+        }
+        if let Some(start) = word_start.take() {
+            flush_word(&text[start..offset], &mut out);
+        }
+        if cjk {
+            cjk_run.push(ch);
         } else {
-            flush_word(&mut current, &mut out);
             flush_cjk(&mut cjk_run, &mut out);
         }
     }
-    flush_word(&mut current, &mut out);
+    if let Some(start) = word_start {
+        flush_word(&text[start..], &mut out);
+    }
     flush_cjk(&mut cjk_run, &mut out);
 
     if !filter_stopwords && out.is_empty() {
@@ -433,6 +444,17 @@ pub fn extract_query_terms(query: &str) -> Vec<String> {
     extract_query_term_weights(query)
         .into_iter()
         .map(|(t, _)| t)
+        .collect()
+}
+
+/// Distinct literal hits in text order, borrowing the normalized query.
+/// Evidence selection needs neither weights nor a term table for non-hits.
+pub fn matching_query_terms<'a>(text: &str, query: &'a HashSet<String>) -> Vec<&'a str> {
+    let mut seen = HashSet::new();
+    tokenize_weighted(text)
+        .into_iter()
+        .filter_map(|(word, _)| query.get(&word).map(String::as_str))
+        .filter(|&word| seen.insert(word))
         .collect()
 }
 
@@ -735,46 +757,6 @@ pub fn ensure_fact_lineage_metadata(mut doc: MemoryDocument) -> MemoryDocument {
     doc
 }
 
-/// Build a `FactLineage` summary from a slice of fact revisions in the same lineage group.
-pub fn build_fact_lineage(mut docs: Vec<MemoryDocument>) -> FactLineage {
-    if docs.is_empty() {
-        return FactLineage::default();
-    }
-    docs.sort_by(|a, b| {
-        let sa = revision_seq_from_metadata(&a.metadata);
-        let sb = revision_seq_from_metadata(&b.metadata);
-        sa.cmp(&sb)
-            .then_with(|| a.created_at.cmp(&b.created_at))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-
-    let head = docs
-        .iter()
-        .rev()
-        .find(|d| {
-            !metadata_bool(&d.metadata, "is_superseded")
-                && metadata_string(&d.metadata, "superseded_by_id").is_empty()
-        })
-        .unwrap_or_else(|| docs.last().expect("non-empty docs"));
-
-    let superseded_alias_node_ids: Vec<String> = docs
-        .iter()
-        .filter(|d| d.id != head.id)
-        .map(|d| d.node_id.clone())
-        .collect();
-
-    FactLineage {
-        fact_key: metadata_string(&head.metadata, "fact_key"),
-        lineage_group_id: metadata_string(&head.metadata, "lineage_group_id"),
-        revision_seq: revision_seq_from_metadata(&head.metadata),
-        generation_id: head.generation_id.clone(),
-        lineage_path: docs.iter().map(|d| d.id.clone()).collect(),
-        superseded_alias_node_ids,
-        revision_depth: docs.len() as i32,
-        current_head_id: head.id.clone(),
-    }
-}
-
 /// Extract keywords stored in document metadata (`metadata.keywords` or `fact_key`).
 pub fn extract_metadata_keywords(doc: &MemoryDocument) -> Vec<String> {
     let mut out = Vec::new();
@@ -798,6 +780,38 @@ pub fn extract_metadata_keywords(doc: &MemoryDocument) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_overlap_preserves_order_uniqueness_and_token_fallback() {
+        let queries = [
+            "",
+            "and the",
+            "Checked in",
+            "喜欢吃梨",
+            "日記",
+            "찾는 단어",
+            "AC-21 useID",
+            "testé Straße",
+            "🚲",
+            "running runner testing 12 3",
+        ];
+        for query in queries {
+            let terms: HashSet<_> = extract_query_terms(query).into_iter().collect();
+            for text in queries.into_iter().chain([
+                "UseID ac-21, AC-21, useId",
+                "日記 吃梨吃梨 and 梨",
+                "the and the",
+                "checked checked Checking",
+                "12-20 ran testing running runner test",
+            ]) {
+                let expected: Vec<_> = extract_query_terms(text)
+                    .into_iter()
+                    .filter(|t| terms.contains(t))
+                    .collect();
+                assert_eq!(matching_query_terms(text, &terms), expected);
+            }
+        }
+    }
 
     #[test]
     fn inflection_normalizer_aligns_variants_without_mangling_proper_nouns() {

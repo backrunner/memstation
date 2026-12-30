@@ -12,6 +12,7 @@ use reqwest::Method;
 
 mod neighbors;
 mod proof;
+pub(super) use neighbors::EvidenceDraft;
 
 // Pin only evaluation settings. Credentials, provider URLs and unrelated
 // administrative fields must never be carried into a pipeline manifest.

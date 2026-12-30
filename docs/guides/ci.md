@@ -50,6 +50,9 @@ uses the second database to check simultaneous startup and idempotent reruns.
 The storage script explicitly runs the ignored PostgreSQL and Redis tests.
 These cover conversation and usage transactions, source revisions, candidate
 approval, lexical and vector retrieval, and recovery after a lost delivery.
+The linked-source test ingests messages, seals the window, stores a summary
+and a segment, and checks the precise turns added to the prompt. It edits a
+message, then verifies that the old segment can no longer supply an excerpt.
 The lexical cases check exact unit weights and confirm that restricted
 postings cannot change visible scores or displace a match at the result limit.
 The graph cases check both endpoints before the edge limit. A private or

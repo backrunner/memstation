@@ -1,0 +1,20 @@
+{
+  "selection": [
+    {"case":"tail after position 64","ranges":[[1,64]],"candidate":[1,65],"keep":true},
+    {"case":"second revision","ranges":[[1,10]],"candidate":[5,8],"other_revision":true,"keep":true},
+    {"case":"partial citation","ranges":[[1,1]],"candidate":[1,1],"partial":true,"keep":true},
+    {"case":"overlap covers all","ranges":[[2,7],[4,12]],"candidate":[3,11],"keep":false},
+    {"case":"union covers all","ranges":[[2,7],[8,12]],"candidate":[4,9],"keep":false},
+    {"case":"missing internal turn","ranges":[[1,64],[66,70]],"candidate":[1,70],"keep":true},
+    {"case":"long prefix already seen","ranges":[[1,200]],"candidate":[105,125],"keep":false},
+    {"case":"large end","ranges":[[1,2147483646]],"candidate":[1,2147483647],"keep":true},
+    {"case":"untrusted bounds","ranges":[[9223372036854775807,9223372036854775807]],"candidate":[1,2],"keep":true}
+  ],
+  "anchors": [
+    {"case":"same turn","revision":5,"sequence":5,"score":0.64},
+    {"case":"later turn","revision":5,"sequence":116,"score":0.64},
+    {"case":"next message","revision":5,"sequence":121,"score":0.62},
+    {"case":"new revision","revision":6,"sequence":5,"score":0.62},
+    {"case":"invalid position","revision":5,"sequence":2147483648,"score":0.62}
+  ]
+}

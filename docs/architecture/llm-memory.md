@@ -27,6 +27,8 @@
 6. 检索索引由统一的 `memory_search_docs` + `memory_search_postings` 倒排 Okapi BM25、高维 `halfvec` HNSW（启用 `hnsw.iterative_scan` 与动态 `ef_search`）、实体倒排和有界图扩展组成；Fact 在 Embedding、BM25 与 Cross-Encoder 重排视图中自动附带 `category` / `topics` / `subject` / `fact_key` / 有效期结构化头，并通过 RRF 多路融合进入宽池级联重排。`categories` / `topics` 仅作为调用方显式传入的软过滤条件，开放检索不裁切跨主题事实。
 7. Key Memory 仅引用本次已经验证的 Fact，从允许键中选择更新；没有值得记忆的信息可以返回空结果，不强行构造画像。
 
+PostgreSQL 检索要求节点向量处于 `ready` 状态，且 `embedding_revision` 与节点当前 `revision` 一致。读取事务在实际查询连接上设置迭代扫描。若过滤后不足 K 条，在同一条 SQL 里对相同权限、版本和维度的候选按距离精确排序。授权范围内只有少量记录时，结果可以少于 K 条。近似索引已返回 K 条时仍需单独测量最近邻召回率。
+
 保留的确定性处理负责权限、来源序列化、分块、稳定 ID、引用验证、图结构完整性、时间衰减计算、排序和 Token 装包。这些处理不承担语义事实生成。更大的 `decay_factor` 表示遗忘更慢。
 
 ## 失败与重试

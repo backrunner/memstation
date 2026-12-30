@@ -1,0 +1,8 @@
+{
+  "text": "user: The rehearsal starts next week.",
+  "recorded": "2021-07-12T19:05:44-04:00",
+  "session_started_at": "2021-07-12T18:35:12-04:00",
+  "expected_record_utc": "2021-07-12T23:05:44Z",
+  "activity": "2021-07-10T03:15:00Z",
+  "derived": ["summary", "impression", "fact", "task"]
+}

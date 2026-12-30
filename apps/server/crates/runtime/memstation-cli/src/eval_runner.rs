@@ -7745,27 +7745,53 @@ fn pack_pipeline_context_evidence(
     docs: &[MemoryDocument],
     budget: usize,
 ) -> (String, Vec<MemoryDocument>, HashMap<String, String>) {
-    // Request-local opaque source labels `[S1]`, `[S2]`, ...; dataset IDs never reach the reader.
-    let mut out = String::new();
-    let mut selected = Vec::new();
-    let mut source_ids = HashMap::new();
-    let mut seen = HashSet::new();
-    for doc in docs {
-        let text = memstation_service::memory::format_attributed_evidence_line(doc);
-        if text.is_empty() || seen.contains(&doc.id) {
-            continue;
+    let mut packet = (String::new(), Vec::new(), HashMap::new());
+    append_pipeline_context_evidence(&mut packet, docs, budget);
+    packet
+}
+
+fn append_pipeline_context_evidence(
+    packet: &mut (String, Vec<MemoryDocument>, HashMap<String, String>),
+    docs: &[MemoryDocument],
+    budget: usize,
+) {
+    append_pipeline_context_groups(packet, docs.iter().map(std::slice::from_ref), budget);
+}
+
+fn append_pipeline_context_groups<'a>(
+    (out, selected, source_ids): &mut (String, Vec<MemoryDocument>, HashMap<String, String>),
+    groups: impl IntoIterator<Item = &'a [MemoryDocument]>,
+    budget: usize,
+) {
+    // Request-local opaque source labels. Only accepted lines consume a label.
+    let mut seen: HashSet<_> = selected.iter().map(|d| d.id.clone()).collect();
+    let mut staged: Vec<(String, &MemoryDocument, String)> = Vec::new();
+    'group: for group in groups {
+        staged.clear();
+        let mut used = out.len();
+        for doc in group {
+            if seen.contains(&doc.id) || staged.iter().any(|(_, d, _)| d.id == doc.id) {
+                continue;
+            }
+            let text = memstation_service::memory::format_attributed_evidence_line(doc);
+            if text.is_empty() {
+                continue 'group;
+            }
+            let label = format!("S{}", selected.len() + staged.len() + 1);
+            let line = format!("[{label}] ({}) {text}\n", doc.memory_type.as_str());
+            used += line.len();
+            if used > budget {
+                continue 'group;
+            }
+            staged.push((label, doc, line));
         }
-        let label = format!("S{}", selected.len() + 1);
-        let line = format!("[{label}] ({}) {text}\n", doc.memory_type.as_str());
-        if out.len() + line.len() > budget {
-            continue;
+        for (label, doc, line) in staged.drain(..) {
+            seen.insert(doc.id.clone());
+            out.push_str(&line);
+            source_ids.insert(label, doc.id.clone());
+            selected.push(doc.clone());
         }
-        seen.insert(doc.id.clone());
-        out.push_str(&line);
-        source_ids.insert(label, doc.id.clone());
-        selected.push(doc.clone());
     }
-    (out, selected, source_ids)
 }
 
 fn build_control_context(
@@ -9013,191 +9039,182 @@ pub async fn run_locomo_pipeline(args: &EvalLocomoPipelineArgs) -> Result<Locomo
                                 cur.error = format!("ingestion incomplete: {ie}");
                             } else {
                                 cur.error.clear();
-                                let ctx_res: Result<()> =
-                                    async {
-                                        if pipeline_control_mode(mode) {
-                                            let (ctx_text, refs) = build_control_context(
-                                                sample,
-                                                q,
-                                                mode,
-                                                args.oracle_context_bytes,
-                                                args.oracle_neighbor_turns,
-                                            )?;
-                                            cur.context_bytes = ctx_text.len();
-                                            cur.context_documents = refs.len();
-                                            cur.context = ctx_text;
-                                            cur.source_refs = refs;
-                                        } else if let Some(replay) = &replay {
-                                            let t0 = Instant::now();
-                                            let search_body = match mode.as_str() {
-                                                "raw" => json!({
-                                                    "query": q.query,
-                                                    "top_n": args.top_n,
-                                                    "include_segments": true,
-                                                    "memory_types": ["segment"],
-                                                }),
-                                                "derived" => json!({
-                                                    "query": q.query,
-                                                    "top_n": args.top_n,
-                                                    "include_segments": false,
-                                                }),
-                                                _ => json!({
-                                                    "query": q.query,
-                                                    "top_n": args.top_n,
-                                                    "include_segments": true,
-                                                    "include_conversation": true,
-                                                }),
-                                            };
-                                            let search_res =
-                                                replay.search(&sources, &search_body).await?;
-                                            cur.search_millis = t0.elapsed().as_secs_f64() * 1000.0;
-                                            cur.entity_recall = search_res.entity_recall.clone();
-                                            if let Some(diag) = &search_res.rerank {
-                                                cur.rerank =
-                                                    serde_json::from_value(diag.clone())
-                                                        .context("invalid rerank diagnostics")?;
-                                            }
-                                            cur.retrieval =
-                                                Some(serde_json::to_value(&search_res)?);
-                                            let pass1_pool = search_res.memories;
+                                let ctx_res: Result<()> = async {
+                                    if pipeline_control_mode(mode) {
+                                        let (ctx_text, refs) = build_control_context(
+                                            sample,
+                                            q,
+                                            mode,
+                                            args.oracle_context_bytes,
+                                            args.oracle_neighbor_turns,
+                                        )?;
+                                        cur.context_bytes = ctx_text.len();
+                                        cur.context_documents = refs.len();
+                                        cur.context = ctx_text;
+                                        cur.source_refs = refs;
+                                    } else if let Some(replay) = &replay {
+                                        let t0 = Instant::now();
+                                        let search_body = match mode.as_str() {
+                                            "raw" => json!({
+                                                "query": q.query,
+                                                "top_n": args.top_n,
+                                                "include_segments": true,
+                                                "memory_types": ["segment"],
+                                            }),
+                                            "derived" => json!({
+                                                "query": q.query,
+                                                "top_n": args.top_n,
+                                                "include_segments": false,
+                                            }),
+                                            _ => json!({
+                                                "query": q.query,
+                                                "top_n": args.top_n,
+                                                "include_segments": true,
+                                                "include_conversation": true,
+                                            }),
+                                        };
+                                        let search_res =
+                                            replay.search(&sources, &search_body).await?;
+                                        cur.search_millis = t0.elapsed().as_secs_f64() * 1000.0;
+                                        cur.entity_recall = search_res.entity_recall.clone();
+                                        if let Some(diag) = &search_res.rerank {
+                                            cur.rerank = serde_json::from_value(diag.clone())
+                                                .context("invalid rerank diagnostics")?;
+                                        }
+                                        cur.retrieval = Some(serde_json::to_value(&search_res)?);
+                                        let pass1_pool = search_res.memories;
 
-                                            let t_ev1 = Instant::now();
-                                            let (
-                                                mut final_text,
-                                                mut final_selected,
-                                                mut final_src_ids,
-                                            ) = if args.context_format == "evidence" {
-                                                sources
-                                                    .evidence(
-                                                        &replay.access.scope,
-                                                        &pass1_pool,
-                                                        args.context_bytes,
-                                                        args.source_neighbor_turns,
-                                                    )
-                                                    .await?
-                                            } else {
-                                                let (t, s) = pack_pipeline_context_plain(
+                                        let t_ev1 = Instant::now();
+                                        let mut draft = if args.context_format == "evidence" {
+                                            sources
+                                                .evidence(
+                                                    &replay.access.scope,
                                                     &pass1_pool,
                                                     args.context_bytes,
-                                                );
-                                                (t, s, HashMap::new())
-                                            };
-                                            let mut ev_millis =
-                                                t_ev1.elapsed().as_secs_f64() * 1000.0;
-
-                                            if let Some(pcfg) = &planner_cfg {
-                                                let preview = truncate_utf8_prefix(
-                                                    &final_text,
-                                                    args.context_bytes.min(32_000),
-                                                );
-                                                let queries = plan_queries(
-                                                    &model_http,
-                                                    pcfg,
-                                                    &q.query,
-                                                    preview,
-                                                    &mut cur,
+                                                    args.source_neighbor_turns,
                                                 )
-                                                .await?;
-                                                let mut followup_lists: Vec<Vec<MemoryDocument>> =
-                                                    Vec::with_capacity(queries.len());
-                                                for query in queries {
-                                                    let mut body = search_body.clone();
-                                                    body["query"] = json!(query);
-                                                    let t = Instant::now();
-                                                    let result =
-                                                        replay.search(&sources, &body).await;
-                                                    cur.search_millis +=
-                                                        t.elapsed().as_secs_f64() * 1000.0;
-                                                    let followup = result?;
-                                                    cur.followup_retrievals
-                                                        .push(serde_json::to_value(&followup)?);
-                                                    if !followup.memories.is_empty() {
-                                                        followup_lists.push(followup.memories);
-                                                    }
-                                                }
+                                                .await?
+                                        } else {
+                                            let (t, s) = pack_pipeline_context_plain(
+                                                &pass1_pool,
+                                                args.context_bytes,
+                                            );
+                                            observed::EvidenceDraft::new(
+                                                (t, s, HashMap::new()),
+                                                args.context_bytes,
+                                                0,
+                                            )
+                                        };
+                                        let mut ev_millis = t_ev1.elapsed().as_secs_f64() * 1000.0;
 
-                                                if !followup_lists.is_empty() {
-                                                    let t_ev2 = Instant::now();
-                                                    if args.context_format == "evidence" {
-                                                        let (t, s, ids) = sources
-                                                            .evidence_with_followup(
-                                                                &replay.access.scope,
-                                                                &pass1_pool,
-                                                                (&final_text, final_selected),
-                                                                &followup_lists,
-                                                                args.context_bytes,
-                                                                args.source_neighbor_turns,
-                                                            )
-                                                            .await?;
-                                                        final_text = t;
-                                                        final_selected = s;
-                                                        final_src_ids = ids;
-                                                    } else {
-                                                        let mut seen_ids: HashSet<String> =
-                                                            final_selected
-                                                                .iter()
-                                                                .map(|d| d.id.clone())
-                                                                .collect();
-                                                        let max_len = followup_lists
-                                                            .iter()
-                                                            .map(Vec::len)
-                                                            .max()
-                                                            .unwrap_or(0);
-                                                        let mut combined = final_selected;
-                                                        for idx in 0..max_len {
-                                                            for list in &followup_lists {
-                                                                if let Some(doc) = list.get(idx)
-                                                                    && !doc.id.is_empty()
-                                                                    && seen_ids
-                                                                        .insert(doc.id.clone())
-                                                                {
-                                                                    combined.push(doc.clone());
-                                                                }
+                                        if let Some(pcfg) = &planner_cfg {
+                                            let preview = truncate_utf8_prefix(
+                                                &draft.packet.0,
+                                                args.context_bytes.min(32_000),
+                                            );
+                                            let queries = plan_queries(
+                                                &model_http,
+                                                pcfg,
+                                                &q.query,
+                                                preview,
+                                                &mut cur,
+                                            )
+                                            .await?;
+                                            let mut followup_lists: Vec<Vec<MemoryDocument>> =
+                                                Vec::with_capacity(queries.len());
+                                            for query in queries {
+                                                let mut body = search_body.clone();
+                                                body["query"] = json!(query);
+                                                let t = Instant::now();
+                                                let result = replay.search(&sources, &body).await;
+                                                cur.search_millis +=
+                                                    t.elapsed().as_secs_f64() * 1000.0;
+                                                let followup = result?;
+                                                cur.followup_retrievals
+                                                    .push(serde_json::to_value(&followup)?);
+                                                if !followup.memories.is_empty() {
+                                                    followup_lists.push(followup.memories);
+                                                }
+                                            }
+
+                                            if !followup_lists.is_empty() {
+                                                let t_ev2 = Instant::now();
+                                                if args.context_format == "evidence" {
+                                                    draft = sources
+                                                        .evidence_with_followup(
+                                                            &replay.access.scope,
+                                                            &pass1_pool,
+                                                            draft,
+                                                            &followup_lists,
+                                                        )
+                                                        .await?;
+                                                } else {
+                                                    let mut seen_ids: HashSet<String> = draft
+                                                        .packet
+                                                        .1
+                                                        .iter()
+                                                        .map(|d| d.id.clone())
+                                                        .collect();
+                                                    let max_len = followup_lists
+                                                        .iter()
+                                                        .map(Vec::len)
+                                                        .max()
+                                                        .unwrap_or(0);
+                                                    let mut combined = draft.packet.1;
+                                                    for idx in 0..max_len {
+                                                        for list in &followup_lists {
+                                                            if let Some(doc) = list.get(idx)
+                                                                && !doc.id.is_empty()
+                                                                && seen_ids.insert(doc.id.clone())
+                                                            {
+                                                                combined.push(doc.clone());
                                                             }
                                                         }
-                                                        let has_derived =
-                                                            combined.iter().any(|d| {
-                                                                d.memory_type != MemoryType::Segment
-                                                            });
-                                                        let extra_budget = if args.context_bytes
-                                                            > 16_000
-                                                        {
+                                                    }
+                                                    let has_derived = combined.iter().any(|d| {
+                                                        d.memory_type != MemoryType::Segment
+                                                    });
+                                                    let extra_budget =
+                                                        if args.context_bytes > 16_000 {
                                                             (args.context_bytes - 16_000).min(8_000)
                                                         } else {
                                                             1_250
                                                         };
-                                                        let cap = if has_derived {
-                                                            final_text
-                                                                .len()
-                                                                .saturating_add(extra_budget)
-                                                                .min(args.context_bytes)
-                                                        } else {
-                                                            args.context_bytes
-                                                        };
-                                                        let (t, s) = pack_pipeline_context_plain(
-                                                            &combined, cap,
-                                                        );
-                                                        final_text = t;
-                                                        final_selected = s;
-                                                    }
-                                                    ev_millis +=
-                                                        t_ev2.elapsed().as_secs_f64() * 1000.0;
+                                                    let cap = if has_derived {
+                                                        draft
+                                                            .packet
+                                                            .0
+                                                            .len()
+                                                            .saturating_add(extra_budget)
+                                                            .min(args.context_bytes)
+                                                    } else {
+                                                        args.context_bytes
+                                                    };
+                                                    let (t, s) =
+                                                        pack_pipeline_context_plain(&combined, cap);
+                                                    draft.packet.0 = t;
+                                                    draft.packet.1 = s;
                                                 }
+                                                ev_millis += t_ev2.elapsed().as_secs_f64() * 1000.0;
                                             }
-
-                                            cur.context = final_text;
-                                            cur.context_documents = final_selected.len();
-                                            cur.source_refs =
-                                                sources.rendered_refs(&final_selected);
-                                            if args.context_format == "evidence" {
-                                                cur.context_source_ids = final_src_ids;
-                                            }
-                                            cur.evidence_millis = ev_millis;
-                                            cur.context_bytes = cur.context.len();
                                         }
-                                        Ok(())
+
+                                        let t_finish = Instant::now();
+                                        let (final_text, final_selected, final_src_ids) = draft
+                                            .finish(&sources, &replay.access.scope, &q.query)?;
+                                        ev_millis += t_finish.elapsed().as_secs_f64() * 1000.0;
+                                        cur.context = final_text;
+                                        cur.context_documents = final_selected.len();
+                                        cur.source_refs = sources.rendered_refs(&final_selected);
+                                        if args.context_format == "evidence" {
+                                            cur.context_source_ids = final_src_ids;
+                                        }
+                                        cur.evidence_millis = ev_millis;
+                                        cur.context_bytes = cur.context.len();
                                     }
-                                    .await;
+                                    Ok(())
+                                }
+                                .await;
 
                                 if let Err(err) = ctx_res {
                                     cur.error = err.to_string();

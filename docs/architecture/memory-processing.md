@@ -109,6 +109,22 @@ switching generations. An incomplete build or changed revision leaves the
 current generation in place. With pgvector the write and the transition to
 `ready` share one conditional database statement.
 
+## Current search and fact revisions
+
+The search engine resolves the user, workspace and generation before expanding
+results. It reads companions for all seeded conversations in one batch, then
+applies the original seed order and scoring rules. The segment policy applies
+to the batch. Private partitions and invalidated records stay outside this
+workspace read.
+
+Current searches load revision identifiers and scope fields for all matching
+fact groups in a separate batch. A normalized group narrows the index lookup.
+The original fact key, subject actors and applicability must also agree.
+Only verified aliases transfer scores to a visible current version. This keeps
+unrelated records distinct even when punctuation in their keys normalizes to
+the same value. Read errors propagate to the caller. Historical queries with
+`as_of` or `known_at` retain the requested time boundary and skip this step.
+
 ## User turns in injected context
 
 The gateway selects whole records and complete user messages from up to 128
@@ -122,15 +138,26 @@ under default `<= 2,048`-token budgets, and filters derived candidates by
 retrieval relevance against the leading hit so off-topic companions do not
 enter primary slots. It first packs `KeyMemory` and verbatim segments,
 suppresses non-superseding derived records whose cited `source_quotes` are
-already visible verbatim in the packed segments of the same conversation,
+already visible verbatim at the cited positions in the same conversation,
+partition, generation and revision,
 prioritizes distinct uncovered conversations in spare slack before trading
 space under a `<= 20%` complementary cap (`<= 128` tokens per item, `<= 6`
 items), and tags derived lines with `recorded`, `scope`, and non-active
 `status` provenance.
 
-Token usage is estimated conservatively as the larger of UTF-8 bytes divided by
+Search and injection report `query_embedding_tokens` once per request from the
+completed query embedding, including a miss or a subsequent vector-store error.
+A lexical-only search, an empty query or a missing receipt reports zero. This
+field describes the returned usage, not a provider billing record. Effective-time
+searches use the same accounting and propagate explicit access denials.
+Known-time searches skip current vectors.
+
+Context usage is estimated conservatively as the larger of UTF-8 bytes divided by
 four (rounded up) and twice the whitespace-delimited word count. Headers, dates,
 speaker labels and reading guidance count toward the same budget.
+Independent segments are charged one numbered row at a time using the same
+headers and text as the final renderer. A typed section or a possible overlap
+in a shared revision triggers a full rendering to account for changed rows.
 
 Indexing records structured user and assistant message spans in `user_turn_spans`
 and `assistant_turn_spans`, storing the original 1-based sequence number and
@@ -145,7 +172,86 @@ revision, reserving up to one third of the excerpt allowance for compact
 conversation openings when space permits. Excerpts use request-local opaque
 conversation labels (`C1`, `C2`, ...) and conversation-local speaker ordinals
 (`C1-P1`), carry `excerpt_sequences` on their returned view documents, and
-never mutate stored records or search results.
+keep only the quoted positions' source links, speakers and times. A view does
+not inherit the original segment's span offsets or claim a continuous range.
+Stored records and search results keep the complete text.
+
+Use recorded message times when present. A segment's explicit
+`session_started_at` takes precedence over its recorded `created_at`.
+Both stores preserve a nonzero recording time on import for segments,
+summaries, impressions, facts and generic items. Upserts retain the first
+recording time. Replacing segments uses the recorded times on the new rows.
+An explicit `activity_at` drives recency. The write clock belongs in
+`updated_at`. Fact history records when a revision became known at write
+time, even on historical imports. Existing rows cannot recover missing
+source timestamps without the original records.
+
+An authorized source reader must return the original role-prefixed text,
+one-based message position, conversation revision and all message parts
+in order. Partial or inconsistent references cannot supply an original turn.
+Key Memory stays bound to the principal and cannot open a source window.
+
+When a primary segment cannot fit, the gateway can compare this layout with
+a second one using the same ranked candidates. The first segment stays whole.
+Later exchanges can release space only when structured spans account for every
+message and the user request itself matches the query. The gateway protects
+short replies, new numeric values, matches found only in the reply and distinct
+replies to the same normalized request. It keeps trailing user corrections.
+It also requires the exact same assistant message in an earlier retained
+exchange with verified boundaries. A quotation inside a user statement
+cannot satisfy this condition. The excerpt omits the repeated occurrence
+and its attribution, so its source view must exclude those positions.
+
+The second layout must preserve every user turn from shortened records and
+every excerpt already shown, add a direct match and admit more additional user
+turns than the number of replies omitted. It must fit within both the original
+rendered byte count and token estimate, including guidance and attribution.
+Neither layout changes retrieval ranking, queries or model calls.
+
+### Linked originals
+
+Both evidence passes retain the caller's resolved generation and source
+access. Only an explicitly source-enabled projection can hydrate original
+turns. Current-turn readers skip additional reads for historical queries,
+time ranges, time tiers and actor, topic or category filters, since they
+cannot verify those conditions on adjacent messages. Existing authorized
+records still follow the configured evidence budget. An empty generation
+cannot authorize a generation-bound record.
+
+After primary packing, a gateway request with source access and spare space
+can look up originals linked to the selected derived memories. This adds at
+most one batched read of current, public segments for the same user, workspace
+and index generation. Pure segment requests, historical reads and Key Memory
+alone never initiate this read. Skip the read if the remaining budget
+cannot hold the heading, session stamp and one minimal attributed line.
+The authorized candidate pool may also rule out a read if verified message
+spans cover every unseen linked part and even the shortest individual quote
+would exceed the remaining space. An incomplete window or a possible fit
+keeps the entire batch. Candidate text alone can never authorize a quote.
+Skip the supplement if the result would exceed the 128-record candidate
+bound. A storage error fails the request.
+
+The gateway verifies the segment content hash, byte ranges, roles, speaker
+positions, conversation revision and complete message-part references.
+It skips ambiguous windows, gaps and conflicting overlaps. References on
+derived records restrict the eligible messages. Each original must also
+pass the segment read's access checks. The shared selector uses direct
+query terms that distinguish messages within this projection. It never
+sends another query to a model.
+
+An optional excerpt begins with the first message in the matched speaker's
+uninterrupted statement and continues to the end of the verified window.
+Adjacent anonymous messages of the same role stay together. The gateway
+and observed reader check each link and add the unseen messages in order,
+even across segments or changes of speaker. If the entire addition cannot
+be verified or does not fit, skip it. This preserves later corrections in
+that window. Updates in other windows may still be absent.
+
+Previously rendered evidence and its source mappings stay intact. Added
+excerpts retain the stored segment ID and the exact positions they show.
+The supplement can consume up to one fifth of the primary prompt's estimated
+tokens, subject to the original request limits and a 12 KiB excerpt limit.
+Measure the additional tokens and storage time separately from retrieval.
 
 ### Overlap between whole segments
 

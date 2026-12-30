@@ -7,6 +7,7 @@ pub mod graph_walk;
 mod ingestion;
 pub mod journal;
 pub mod lexical;
+mod lineage;
 pub mod memory_store;
 pub mod migrate;
 pub mod models;
@@ -162,11 +163,20 @@ mod tests {
         assert_eq!(lineage.lineage_path, vec!["fact-1", "fact-2"]);
         assert_eq!(lineage.superseded_alias_node_ids, vec!["node:fact:1"]);
 
-        let by_key = store
-            .list_fact_lineage_by_key("u1", "gen-1", "user.city")
+        let request = SearchInput {
+            user_id: "u1".into(),
+            workspace_id: ws.clone(),
+            generation_id: "gen-1".into(),
+            ..Default::default()
+        };
+        let scope = WorkspaceRead::from_search(&request).unwrap();
+        let heads = store
+            .load_workspace_fact_heads(scope, &[&lineage.lineage_group_id])
             .await
             .unwrap();
-        assert_eq!(by_key.current_head_id, "fact-2");
+        assert_eq!(heads.len(), 1);
+        assert_eq!(heads[0].node_id, "node:fact:2");
+        assert_eq!(heads[0].lineage, lineage);
 
         // Bi-temporal valid-at query: 10 days ago Seattle was valid; now Tokyo is valid.
         let past_facts = store
@@ -1808,5 +1818,141 @@ mod tests {
         );
 
         vector::scope_tests::check_scoped_search(&db_url, &pool, &uid, &ws).await;
+        check_segment_dates(&store, &uid, &ws, gen_id).await;
+        let before_import: chrono::DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        check_derived_dates(&store, &uid, &ws, gen_id).await;
+        let captures: Vec<chrono::DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT recorded_at FROM memory_fact_history WHERE user_id = $1 AND node_id = $2 ORDER BY recorded_at",
+        )
+        .bind(&uid)
+        .bind(format!("derived-fact-{uid}"))
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(captures.len(), 2);
+        assert!(captures[0] >= before_import);
+        assert!(captures[1] >= captures[0]);
+    }
+
+    #[tokio::test]
+    async fn in_memory_derived_dates() {
+        check_derived_dates(
+            &InMemoryStore::new(),
+            "archivist",
+            &personal_workspace_id("archivist"),
+            "gen",
+        )
+        .await;
+    }
+
+    async fn check_derived_dates(
+        store: &dyn MemoryRepository,
+        uid: &str,
+        ws: &str,
+        generation: &str,
+    ) {
+        let case: Value = serde_json::from_str(include_str!(
+            "../../../../tests/eval/testdata/segment_dates.json"
+        ))
+        .unwrap();
+        let recorded = case["recorded"]
+            .as_str()
+            .unwrap()
+            .parse::<chrono::DateTime<Utc>>()
+            .unwrap();
+        let activity = case["activity"]
+            .as_str()
+            .unwrap()
+            .parse::<chrono::DateTime<Utc>>()
+            .unwrap();
+        for kind in case["derived"].as_array().unwrap() {
+            let name = kind.as_str().unwrap();
+            let mut doc = MemoryDocument {
+                id: format!("derived-{name}-{uid}"),
+                node_id: format!("derived-{name}-{uid}"),
+                user_id: uid.into(),
+                workspace_id: ws.into(),
+                conversation_id: format!("archive-{uid}"),
+                generation_id: generation.into(),
+                memory_type: MemoryType::parse(name).unwrap(),
+                content: case["text"].as_str().unwrap().into(),
+                activity_at: Some(activity),
+                created_at: recorded,
+                ..Default::default()
+            };
+            for day in [0, 1] {
+                doc.created_at = recorded + Duration::days(day);
+                doc.content.push('!');
+                store.store_document(doc.clone()).await.unwrap();
+                let saved = store
+                    .get_document_in_generation(uid, generation, &doc.id, doc.memory_type.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(saved.activity_at, Some(activity), "{name} write {day}");
+                assert_eq!(saved.created_at, recorded, "{name} write {day}");
+                assert_eq!(saved.content, doc.content);
+                assert!(saved.updated_at > recorded);
+            }
+        }
+    }
+
+    async fn check_segment_dates(store: &PostgresStore, uid: &str, ws: &str, generation: &str) {
+        let case: Value = serde_json::from_str(include_str!(
+            "../../../../tests/eval/testdata/segment_dates.json"
+        ))
+        .unwrap();
+        let recorded = case["recorded"]
+            .as_str()
+            .unwrap()
+            .parse::<chrono::DateTime<Utc>>()
+            .unwrap();
+        let doc = MemoryDocument {
+            id: format!("import-{uid}"),
+            user_id: uid.into(),
+            node_id: format!("source-{uid}"),
+            workspace_id: ws.into(),
+            conversation_id: format!("archive-{uid}"),
+            generation_id: generation.into(),
+            memory_type: MemoryType::Segment,
+            content: case["text"].as_str().unwrap().into(),
+            created_at: recorded,
+            ..Default::default()
+        };
+        let read =
+            || store.get_document_in_generation(uid, generation, &doc.id, MemoryType::Segment);
+        for _ in 0..2 {
+            store.store_document(doc.clone()).await.unwrap();
+            let current = read().await.unwrap();
+            assert_eq!(json!(current.created_at), case["expected_record_utc"]);
+            assert!(current.updated_at > current.created_at);
+        }
+        let segment = ConversationSegment {
+            id: doc.id.clone(),
+            created_at: recorded,
+            content: doc.content.clone(),
+            metadata: HashMap::from([(
+                "session_started_at".into(),
+                case["session_started_at"].clone(),
+            )]),
+            ..Default::default()
+        };
+        store
+            .replace_segments(uid, &doc.conversation_id, generation, vec![segment])
+            .await
+            .unwrap();
+        let fresh = PostgresStore::new(store.pool().clone());
+        let restored = fresh
+            .get_document_in_generation(uid, generation, &doc.id, MemoryType::Segment)
+            .await
+            .unwrap();
+        assert_eq!(json!(restored.created_at), case["expected_record_utc"]);
+        assert_eq!(
+            restored.metadata["session_started_at"],
+            case["session_started_at"]
+        );
+        assert!(restored.updated_at > restored.created_at);
     }
 }

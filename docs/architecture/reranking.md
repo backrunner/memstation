@@ -2,6 +2,60 @@
 
 MemStation can score a bounded set of retrieved memories with a second model. Final ordering uses relevance with bounded importance and time adjustments. The model and candidate limits can be changed live in Manager. Generation, embeddings and reranking use separate provider scopes.
 
+## Vector candidates
+
+One injection resolves the active generation once. Its general, Key Memory
+and optional segment searches share query embedding, entity lookup, alias
+reads and reranker prefix warmup. This work belongs to one request and
+includes any errors. Separate requests start independently. Each view runs
+its own authorized lexical and vector searches, candidate selection,
+reranking and source checks. A shared query does not imply shared results.
+
+The PostgreSQL vector store checks the owner, workspace, partition, generation,
+model, version, dimension and live node revision before applying the result
+limit. The caller can restrict types, categories and topics. Key Memory keeps
+its generation-independent scope. The in-memory store also excludes vectors
+whose dimension differs from the query.
+
+For indexed dimensions the current read transaction sets the HNSW search
+breadth and requests strict iterative scans. A fresh connection may load
+pgvector only when it first reads a vector. The same round trip probes up
+to 1,001 active or current nodes of the requested types in the permitted
+workspace and partitions. An empty type list includes all types. If no
+matching node exists, the read ends at that snapshot without computing
+distances. This observation is never cached. Other filters such as
+generation or readiness can only reduce the eligible set at that snapshot.
+Scopes within the maximum search breadth (1,000 nodes) use exact distance
+and node ID ordering directly. Each search rechecks all filters, including
+live permissions and revisions. If a larger scope's index search yields fewer
+than requested, the same SQL statement sorts the eligible rows by exact
+distance with the same precision, including `halfvec` for large dimensions.
+An authorized scope containing fewer than K rows returns only those rows.
+A full K from HNSW is still approximate. Measure the additional work for
+small scopes and very restrictive filters when sizing an installation.
+
+For scopes larger than 1,000 matching nodes, the read transaction asks
+PostgreSQL to plan the vector query with the current parameters. This
+allows the planner to consider the partial index for the actual dimension
+and estimate the current filters. The setting ends with the transaction.
+The query vector is a bound text parameter converted in an uncorrelated
+scalar subquery. This allows generic plans to parse it outside the loop
+over matching rows. Stored values, six-decimal input formatting and
+dimension-specific distance precision remain the same.
+A category or topic constraint can reduce a large workspace to a small
+search. The bounded probe then requires a matching embedding version and
+applies the same normalized category and topic filters as the distance
+query. The count remains an upper bound. The distance query independently
+checks the live generation, model, revision, access and dimensions.
+A sufficiently large filtered set can still use approximate search.
+For an exact scan the inner query returns the same distance key it
+sorts on. The outer projection subtracts it from one for the score.
+This avoids a second distance calculation and preserves the original
+precision and node order, including ties at the limit.
+Indexed nearest-neighbor searches use the full candidate list width of
+1,000. This can increase time and memory consumption on large indexes.
+It does not increase the number of results returned to the caller.
+
 ## Configure in Manager
 
 1. Open **Settings → Models** or **Settings → System → Rerank**.
@@ -33,6 +87,7 @@ Persisted Manager provider overrides take precedence over environment defaults. 
 `memstation serve` embeds the pure-Rust `memstation-metal` (`objc2-metal`) GPU engine directly in-process so local Apple Silicon reranking and embeddings run out of the box with zero Python, zero C++, and zero MLX dependencies. On **macOS Apple Silicon (`aarch64-apple-darwin`)**, `auto` mode uses the in-process Metal engine:
 
 - **Reranking**: 128-entry / 256 MB byte-budgeted delta-only Query Prefix KV LRU caching (zero `static_kv` duplication, two-level `kv_norm_rope_pack_2level` packing) with non-blocking speculative prewarm overlapped with DB/entity recall (including Stage-2 overlap on cold cascades), automatic Metal 4.0 NAX `matmul2d` W8A8 (`INT8 × INT8 → INT32 → BF16`) with exact full-row orthogonal Hadamard/DHT rotation and shared-weight W8A16 prefix prefill + final-layer tail on Apple Silicon NAX GPUs (M5+, automatically falling back to Metal 3.1+ SIMD kernels + pure-MSL tiled Causal GQA FlashAttention SDPA on earlier Apple Silicon GPUs), split-K final-layer last-token SDPA, request-level exact-text deduplication, shared bounded Document Token-ID LRU across co-resident models sharing a tokenizer (with crash-safe periodic background disk persistence under `MEMSTATION_RERANK_LOCAL_CACHE_DIR`), L1 + Redis L2 batch (`MGET`/`MSET`) score caching with partial-hit cascade reuse, cross-request same-query coalescing, a 2-row FP32 classifier head, and opt-in bounded RAM + NVMe INT8 group-64 Document-Side KV persistence for dedicated Document-First fine-tuned checkpoints (`qwen3_reranker_docfirst`, never auto-enabled on stock Query-First checkpoints) executing all heterogeneous-length cached documents in **one batched Metal command buffer** via GPU-native INT8→BF16 dequantization (`kv_dequant_i8_pack_varlen_doc`) and variable-prefix FlashAttention (`flash_attn_causal_varlen_*`) with parallel NVMe reads and Stage-2 prefetch overlap.
+- In the shared Metal inference path, 128-wide causal attention skips padded query rows when a batch contains at least one entirely empty group of eight rows. The kernel uses the last valid key already available for each sequence. For dense batches and prefix prefill Metal specializes the same kernel without per-sequence bounds. Each retained row attends to the full prefix and its own causal history. The prompt, candidate budget, model precision and variable-prefix path for Document-First models are unchanged.
 - **Cache Observability & Controls**: `GET /api/admin/cache` and Manager's **Operations → Cache** view report live L1/L2 Redis status, rerank/embedding score cache hit rates, resident local Metal KV memory (`static_kv`, delta query KV, `TokenIDCache`, and `Doc-KV` RAM/NVMe hit rates), plus `POST /api/admin/cache/flush` and `POST /api/admin/cache/clear`. `GET /api/admin/stats/tokens` and Manager's **Statistics → Tokens** view report upstream prompt cache hit rate, cached input tokens, and cache creation writes.
 - **Embeddings (macOS Apple Silicon)**: Co-hosted local causal embedding inference (`mlx:mlx-community/Qwen3-Embedding-0.6B-mxfp8`, `4B`, `8B`, or local safetensors dirs), official asymmetric query instructions (`input_type=query` vs `document`) with BPE-verified static `query_prefix` KV caching, automatic Metal 4 NAX / Metal 3 SIMD acceleration with micro-batch preemption, last-layer last-token slicing, Matryoshka (`MEMSTATION_EMBEDDING_DIMENSIONS`) truncation before FP32 L2 normalization, and L1 + Redis L2 batch (`MGET`/`MSET`) vector caching.
 - **Priority GPU Scheduling & Cross-Process Sharing**: Interactive rerank and online query embeddings preempt background bulk document embedding between micro-batches. Standalone mode (`memstation reranker`) publishes a `0600` loopback descriptor (`local-mlx-runtime.json` alongside `MEMSTATION_RUNTIME_STATE_PATH`) so sibling `memstation worker` processes can share one Metal process without duplicating weights or contending on the GPU.
@@ -231,6 +286,8 @@ overlap. It cannot establish that two claims are true or describe one event.
 
 ## Candidate selection and evaluation
 
+The service orders borrowed candidates across channels. It formats each admitted record once, after checking for a nonempty node ID, nonblank content and a unique submission. Sorting keeps the full metadata and source references on the original document. The provider receives owned text for the bounded batch. Sequential promotion retains an input copy for the second stage. Provider calls, tie order, scoring and permissions are unchanged.
+
 Candidate collection, model admission and final Top N are separate. Successful
 inference admits only the fully scored pool; invalid batches preserve first-stage
 results. Dense and lexical channels each reserve a third of the bounded model pool
@@ -242,6 +299,8 @@ a proportional `max(4, limit / 5)` per-conversation derived anti-monopoly cap, a
 restatements and rewarding confident uncovered query terms without penalizing summaries or
 distinct-turn facts from the same session. The `preliminary` selection remains available for
 ablation. This is channel and stratum reservation, not RRF or BM25.
+
+Position-based boosts and duplicate discounts apply within one revision of the same conversation, user, workspace, partition and generation. A continuous passage is compared by its full inclusive range. The redundancy discount requires coverage of every position. A partial message cannot establish full coverage. The session-level relevance signal is independent of position matches.
 
 After constructing a model batch, debug `rerank.admission` reports `available`
 and `submitted` counts for three groups: `query_scored` has at least one positive

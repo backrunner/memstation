@@ -2,6 +2,38 @@ use super::*;
 use memstation_domain::{EventAcceptance, MessageSource, SourceRef};
 
 #[test]
+fn observed_statement_is_atomic_at_the_rendered_byte_boundary() {
+    let data: Value = serde_json::from_str(include_str!(
+        "../../../../../../tests/eval/testdata/context_admission.json"
+    ))
+    .unwrap();
+    let rows: Vec<_> = data["linked_statement"]["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(i, t)| MemoryDocument {
+            id: format!("confidential-{i}"),
+            content: t[1].as_str().unwrap().into(),
+            memory_type: MemoryType::Segment,
+            ..Default::default()
+        })
+        .collect();
+    let baseline = pack_pipeline_context_evidence(&rows[3..], usize::MAX);
+    let mut all = baseline.clone();
+    append_pipeline_context_evidence(&mut all, &rows[..3], usize::MAX);
+    assert_eq!(all.1.len(), 4);
+    let mut short = baseline.clone();
+    append_pipeline_context_groups(&mut short, [&rows[..3]], all.0.len() - 1);
+    assert_eq!(short, baseline);
+    let mut repeated = baseline;
+    append_pipeline_context_groups(&mut repeated, [&rows[..3], &rows[..3]], all.0.len());
+    assert_eq!(repeated, all);
+    assert!(!all.0.contains("confidential"));
+    assert_eq!(all.2["S4"], rows[2].id);
+}
+
+#[test]
 fn observed_followup_queries_are_strict_and_bounded() {
     for bad in [
         json!(null),
@@ -281,6 +313,38 @@ async fn observed_only_rendered_exact_segments_get_credit_including_overlap() {
         .verify(&conv, &snapshot, &view, &mut verified)
         .unwrap();
     verified.check(&history.scope, &view.documents).unwrap();
+    // A profile belongs to the principal, outside the indexing generation.
+    // Even if it carries a citation it cannot open a source window.
+    let mut profile = derived.clone();
+    profile.memory_type = MemoryType::KeyMemory;
+    profile.id = "profile".into();
+    profile.node_id = "profile-node".into();
+    profile.generation_id.clear();
+    profile.content = "An authorized profile field".into();
+    let (_, only_profile, _) = verified
+        .evidence(&history.scope, std::slice::from_ref(&profile), 8192, 1)
+        .await
+        .unwrap()
+        .finish(&verified, &history.scope, "workshop")
+        .unwrap();
+    assert_eq!(only_profile, [profile.clone()]);
+    let (_, with_profile, _) = verified
+        .evidence(&history.scope, &[profile.clone(), derived.clone()], 8192, 1)
+        .await
+        .unwrap()
+        .finish(&verified, &history.scope, "")
+        .unwrap();
+    assert_eq!(
+        verified.rendered_refs(&with_profile),
+        ["private-turn-a", "private-turn-b"]
+    );
+    profile.user_id = "another-account".into();
+    assert!(
+        verified
+            .evidence(&history.scope, &[profile], 8192, 1)
+            .await
+            .is_err()
+    );
     assert_eq!(
         verified.rendered_refs(&view.documents),
         ["private-turn-a", "private-turn-b", "private-turn-c"]
@@ -292,6 +356,7 @@ async fn observed_only_rendered_exact_segments_get_credit_including_overlap() {
     struct Case {
         radius: usize,
         rendered: Vec<String>,
+        one_byte_short: Vec<String>,
     }
     let cases: Vec<Case> = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -303,16 +368,51 @@ async fn observed_only_rendered_exact_segments_get_credit_including_overlap() {
         let (body, selected, ids) = verified
             .evidence(&history.scope, one, 8192, case.radius)
             .await
+            .unwrap()
+            .finish(&verified, &history.scope, "")
             .unwrap();
         assert_eq!(verified.rendered_refs(&selected), case.rendered);
         assert_eq!(ids.len(), case.rendered.len() + 1);
         assert!(!body.contains("private-") && !body.contains("derived-record"));
         assert_eq!(body.contains("工作坊九点开门"), case.radius > 0);
+        // The reader's opaque labels and the gateway's system prompt have
+        // different sizes. Admission must charge the actual final rendering.
+        let tight = verified
+            .evidence(&history.scope, one, body.len(), case.radius)
+            .await
+            .unwrap()
+            .finish(&verified, &history.scope, "")
+            .unwrap();
+        assert_eq!(tight.0, body);
+        assert_eq!(tight.2, ids);
+        let followup = verified
+            .evidence_with_followup(
+                &history.scope,
+                &[],
+                EvidenceDraft::new(Default::default(), body.len(), case.radius),
+                &[vec![derived.clone()]],
+            )
+            .await
+            .unwrap()
+            .finish(&verified, &history.scope, "")
+            .unwrap();
+        assert_eq!(followup.0, body);
+        assert_eq!(followup.2, ids);
+        let (short, shorter, _) = verified
+            .evidence(&history.scope, one, body.len() - 1, case.radius)
+            .await
+            .unwrap()
+            .finish(&verified, &history.scope, "")
+            .unwrap();
+        assert!(short.len() < body.len());
+        assert_eq!(verified.rendered_refs(&shorter), case.one_byte_short);
         // The retrieved segment already contains these turns. Do not spend the
         // reader's budget on another copy of the same source.
         let (text, pack, _) = verified
             .evidence(&history.scope, &view.documents, 8192, case.radius)
             .await
+            .unwrap()
+            .finish(&verified, &history.scope, "")
             .unwrap();
         let adjacent_copies = view
             .documents
@@ -328,16 +428,35 @@ async fn observed_only_rendered_exact_segments_get_credit_including_overlap() {
         let (body, _, _) = verified
             .evidence(&history.scope, lone, 8192, case.radius)
             .await
+            .unwrap()
+            .finish(&verified, &history.scope, "")
             .unwrap();
         assert_eq!(body.matches("工作坊九点开门").count(), 1);
         assert_eq!(verified.rendered_refs(&pack).len(), 3);
         let (text, pack, _) = verified
             .evidence(&history.scope, one, 82, case.radius)
             .await
+            .unwrap()
+            .finish(&verified, &history.scope, "")
             .unwrap();
         assert!(text.len() <= 82);
         assert!(verified.rendered_refs(&pack).is_empty());
     }
+    assert!(
+        verified
+            .evidence(&history.scope, std::slice::from_ref(&derived), 8192, 3)
+            .await
+            .is_err()
+    );
+    let source = &mut verified.windows.get_mut("w").unwrap()[0].refs[0];
+    let workspace = std::mem::replace(&mut source.workspace_id, "other-workspace".into());
+    assert!(
+        verified
+            .evidence(&history.scope, std::slice::from_ref(&derived), 8192, 1)
+            .await
+            .is_err()
+    );
+    verified.windows.get_mut("w").unwrap()[0].refs[0].workspace_id = workspace;
     let mut forged = derived.clone();
     forged
         .metadata

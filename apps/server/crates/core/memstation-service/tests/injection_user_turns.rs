@@ -8,12 +8,18 @@ use memstation_service::{
     EvidenceConfig, EvidenceOptions, MemoryEngine, MemoryGenerationService,
     build_conversation_segments,
     memory::{
-        build_injection_system_prompt, estimate_evidence_tokens, evidence::MEMORY_READING_GUIDANCE,
+        build_evidence_system_prompt, build_injection_system_prompt, estimate_evidence_tokens,
+        evidence::MEMORY_READING_GUIDANCE, pack_evidence, pack_injection_memories,
         pack_supplemental_turns,
     },
 };
 use memstation_store::{InMemoryStore, MemoryRepository, PostgresStore};
 use serde_json::json;
+
+#[path = "injection_user_turns/expansion.rs"]
+mod expansion;
+#[path = "injection_user_turns/query_work.rs"]
+mod query_work;
 
 fn input() -> SearchInput {
     let ws = personal_workspace_id("owner");
@@ -85,6 +91,86 @@ fn segments(messages: &[(MessageRole, &str)], max: usize, overlap: usize) -> Vec
 }
 
 #[test]
+fn mixed_prompt_budgets_match_exact_rendering_at_each_boundary() {
+    let mut docs = Vec::new();
+    for i in 1..=16 {
+        let mut doc = segments(
+            &[(MessageRole::User, &format!("orchard {i} \n🍏 先浇水"))],
+            256,
+            0,
+        )
+        .remove(0);
+        doc.id = format!("id-{i}");
+        doc.node_id = doc.id.clone();
+        doc.conversation_id = format!("conversation-{}", 17 - i);
+        doc.memory_type = match i {
+            2 => MemoryType::KeyMemory,
+            4 => MemoryType::Summary,
+            8 => MemoryType::Fact,
+            _ => MemoryType::Segment,
+        };
+        doc.metadata.insert("speaker".into(), json!("李"));
+        doc.metadata
+            .insert("message_speakers".into(), json!({"1": 1}));
+        doc.metadata.insert(
+            "session_started_at".into(),
+            json!(format!("2026-01-{:02}T12:30:00+08:00", 17 - i)),
+        );
+        docs.push(doc);
+    }
+    let mut extra = segments(
+        &[
+            (MessageRole::User, &"soil ".repeat(40)),
+            (MessageRole::Assistant, "keep the pot in the sun"),
+            (MessageRole::User, "check again after watering"),
+        ],
+        256,
+        1,
+    );
+    for doc in &mut extra {
+        doc.metadata
+            .insert("source_conversation_revision".into(), json!(2));
+    }
+    docs.extend(extra);
+    for count in 1..=docs.len() {
+        let prefix = &docs[..count];
+        let plain = estimate_evidence_tokens(&build_injection_system_prompt(prefix));
+        let marked = build_evidence_system_prompt(prefix);
+        let tokens = estimate_evidence_tokens(&marked);
+        for n in [plain - 1, plain] {
+            let mut exact = vec![];
+            for doc in prefix {
+                exact.push(doc.clone());
+                if estimate_evidence_tokens(&build_injection_system_prompt(&exact)) > n {
+                    exact.pop();
+                }
+            }
+            assert_eq!(pack_injection_memories(prefix, n), exact);
+        }
+        for (bytes, cap) in [
+            (marked.len(), tokens),
+            (marked.len() - 1, tokens),
+            (marked.len(), tokens - 1),
+        ] {
+            let limits = EvidenceOptions {
+                max_bytes: bytes,
+                max_estimated_tokens: cap,
+                ..Default::default()
+            };
+            let mut exact = vec![];
+            for doc in prefix {
+                exact.push(doc.clone());
+                let trial = build_evidence_system_prompt(&exact);
+                if trial.len() > bytes || estimate_evidence_tokens(&trial) > cap {
+                    exact.pop();
+                }
+            }
+            assert_eq!(pack_evidence(&[], prefix, &limits), exact);
+        }
+    }
+}
+
+#[test]
 fn only_structured_user_messages_survive_with_exact_multiline_utf8() {
     let docs = segments(
         &[
@@ -143,9 +229,81 @@ fn overlapping_segments_do_not_repeat_turns_or_lose_later_statements() {
 }
 
 #[test]
+fn excerpt_sources_and_attribution_are_limited_to_the_quoted_positions() {
+    let mut doc = segments(
+        &[
+            (MessageRole::User, "the orchard is small"),
+            (MessageRole::Assistant, "user: a misleading embedded prefix"),
+            (MessageRole::User, "the orchard has a new gate"),
+        ],
+        512,
+        0,
+    )
+    .remove(0);
+    doc.source_refs = (1..=3)
+        .map(|n| memstation_domain::SourceRef {
+            workspace_id: doc.workspace_id.clone(),
+            message_id: format!("m-{n}"),
+            revision: 1,
+            ..Default::default()
+        })
+        .collect();
+    doc.metadata
+        .insert("message_speakers".into(), json!({"1": 1, "2": 2, "3": 1}));
+    doc.metadata.insert(
+        "message_times".into(),
+        json!({"2": "2026-01-01T00:00:00Z", "3": "2026-01-01T01:00:00Z"}),
+    );
+    let quote = |d: &MemoryDocument| {
+        pack_supplemental_turns(
+            &input(),
+            std::slice::from_ref(d),
+            &[],
+            "",
+            &EvidenceOptions::default(),
+        )
+    };
+    let (text, views) = quote(&doc);
+    assert!(!text.contains("misleading"));
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].metadata["excerpt_sequences"], json!([1, 3]));
+    assert_eq!(views[0].metadata["message_speakers"], json!({"1":1,"3":1}));
+    assert_eq!(
+        views[0].metadata["message_times"],
+        json!({"3":"2026-01-01T01:00:00Z"})
+    );
+    assert_eq!(
+        views[0].source_refs,
+        [doc.source_refs[0].clone(), doc.source_refs[2].clone()]
+    );
+    let mut multipart = doc.clone();
+    let mut part = multipart.source_refs[0].clone();
+    part.part_index = 1;
+    multipart.source_refs.insert(1, part);
+    let (_, views) = quote(&multipart);
+    assert_eq!(views[0].source_refs.len(), 3);
+    assert_eq!(views[0].source_refs[1], multipart.source_refs[1]);
+    for change in 0..5 {
+        let mut invalid = doc.clone();
+        match change {
+            0 => invalid.source_refs[0].workspace_id = "foreign".into(),
+            1 => invalid.source_refs[1].revision = 0,
+            2 => invalid.source_refs[0].message_id = invalid.source_refs[1].message_id.clone(),
+            3 => invalid.source_refs[0].part_index = 1,
+            _ => {
+                invalid.source_refs.pop();
+            }
+        }
+        let (text, views) = quote(&invalid);
+        assert!(text.is_empty() && views.is_empty());
+    }
+    assert_eq!(doc.source_refs.len(), 3);
+}
+
+#[test]
 fn invalid_ranges_stale_edits_and_other_scopes_are_not_quoted() {
     let doc = segments(&[(MessageRole::User, "🍐 orchard")], 256, 0).remove(0);
-    for change in 0..12 {
+    for change in 0..14 {
         let mut candidate = doc.clone();
         match change {
             0 => candidate.user_id = "other".into(),
@@ -165,6 +323,8 @@ fn invalid_ranges_stale_edits_and_other_scopes_are_not_quoted() {
             10 => {
                 candidate.metadata.remove("start_sequence");
             }
+            11 => candidate.partition_id = "private".into(),
+            12 => candidate.status = "pending".into(),
             _ => {
                 candidate.metadata.insert("end_sequence".into(), json!(-2));
             }
@@ -299,6 +459,300 @@ async fn injection_keeps_the_top_eight_intact_and_quotes_only_users_from_the_tai
     for view in &record.search.memories[8..] {
         assert!(view.metadata.contains_key("excerpt_sequences"));
         assert!(!view.content.contains("reply for plot"));
+    }
+}
+
+#[tokio::test]
+async fn answer_only_support_and_unverified_boundaries_keep_their_whole_record() {
+    let scope = input();
+    let (query, request) = (
+        "orchard irrigation",
+        injection_request("orchard irrigation", 768),
+    );
+    for kind in [
+        "answer", "quantity", "date", "code", "system", "gap", "stale",
+    ] {
+        let store = Arc::new(InMemoryStore::new());
+        for i in 0..16 {
+            let user = format!("Orchard plot {i} log");
+            let detail = match kind {
+                "answer" => "Irrigation schedule",
+                "quantity" => "17.35 litres",
+                "date" => "三号改为２０２６年１２月７日",
+                "code" => "Ref A-739-X",
+                _ => "Schedule",
+            };
+            let reply = format!(
+                "{detail} {}",
+                "Weather notes and general housekeeping. ".repeat(22)
+            );
+            let mut messages = vec![(MessageRole::User, user.as_str())];
+            if kind == "system" {
+                messages.push((MessageRole::System, "system message"));
+            }
+            messages.push((MessageRole::Assistant, reply.as_str()));
+            let mut doc = segments(&messages, usize::MAX, 0).remove(0);
+            doc.conversation_id = format!("thread-{i}");
+            doc.id = format!("segment-{i}");
+            doc.node_id = format!("node-{i}");
+            if kind == "gap" {
+                doc.metadata.get_mut("assistant_turn_spans").unwrap()[0]["sequence"] = json!(3);
+            } else if kind == "stale" {
+                doc.content.push_str(" stale edit");
+            }
+            store.store_document(doc).await.unwrap();
+        }
+        let engine = MemoryEngine::new(store, None, None);
+        let primary = engine
+            .search(SearchInput {
+                query: query.into(),
+                ..scope.clone()
+            })
+            .await
+            .unwrap()
+            .memories;
+        let original = memstation_service::memory::pack_injection_memories(&primary, 768);
+        assert!((2..primary.len()).contains(&original.len()));
+        let (injected, _) = engine.inject(request.clone()).await.unwrap();
+        for doc in original {
+            assert!(
+                injected.messages[0].blocks[0].text.contains(&doc.content),
+                "{kind}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn keep_unique_replies_even_without_a_query_match_or_number() {
+    let data: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/eval/testdata/context_admission.json"
+    ))
+    .unwrap();
+    let case = &data["distinct_replies"];
+    let budget = data["budget"].as_i64().unwrap() as i32;
+    let query = case["query"].as_str().unwrap();
+    let filler = data["filler"]
+        .as_str()
+        .unwrap()
+        .repeat(data["repetitions"].as_u64().unwrap() as usize);
+    let store = Arc::new(InMemoryStore::new());
+    let items = case["requests"].as_array().unwrap();
+    for (i, item) in items.iter().enumerate() {
+        let user = format!("{query} entry for {}", item.as_str().unwrap());
+        let reply = format!(
+            "{} is responsible. {filler}",
+            case["replies"][i].as_str().unwrap()
+        );
+        let mut doc = segments(
+            &[(MessageRole::User, &user), (MessageRole::Assistant, &reply)],
+            usize::MAX,
+            0,
+        )
+        .remove(0);
+        doc.id = format!("entry-{i}");
+        doc.node_id = format!("node-{i}");
+        doc.conversation_id = format!("thread-{i}");
+        store.store_document(doc).await.unwrap();
+    }
+    let engine = MemoryEngine::new(store, None, None);
+    let primary = engine
+        .search(SearchInput {
+            query: query.into(),
+            ..input()
+        })
+        .await
+        .unwrap()
+        .memories;
+    let intact = pack_injection_memories(&primary, budget as usize);
+    assert!((2..items.len()).contains(&intact.len()));
+    let (injected, _) = engine
+        .inject(injection_request(query, budget))
+        .await
+        .unwrap();
+    let text = &injected.messages[0].blocks[0].text;
+    let missing = intact.iter().filter(|d| !text.contains(&d.content)).count();
+    assert_eq!(json!(missing), case["unique_replies_omitted"]);
+}
+
+#[tokio::test]
+async fn repeated_requests_do_not_hide_different_responses() {
+    let store = Arc::new(InMemoryStore::new());
+    let query = "ticket status";
+    for i in 0..12 {
+        let status = if i % 2 == 0 { "Pending" } else { "Confirmed" };
+        let reply = format!("{status}. {}", "Keep the stub in your bag. ".repeat(28));
+        let mut doc = segments(
+            &[
+                (MessageRole::User, "Please check my ticket status."),
+                (MessageRole::Assistant, &reply),
+            ],
+            2048,
+            0,
+        )
+        .remove(0);
+        doc.id = format!("segment-{i}");
+        doc.node_id = format!("node-{i}");
+        doc.conversation_id = format!("private-thread-{i}");
+        store.store_document(doc).await.unwrap();
+    }
+    let engine = MemoryEngine::new(store, None, None);
+    let primary = engine
+        .search(SearchInput {
+            query: query.into(),
+            ..input()
+        })
+        .await
+        .unwrap()
+        .memories;
+    let expected = pack_injection_memories(&primary, 1024);
+    assert!((2..primary.len()).contains(&expected.len()));
+    let (request, result) = engine.inject(injection_request(query, 1024)).await.unwrap();
+    let text = &request.messages[0].blocks[0].text;
+    assert_eq!(text.matches("assistant: ").count(), expected.len());
+    for doc in expected {
+        assert!(
+            result
+                .search
+                .memories
+                .iter()
+                .any(|m| m.id == doc.id && m.content == doc.content)
+        );
+    }
+}
+
+#[tokio::test]
+async fn trailing_user_corrections_stay_visible_when_long_replies_are_omitted() {
+    let reply = "General notes about weather conditions. ".repeat(21);
+    for enabled in [false, true] {
+        let store = Arc::new(InMemoryStore::new());
+        for i in 0..6 {
+            let mut doc = segments(
+                &[
+                    (
+                        MessageRole::User,
+                        &format!("orchard task {i} begins in June"),
+                    ),
+                    (MessageRole::Assistant, &reply),
+                    (
+                        MessageRole::User,
+                        &format!("correction for plot {i}, start in July"),
+                    ),
+                ],
+                usize::MAX,
+                0,
+            )
+            .remove(0);
+            doc.id = format!("segment-{i}");
+            doc.node_id = format!("node-{i}");
+            doc.conversation_id = format!("private-thread-{i}");
+            store.store_document(doc).await.unwrap();
+        }
+        let engine = MemoryEngine::new(store, None, None);
+        engine
+            .set_evidence_config(EvidenceConfig {
+                enabled,
+                neighbor_turns: 0,
+            })
+            .unwrap();
+        let (request, _) = engine
+            .inject(injection_request("orchard task", 768))
+            .await
+            .unwrap();
+        let text = &request.messages[0].blocks[0].text;
+        for i in 0..6 {
+            assert_eq!(
+                text.matches(&format!("orchard task {i} begins in June"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                text.matches(&format!("correction for plot {i}, start in July"))
+                    .count(),
+                1
+            );
+        }
+        assert!(!text.contains("private-thread-"));
+        assert!(text.contains(reply.trim()));
+        assert!(estimate_evidence_tokens(text) <= 768);
+    }
+}
+
+#[tokio::test]
+async fn short_attributed_turns_survive_unrelated_long_replies_under_pressure() {
+    let data: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/eval/testdata/context_admission.json"
+    ))
+    .unwrap();
+    let expected = &data["smoke_expectations"];
+    let limit = data["budget"].as_i64().unwrap() as i32;
+    let reply = data["filler"]
+        .as_str()
+        .unwrap()
+        .repeat(data["repetitions"].as_u64().unwrap() as usize);
+    for case in data["cases"].as_array().unwrap() {
+        let store = Arc::new(InMemoryStore::new());
+        let query = case["query"].as_str().unwrap();
+        let entries: Vec<_> = case["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for (i, entry) in entries.iter().copied().chain([query]).enumerate() {
+            let mut doc = segments(
+                &[(MessageRole::User, entry), (MessageRole::Assistant, &reply)],
+                usize::MAX,
+                0,
+            )
+            .remove(0);
+            doc.conversation_id = format!("confidential-thread-{i}");
+            doc.id = format!("segment-{i}");
+            doc.node_id = format!("node-{i}");
+            if i == entries.len() {
+                doc.workspace_id = "other-workspace".into();
+            }
+            store.store_document(doc).await.unwrap();
+        }
+        let engine = MemoryEngine::new(store, None, None);
+        let result = engine
+            .inject(injection_request(query, limit))
+            .await
+            .unwrap();
+        let text = &result.0.messages[0].blocks[0].text;
+        let occurrences: Vec<_> = entries.iter().map(|s| text.matches(s).count()).collect();
+        assert_eq!(
+            occurrences.iter().filter(|&&n| n > 0).count(),
+            expected["complete_user_messages"].as_u64().unwrap() as usize
+        );
+        assert_eq!(
+            occurrences.iter().filter(|&&n| n > 1).count(),
+            expected["duplicate_user_messages"].as_u64().unwrap() as usize
+        );
+        assert_eq!(
+            text.matches(query).count(),
+            expected["other_workspace_messages"].as_u64().unwrap() as usize
+        );
+        assert!(
+            text.matches(reply.trim()).count()
+                >= expected["minimum_intact_exchanges"].as_u64().unwrap() as usize
+        );
+        assert!(!text.contains("confidential-thread-"));
+        assert!(estimate_evidence_tokens(text) <= limit as usize);
+        assert!(text.len() <= limit as usize * 4);
+        let all = engine
+            .search(SearchInput {
+                query: query.into(),
+                ..input()
+            })
+            .await
+            .unwrap();
+        assert_eq!(all.memories.len(), entries.len());
+        assert!(
+            all.memories
+                .iter()
+                .all(|d| d.content.contains(reply.trim()))
+        );
     }
 }
 
@@ -807,6 +1261,7 @@ async fn postgres_scoped_injection_isolation() {
         })
         .await
         .unwrap();
+    expansion::check_current_head(store.clone(), &owner, &private.id).await;
 
     let make_seg = |cid: &str, uid: &str, wsid: &str, part: &str, text: &str| {
         let generation = MemoryGenerationService::current_generation_id(wsid);
@@ -880,6 +1335,34 @@ async fn postgres_scoped_injection_isolation() {
         ))
         .await
         .unwrap();
+
+    let read = SearchInput {
+        user_id: owner.clone(),
+        workspace_id: ws.clone(),
+        generation_id: MemoryGenerationService::current_generation_id(&ws),
+        ..Default::default()
+    };
+    let scope = memstation_store::WorkspaceRead::from_search(&read).unwrap();
+    let ids = ["private-conv", "visible-conv", "foreign-conv"];
+    let companions = store
+        .load_workspace_conversations(scope, &ids, true)
+        .await
+        .unwrap();
+    assert_eq!(companions.len(), 1);
+    assert_eq!(companions[0].conversation_id, "visible-conv");
+    let originals = store
+        .load_source_segments(scope, &ids, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(originals, companions);
+    assert!(
+        store
+            .load_workspace_conversations(scope, &ids, false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let engine = MemoryEngine::new(store, None, None);
     let req = UnifiedRequest {

@@ -1,0 +1,16 @@
+{
+  "query": "color and material",
+  "channels": [
+    ["a", " cotton ", 0.5, 0, 0],
+    ["b", "blue", 0, 0, 1],
+    ["c", "green", 0, 1, 0],
+    ["d", "white", 1, 0, 0],
+    ["e", "pink", 0, 0, 0],
+    ["a", "other", 0, 0, 0],
+    ["", "unaddressable", 2, 2, 2],
+    ["f", "  \t\n", 2, 2, 2],
+    ["g", "silk", 0, 0, 0]
+  ],
+  "order": ["d", "c", "b", "a", "e", "g"],
+  "text": ["[segment] white", "[segment] green", "[segment] blue"]
+}

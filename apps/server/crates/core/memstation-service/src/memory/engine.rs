@@ -13,11 +13,12 @@ use memstation_domain::{
     MEMORY_CONTEXT_BLOCK_METADATA_KEY, MEMORY_RELATION_MENTIONS_ENTITY,
     MEMORY_SYNTHETIC_TURN_METADATA_KEY, MemoryDocument, MemoryType, MessageRole, Mode, RecallPath,
     RelationQuery, SearchInput, SearchResult, ToolDefinition, UnifiedMessage, UnifiedRequest,
-    extract_doc_category, extract_doc_topics, metadata_bool, metadata_string,
-    normalize_category_filter, normalize_topics, personal_workspace_id, validate_relation_mode,
+    extract_doc_category, extract_doc_topics, metadata_bool, normalize_category_filter,
+    normalize_topics, personal_workspace_id, validate_relation_mode,
 };
 use memstation_store::{
     LexicalSearchInput, MemoryRepository, VectorSearchInput, VectorSearchResult, VectorStore,
+    WorkspaceRead,
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -26,10 +27,7 @@ use serde_json::{Value, json};
 use crate::memorygen::MemoryGenerationService;
 use crate::ports::{Embedder, QueryEntityExtractor, Reranker, SourceContextReader};
 
-use super::evidence::{
-    EvidenceConfig, EvidenceOptions, EvidencePacket, build_evidence_system_prompt,
-    injection_eligible, measure_evidence_coverage, merge_injection_memories, pack_evidence,
-};
+use super::evidence::{EvidenceConfig, injection_eligible, merge_injection_memories};
 use super::graph::{RelationRecallConfig, apply_entity_seeds, expand_relation_paths};
 use super::reranking::{
     RerankConfig, RerankDiagnostics, SearchCandidate, rerank_candidates, rerank_eligible,
@@ -39,8 +37,15 @@ use super::scoring::{
     fuse_channel_ranks_rrf, score_document_at,
 };
 use super::source_turns::{apply_turn_support, turn_support};
-use super::timeline::{SourceKey, source_key};
 
+#[cfg(test)]
+mod coverage_tests;
+mod linked;
+mod query;
+mod ranked;
+use query::{PreparedSearch, SearchView};
+use ranked::{TurnAnchors, select_sufficiency_top_n};
+mod sources;
 pub(super) mod summary;
 
 const MAX_RANKED_POOL: usize = 128;
@@ -56,6 +61,18 @@ async fn recall_with_budget<T>(
         Err(_) | Ok(Err(DomainError::RelationTimeout)) => Ok(None),
         Ok(Ok(_)) if tokio::time::Instant::now() >= deadline => Ok(None),
         Ok(result) => result.map(Some),
+    }
+}
+
+// Retrieval can continue without optional vector matches, but never
+// turn an explicit denial into a successful current or historical search.
+fn optional_vector_hits(
+    result: DomainResult<Vec<VectorSearchResult>>,
+) -> DomainResult<Vec<VectorSearchResult>> {
+    match result {
+        Ok(hits) => Ok(hits),
+        Err(DomainError::AccessDenied) => Err(DomainError::AccessDenied),
+        Err(_) => Ok(Vec::new()),
     }
 }
 
@@ -90,237 +107,6 @@ fn split_ranked_pool(
         ranked[..ranked.len().min(top_n)].to_vec()
     };
     (primary, ranked)
-}
-
-/// Extracts localized 1-based message sequence numbers for a memory document:
-/// - `Segment`: contiguous `start_sequence..=end_sequence` range (capped to 64 turns).
-/// - Derived items (`Fact`, `Event`, `Task`, `Episode`, `Artifact`, `Impression`):
-///   `source_quotes[*].sequence_num` (or `msg-<seq>` parsed from `source_id`).
-/// - `Summary`: empty (session-wide summary spans an entire conversation rather than specific anchor turns).
-fn localized_doc_sequences(doc: &MemoryDocument) -> Vec<i64> {
-    let mut seqs = Vec::new();
-    if doc.memory_type == MemoryType::Segment {
-        let start = doc.metadata.get("start_sequence").and_then(Value::as_i64);
-        let end = doc.metadata.get("end_sequence").and_then(Value::as_i64);
-        if let (Some(s), Some(e)) = (start, end)
-            && s > 0
-            && e >= s
-        {
-            for seq in s..=e.min(s + 63) {
-                seqs.push(seq);
-            }
-        }
-        return seqs;
-    }
-    if doc.memory_type == MemoryType::Summary {
-        return seqs;
-    }
-    if let Some(Value::Array(quotes)) = doc.metadata.get("source_quotes") {
-        for q in quotes {
-            if let Some(seq) = q.get("sequence_num").and_then(Value::as_i64)
-                && seq > 0
-            {
-                seqs.push(seq);
-            } else if let Some(sid) = q.get("source_id").and_then(Value::as_str)
-                && let Some(num_str) = sid.strip_prefix("msg-")
-                && let Ok(seq) = num_str.parse::<i64>()
-                && seq > 0
-            {
-                seqs.push(seq);
-            }
-        }
-    }
-    seqs.sort_unstable();
-    seqs.dedup();
-    seqs
-}
-
-/// Tokenizes a query into informative lowercase content terms for marginal aspect-coverage scoring.
-fn extract_query_aspect_terms(query: &str) -> Vec<String> {
-    const STOPWORDS: &[&str] = &[
-        "about", "after", "again", "also", "are", "been", "before", "between", "both", "can",
-        "could", "did", "does", "doing", "during", "each", "for", "from", "had", "has", "have",
-        "having", "her", "here", "hers", "him", "his", "how", "into", "its", "just", "kind",
-        "like", "make", "many", "more", "most", "much", "not", "only", "other", "our", "out",
-        "over", "same", "she", "should", "some", "such", "than", "that", "the", "their", "them",
-        "then", "there", "these", "they", "this", "those", "through", "under", "very", "was",
-        "were", "what", "when", "where", "which", "while", "who", "whom", "whose", "why", "will",
-        "with", "would", "you", "your",
-    ];
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for raw in query.split(|c: char| !c.is_alphanumeric()) {
-        let lower = raw.trim().to_ascii_lowercase();
-        if lower.chars().count() < 3 || STOPWORDS.contains(&lower.as_str()) {
-            continue;
-        }
-        if seen.insert(lower.clone()) {
-            out.push(lower);
-        }
-    }
-    out
-}
-
-/// Submodular sufficiency-guided selection over a cross-encoder-reranked candidate pool.
-///
-/// Preserves the top-5 highest-relevance records unconditionally (protecting `Hit@1`, `Recall@3`,
-/// `MRR`, thematic `Summary` hits, and lead-summary reinforcement) and selects slots `6..=top_n`
-/// without penalizing `Summary` records or distinct-turn sibling facts from the same session:
-/// 1. Folds redundant verbatim `Segment` chunks whose full turn span is already covered by a
-///    higher-ranked `Segment`,
-/// 2. Discounts 3rd+ duplicate-quote restatements of the exact same message turn (`valid_from`
-///    absent and non-superseding) once every cited `(conversation_id, sequence_num)` is already
-///    covered at least twice, and
-/// 3. Rewards confident (`>= 0.30`) candidates that cover uncovered query-aspect terms.
-fn select_sufficiency_top_n(
-    ranked: &[MemoryDocument],
-    top_n: usize,
-    query: &str,
-) -> Vec<MemoryDocument> {
-    let has_segments = ranked.iter().any(|d| d.memory_type == MemoryType::Segment);
-    let has_derived = ranked
-        .iter()
-        .any(|d| d.memory_type != MemoryType::Segment && d.memory_type != MemoryType::KeyMemory);
-    let has_convs = ranked.iter().any(|d| !d.conversation_id.trim().is_empty());
-    if !has_segments || !has_derived || !has_convs || ranked.len() <= top_n {
-        return ranked[..ranked.len().min(top_n)].to_vec();
-    }
-
-    let fixed_prefix = 5.min(top_n).min(ranked.len());
-    let aspect_terms = extract_query_aspect_terms(query);
-
-    struct SufficiencyState<'a> {
-        picked: Vec<bool>,
-        selected: Vec<MemoryDocument>,
-        seq_cover_counts: HashMap<(&'a str, i64), usize>,
-        seg_covered_seqs: HashSet<(&'a str, i64)>,
-        covered_aspects: Vec<bool>,
-    }
-
-    impl<'a> SufficiencyState<'a> {
-        fn record_pick(
-            &mut self,
-            idx: usize,
-            ranked: &'a [MemoryDocument],
-            doc_seqs: &[Vec<i64>],
-            doc_texts_lower: &[String],
-            aspect_terms: &[String],
-        ) {
-            self.picked[idx] = true;
-            let doc = &ranked[idx];
-            let conv = doc.conversation_id.trim();
-            if !conv.is_empty() {
-                for &seq in &doc_seqs[idx] {
-                    *self.seq_cover_counts.entry((conv, seq)).or_insert(0) += 1;
-                    if doc.memory_type == MemoryType::Segment {
-                        self.seg_covered_seqs.insert((conv, seq));
-                    }
-                }
-            }
-            let lower = &doc_texts_lower[idx];
-            for (t_idx, term) in aspect_terms.iter().enumerate() {
-                if !self.covered_aspects[t_idx] && lower.contains(term.as_str()) {
-                    self.covered_aspects[t_idx] = true;
-                }
-            }
-            self.selected.push(doc.clone());
-        }
-    }
-
-    let mut state = SufficiencyState {
-        picked: vec![false; ranked.len()],
-        selected: Vec::with_capacity(top_n),
-        seq_cover_counts: HashMap::new(),
-        seg_covered_seqs: HashSet::new(),
-        covered_aspects: vec![false; aspect_terms.len()],
-    };
-
-    let doc_texts_lower: Vec<String> = ranked
-        .iter()
-        .map(|d| d.content.to_ascii_lowercase())
-        .collect();
-    let doc_seqs: Vec<Vec<i64>> = ranked.iter().map(localized_doc_sequences).collect();
-
-    for idx in 0..fixed_prefix {
-        state.record_pick(idx, ranked, &doc_seqs, &doc_texts_lower, &aspect_terms);
-    }
-
-    while state.selected.len() < top_n {
-        let mut best_idx = None;
-        let mut best_utility = f64::NEG_INFINITY;
-
-        for (idx, doc) in ranked.iter().enumerate() {
-            if state.picked[idx] {
-                continue;
-            }
-            let base = doc.effective_score;
-            if base <= 0.0 {
-                if best_idx.is_none() {
-                    best_idx = Some(idx);
-                    best_utility = 0.0;
-                }
-                continue;
-            }
-
-            let conv = doc.conversation_id.trim();
-            let is_superseding = doc
-                .metadata
-                .get("supersedes_fact_ids")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| !arr.is_empty());
-
-            let seqs = &doc_seqs[idx];
-            let redundancy_factor =
-                if !conv.is_empty() && !is_superseding && doc.memory_type != MemoryType::Summary {
-                    if doc.memory_type == MemoryType::Segment {
-                        if !seqs.is_empty()
-                            && seqs
-                                .iter()
-                                .all(|&s| state.seg_covered_seqs.contains(&(conv, s)))
-                        {
-                            0.45
-                        } else {
-                            1.0
-                        }
-                    } else if !seqs.is_empty()
-                        && doc.valid_from.is_none()
-                        && seqs.iter().all(|&s| {
-                            state.seq_cover_counts.get(&(conv, s)).copied().unwrap_or(0) >= 2
-                        })
-                    {
-                        0.55
-                    } else {
-                        1.0
-                    }
-                } else {
-                    1.0
-                };
-
-            let mut uncovered_hits = 0usize;
-            if base >= 0.30 && !aspect_terms.is_empty() {
-                let lower = &doc_texts_lower[idx];
-                for (t_idx, term) in aspect_terms.iter().enumerate() {
-                    if !state.covered_aspects[t_idx] && lower.contains(term.as_str()) {
-                        uncovered_hits += 1;
-                    }
-                }
-            }
-            let aspect_factor = 1.0 + 0.12 * (uncovered_hits.min(2) as f64);
-
-            let utility = base * redundancy_factor * aspect_factor;
-            if utility > best_utility {
-                best_utility = utility;
-                best_idx = Some(idx);
-            }
-        }
-
-        let Some(chosen) = best_idx else {
-            break;
-        };
-        state.record_pick(chosen, ranked, &doc_seqs, &doc_texts_lower, &aspect_terms);
-    }
-
-    state.selected
 }
 
 /// Pre-graph seed admission diagnostics.
@@ -365,7 +151,7 @@ pub struct DebugSearchResult {
     pub rerank: RerankDiagnostics,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct EntityRecallOutput {
     scores: HashMap<String, f64>,
     sources: HashMap<String, f64>,
@@ -542,52 +328,30 @@ impl MemoryEngine {
 
     pub(super) async fn search_scoped(
         &self,
-        mut input: SearchInput,
+        input: SearchInput,
         variant: SearchVariant,
         visibility: SourceAccess,
     ) -> DomainResult<DebugSearchResult> {
-        if !visibility.granted()
-            && (input.include_segments || input.memory_types.contains(&MemoryType::Segment))
-        {
-            return Err(DomainError::AccessDenied);
-        }
-        let started = Instant::now();
-        let mut timings = SearchTimings::default();
+        let plan = self.prepare_search(input, variant, visibility).await?;
+        let mut output = self.search_view(&plan, SearchView::Primary).await?;
+        output.result.query_embedding_tokens = plan.embedding_tokens();
+        Ok(output)
+    }
 
-        validate_relation_mode(&input.relation_mode)?;
-        if input.workspace_id.trim().is_empty() && !input.user_id.trim().is_empty() {
-            input.workspace_id = personal_workspace_id(&input.user_id);
-        }
-        input.top_n = if input.top_n == 0 {
-            10
-        } else {
-            input.top_n.min(100)
+    async fn search_view(
+        &self,
+        plan: &PreparedSearch,
+        view: SearchView,
+    ) -> DomainResult<DebugSearchResult> {
+        let input = plan.view(view)?;
+        let variant = plan.variant;
+        let started = plan.started;
+        let mut timings = SearchTimings {
+            scope_millis: plan.scope_millis,
+            ..Default::default()
         };
-
-        let mut embedding_version = 1_i32;
-        let mut embedding_model = String::new();
-        if let Some(gens) = &self.generations
-            && !input.user_id.trim().is_empty()
-        {
-            let generation = gens
-                .resolve_generation(&input.user_id, &input.workspace_id, &input.generation_id)
-                .await?;
-            input.generation_id = generation.generation_id;
-            if generation.embedding_version > 0 {
-                embedding_version = generation.embedding_version;
-            }
-            embedding_model = generation.embedding_model;
-        } else if input.generation_id.trim().is_empty() && !input.user_id.trim().is_empty() {
-            input.generation_id =
-                MemoryGenerationService::current_generation_id(&input.workspace_id);
-        }
-
-        timings.scope_millis = started.elapsed().as_secs_f64() * 1000.0;
-
         if input.as_of.is_some() || input.known_at.is_some() {
-            let mut res = self
-                .search_historical_facts(&input, variant, embedding_version, &embedding_model)
-                .await?;
+            let mut res = self.search_historical_facts(plan).await?;
             timings.total_millis = started.elapsed().as_secs_f64() * 1000.0;
             res.timings = Some(timings);
             return Ok(res);
@@ -601,14 +365,10 @@ impl MemoryEngine {
             return Ok(res);
         }
 
-        // Speculatively prewarm local Metal reranker query-prefix KV caches while
-        // lexical, vector, entity, and alias lookups execute concurrently.
-        self.prewarm_rerank_query(&query);
-
         let flags = variant.flags();
         let recall_limit = self.candidate_recall_limit(&input);
         let repo_types = repo_search_types(&input);
-        let vec_types = if visibility.granted() {
+        let vec_types = if plan.visibility.granted() {
             vector_allowed_types(&input)
         } else {
             repo_types.clone()
@@ -636,23 +396,19 @@ impl MemoryEngine {
 
         let vec_fut = async {
             let t0 = Instant::now();
-            let res = self
-                .recall_vectors(
-                    &input,
-                    &query,
-                    recall_limit,
-                    vec_types,
-                    embedding_version,
-                    &embedding_model,
-                )
-                .await;
+            let res = self.recall_vectors(plan, recall_limit, vec_types).await;
             (res, t0.elapsed().as_secs_f64() * 1000.0)
         };
 
-        let ent_fut = self.recall_entities_within_budget(&input, flags.use_entities);
-        let alias_fut = self
-            .repo
-            .list_entity_aliases(&input.user_id, &input.generation_id);
+        // Resolve common work once, including errors. Each view still runs
+        // its own scoped top-k lookup and revalidates hydrated documents.
+        let ent_fut = plan
+            .entities
+            .get_or_init(|| self.recall_entities_within_budget(&plan.input, flags.use_entities));
+        let alias_fut = plan.aliases.get_or_init(|| {
+            self.repo
+                .list_entity_aliases(&input.user_id, &input.generation_id)
+        });
 
         let ((kw_res, kw_ms), (vec_res, vec_ms), ent_res, alias_res) =
             tokio::join!(kw_fut, vec_fut, ent_fut, alias_fut);
@@ -660,16 +416,12 @@ impl MemoryEngine {
         timings.keyword_millis = kw_ms;
         timings.vector_millis = vec_ms;
 
-        let mut entities = ent_res?;
+        let mut entities = ent_res.clone()?;
         timings.entity_millis = entities.diagnostics.latency_ms as f64;
         let keyword_results = kw_res?;
-        let aliases = alias_res?;
+        let aliases = alias_res.as_ref().map_err(Clone::clone)?;
 
-        let (vector_results, query_embedding_tokens) = match vec_res {
-            Ok(pair) => pair,
-            Err(DomainError::AccessDenied) => return Err(DomainError::AccessDenied),
-            Err(_) => (Vec::new(), 0),
-        };
+        let vector_results = optional_vector_hits(vec_res)?;
 
         let mut semantic_scores: HashMap<String, f64> = HashMap::new();
         let mut keyword_scores: HashMap<String, f64> = HashMap::new();
@@ -709,7 +461,7 @@ impl MemoryEngine {
         }
 
         let previous_seeds = seed_scores.clone();
-        apply_entity_seeds(&input, &mut seed_scores, &entities.names, &aliases);
+        apply_entity_seeds(&input, &mut seed_scores, &entities.names, aliases);
         for (id, &score) in &seed_scores {
             let prev = previous_seeds.get(id).copied().unwrap_or(0.0);
             if score > prev {
@@ -1065,12 +817,6 @@ impl MemoryEngine {
         timings.ranking_millis = phase.elapsed().as_secs_f64() * 1000.0;
         timings.total_millis = started.elapsed().as_secs_f64() * 1000.0;
 
-        let est_tokens = if query_embedding_tokens > 0 {
-            query_embedding_tokens
-        } else {
-            (query.split_whitespace().count() * 3).max(query.len() / 4) as i32
-        };
-
         let rerank_val = serde_json::to_value(&rerank_diag).ok();
         let total = memories.len();
         Ok(DebugSearchResult {
@@ -1080,11 +826,9 @@ impl MemoryEngine {
             result: SearchResult {
                 memories,
                 total,
-                query_embedding_tokens: est_tokens,
-                trace: None,
                 rerank: rerank_val,
-                recall_trace: None,
                 entity_recall: Some(entities.diagnostics),
+                ..Default::default()
             },
             variant,
             components: components_by_id,
@@ -1095,44 +839,48 @@ impl MemoryEngine {
 
     async fn recall_vectors(
         &self,
-        input: &SearchInput,
-        query: &str,
+        plan: &PreparedSearch,
         top_k: usize,
         allowed_types: Vec<MemoryType>,
-        embedding_version: i32,
-        embedding_model: &str,
-    ) -> DomainResult<(Vec<VectorSearchResult>, i32)> {
+    ) -> DomainResult<Vec<VectorSearchResult>> {
         let (Some(vectors), Some(embedder)) = (&self.vectors, &self.embedder) else {
-            return Ok((Vec::new(), 0));
+            return Ok(Vec::new());
         };
-        let emb = crate::BrokerScope::search(input, embedding_version)
-            .run(embedder.embed(EmbeddingInput {
-                user_id: input.user_id.clone(),
-                text: query.to_string(),
-                model: embedding_model.to_string(),
-                input_type: "query".into(),
-                dimensions: 0,
-            }))
-            .await?;
+        let input = &plan.input;
+        let emb = plan
+            .embedding
+            .get_or_init(|| {
+                let request = EmbeddingInput {
+                    user_id: input.user_id.clone(),
+                    text: input.query.trim().to_owned(),
+                    model: plan.embedding_model.clone(),
+                    input_type: "query".into(),
+                    dimensions: 0,
+                };
+                crate::BrokerScope::search(input, plan.embedding_version)
+                    .run(embedder.embed(request))
+            })
+            .await
+            .as_ref()
+            .map_err(Clone::clone)?;
         if emb.vector.is_empty() {
-            return Ok((Vec::new(), emb.tokens));
+            return Ok(Vec::new());
         }
-        let hits = vectors
+        vectors
             .search_similar(VectorSearchInput {
                 user_id: input.user_id.clone(),
                 workspace_id: input.workspace_id.clone(),
                 partition_id: String::new(),
                 generation_id: input.generation_id.clone(),
-                embedding_version,
-                embedding_model: emb.model,
+                embedding_version: plan.embedding_version,
+                embedding_model: emb.model.clone(),
                 allowed_types,
                 categories: input.categories.clone(),
                 topics: input.topics.clone(),
-                query_vector: emb.vector,
+                query_vector: emb.vector.clone(),
                 top_k,
             })
-            .await?;
-        Ok((hits, emb.tokens))
+            .await
     }
 
     async fn recall_entities_within_budget(
@@ -1452,11 +1200,8 @@ impl MemoryEngine {
             result: SearchResult {
                 memories: filtered,
                 total,
-                query_embedding_tokens: result.query_embedding_tokens,
-                trace: None,
                 rerank: rerank_val,
-                recall_trace: None,
-                entity_recall: None,
+                ..Default::default()
             },
             variant,
             components: components_by_id,
@@ -1467,28 +1212,17 @@ impl MemoryEngine {
 
     async fn search_historical_facts(
         &self,
-        input: &SearchInput,
-        variant: SearchVariant,
-        embedding_version: i32,
-        embedding_model: &str,
+        plan: &PreparedSearch,
     ) -> DomainResult<DebugSearchResult> {
+        let input = &plan.input;
+        let variant = plan.variant;
         let docs = self.repo.search_facts_at(input.clone()).await?;
         let now = input.as_of.unwrap_or_else(|| self.now());
 
         let mut vec_scores: HashMap<String, f64> = HashMap::new();
-        if input.known_at.is_none()
-            && !input.query.trim().is_empty()
-            && let Ok((hits, _)) = self
-                .recall_vectors(
-                    input,
-                    input.query.trim(),
-                    100,
-                    vec![MemoryType::Fact],
-                    embedding_version,
-                    embedding_model,
-                )
-                .await
-        {
+        if input.known_at.is_none() && !input.query.trim().is_empty() {
+            let hits =
+                optional_vector_hits(self.recall_vectors(plan, 100, vec![MemoryType::Fact]).await)?;
             for hit in hits {
                 vec_scores.insert(hit.node_id, hit.score);
             }
@@ -1589,11 +1323,8 @@ impl MemoryEngine {
             result: SearchResult {
                 memories: out,
                 total,
-                query_embedding_tokens: 0,
-                trace: None,
                 rerank: rerank_val,
-                recall_trace: None,
-                entity_recall: None,
+                ..Default::default()
             },
             variant,
             components,
@@ -1613,7 +1344,7 @@ impl MemoryEngine {
         Vec<MemoryDocument>,
     )> {
         let mut conv_seeds: HashMap<String, f64> = HashMap::new();
-        let mut seq_anchors: HashMap<(String, i64), f64> = HashMap::new();
+        let mut seq_anchors = TurnAnchors::default();
         let mut seen_nodes: HashSet<String> = HashSet::with_capacity(docs.len());
         for doc in &docs {
             seen_nodes.insert(doc.node_id.clone());
@@ -1624,12 +1355,7 @@ impl MemoryEngine {
             if s > 0.0 {
                 let entry = conv_seeds.entry(doc.conversation_id.clone()).or_insert(0.0);
                 *entry = entry.max(s);
-                for seq in localized_doc_sequences(doc) {
-                    let a_entry = seq_anchors
-                        .entry((doc.conversation_id.clone(), seq))
-                        .or_insert(0.0);
-                    *a_entry = a_entry.max(s);
-                }
+                seq_anchors.record(doc, s);
             }
         }
         if conv_seeds.is_empty() {
@@ -1643,29 +1369,32 @@ impl MemoryEngine {
         let mut boosts = HashMap::new();
         let mut extra_docs = Vec::new();
 
+        let scope = WorkspaceRead::from_search(input)?;
+        let ids: Vec<_> = active_convs.iter().map(|(id, _)| id.as_str()).collect();
+        let companions = self
+            .repo
+            .load_workspace_conversations(scope, &ids, input.include_segments)
+            .await?;
+        let mut by_conversation = HashMap::new();
+        for doc in companions {
+            if scope.allows(&doc) {
+                by_conversation
+                    .entry(doc.conversation_id.clone())
+                    .or_insert_with(Vec::new)
+                    .push(doc);
+            }
+        }
+        // Preserve seed priority even when the backend groups by conversation ID.
         for (conv_id, seed_score) in active_convs {
-            let companions = self
-                .repo
-                .list_documents_by_conversation(
-                    &input.user_id,
-                    &input.generation_id,
-                    &conv_id,
-                    input.include_segments,
-                )
-                .await?;
+            let Some(companions) = by_conversation.remove(&conv_id) else {
+                continue;
+            };
             for companion in companions {
-                if companion.node_id.is_empty()
-                    || companion.conversation_id != conv_id
-                    || !in_workspace_scope(&companion, &input.user_id, &input.workspace_id)
-                    || expanded_scores.contains_key(&companion.node_id)
+                if companion.node_id.is_empty() || expanded_scores.contains_key(&companion.node_id)
                 {
                     continue;
                 }
-                let comp_seqs = localized_doc_sequences(&companion);
-                let grounded_anchor = comp_seqs
-                    .iter()
-                    .filter_map(|&seq| seq_anchors.get(&(conv_id.clone(), seq)).copied())
-                    .fold(0.0_f64, f64::max);
+                let grounded_anchor = seq_anchors.strongest(&companion);
 
                 let base_factor = conversation_companion_factor(&companion.memory_type);
                 let boost = if grounded_anchor > 0.0 {
@@ -1712,68 +1441,58 @@ impl MemoryEngine {
         let mut canonical = score_map.clone();
         let mut inherited: HashMap<String, f64> = HashMap::new();
         let mut lineage_meta: HashMap<String, FactLineage> = HashMap::new();
-        let mut lineage_cache: HashMap<String, FactLineage> = HashMap::new();
-
+        let scope = WorkspaceRead::from_search(input)?;
+        let mut aliases = HashMap::new();
+        let mut groups = HashSet::new();
         for doc in docs {
-            if doc.memory_type != MemoryType::Fact || doc.node_id.is_empty() {
-                continue;
-            }
-            let Some(&score) = score_map.get(&doc.node_id) else {
-                continue;
-            };
-            let fact_key = metadata_string(&doc.metadata, "fact_key");
-            let cache_key = if !fact_key.is_empty() {
-                format!("key:{fact_key}")
-            } else {
-                format!("id:{}", doc.id)
-            };
-
-            let lineage = if let Some(cached) = lineage_cache.get(&cache_key) {
-                cached.clone()
-            } else {
-                let fetched = if !fact_key.is_empty() {
-                    self.repo
-                        .list_fact_lineage_by_key(&input.user_id, &doc.generation_id, &fact_key)
-                        .await
-                        .ok()
-                } else {
-                    self.repo
-                        .list_fact_lineage(&input.user_id, &doc.generation_id, &doc.id)
-                        .await
-                        .ok()
-                };
-                match fetched {
-                    Some(l) if l.revision_depth >= 2 && !l.current_head_id.is_empty() => {
-                        lineage_cache.insert(cache_key, l.clone());
-                        l
-                    }
-                    _ => continue,
-                }
-            };
-
-            if lineage.current_head_id == doc.id {
-                continue;
-            }
-
-            // Look up current head document to discover its `node_id`.
-            let head_doc = match self
-                .repo
-                .get_document_in_generation(
-                    &input.user_id,
-                    &doc.generation_id,
-                    &lineage.current_head_id,
-                    MemoryType::Fact,
-                )
-                .await
+            if doc.memory_type != MemoryType::Fact
+                || doc.node_id.is_empty()
+                || !score_map.contains_key(&doc.node_id)
+                || !scope.allows(doc)
             {
-                Ok(h) if !h.node_id.is_empty() && h.node_id != doc.node_id => h,
-                _ => continue,
-            };
-
-            let entry = inherited.entry(head_doc.node_id.clone()).or_insert(0.0);
-            *entry = entry.max(score);
-            lineage_meta.insert(head_doc.node_id, lineage);
-            canonical.remove(&doc.node_id);
+                continue;
+            }
+            if let Some(group) = doc
+                .metadata
+                .get("lineage_group_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+            {
+                aliases.insert(doc.node_id.as_str(), group);
+                groups.insert(group);
+            }
+        }
+        if groups.is_empty() {
+            return Ok((canonical, HashMap::new(), lineage_meta));
+        }
+        let groups: Vec<_> = groups.into_iter().collect();
+        let heads = self.repo.load_workspace_fact_heads(scope, &groups).await?;
+        for head in heads {
+            let lineage = head.lineage;
+            if head.node_id.is_empty()
+                || lineage.current_head_id.is_empty()
+                || lineage.generation_id != input.generation_id
+                || lineage.revision_depth < 2
+            {
+                continue;
+            }
+            // Only consume scored aliases that the same read proved belong
+            // to this head. Unrelated keys can share a normalized group ID.
+            let best = lineage
+                .superseded_alias_node_ids
+                .iter()
+                .filter(|id| {
+                    *id != &head.node_id
+                        && aliases.get(id.as_str()).copied()
+                            == Some(lineage.lineage_group_id.as_str())
+                })
+                .filter_map(|id| canonical.remove(id))
+                .reduce(f64::max);
+            if let Some(score) = best {
+                let entry = inherited.entry(head.node_id.clone()).or_insert(0.0);
+                *entry = entry.max(score);
+                lineage_meta.insert(head.node_id, lineage);
+            }
         }
 
         let mut boosts = HashMap::new();
@@ -1788,215 +1507,6 @@ impl MemoryEngine {
             }
         }
         Ok((canonical, boosts, lineage_meta))
-    }
-
-    /// Hydrates optional original conversation turns around evidence anchors and packs
-    /// everything cleanly within byte and estimated token budgets.
-    pub async fn prepare_evidence(
-        &self,
-        input: &SearchInput,
-        docs: &[MemoryDocument],
-        opts: &EvidenceOptions,
-    ) -> DomainResult<EvidencePacket> {
-        self.prepare_with_sources(input, docs, opts)
-            .await
-            .map(|(packet, _)| packet)
-    }
-
-    /// Retain the already-authorized source turns while growing a packet.
-    /// Different context budgets must not cause another hydration request.
-    pub(super) async fn prepare_with_sources(
-        &self,
-        input: &SearchInput,
-        docs: &[MemoryDocument],
-        opts: &EvidenceOptions,
-    ) -> DomainResult<(EvidencePacket, Vec<MemoryDocument>)> {
-        Self::assemble_evidence(input, docs, opts, self.sources.as_deref()).await
-    }
-
-    /// Pack a verified retrieval against a caller-owned, authorized source
-    /// projection. The held reader cannot trigger a second retrieval.
-    pub async fn prepare_evidence_from_reader(
-        input: &SearchInput,
-        docs: &[MemoryDocument],
-        opts: &EvidenceOptions,
-        reader: &dyn SourceContextReader,
-    ) -> DomainResult<EvidencePacket> {
-        Self::assemble_evidence(input, docs, opts, Some(reader))
-            .await
-            .map(|(packet, _)| packet)
-    }
-
-    async fn assemble_evidence(
-        input: &SearchInput,
-        docs: &[MemoryDocument],
-        opts: &EvidenceOptions,
-        reader: Option<&dyn SourceContextReader>,
-    ) -> DomainResult<(EvidencePacket, Vec<MemoryDocument>)> {
-        if opts.neighbor_turns > 2 {
-            return Err(DomainError::Validation(
-                "source radius exceeds two turns".into(),
-            ));
-        }
-        if docs.iter().any(|doc| {
-            input.user_id.trim().is_empty()
-                || input.workspace_id.trim().is_empty()
-                || doc.user_id != input.user_id
-                || doc.workspace_id != input.workspace_id
-                || (!input.generation_id.is_empty() && doc.generation_id != input.generation_id)
-        }) {
-            return Err(DomainError::AccessDenied);
-        }
-        let mut packet = EvidencePacket::default();
-        let mut source_docs: Vec<MemoryDocument> = Vec::new();
-
-        if let Some(reader) = reader {
-            let max_anchors = if opts.max_anchors == 0 {
-                16
-            } else {
-                opts.max_anchors
-            };
-            // Preserve first anchor rank when several conversations compete
-            // for the same space. A hash map's iteration order is randomized.
-            let mut conv_seqs: Vec<(SourceKey<'_>, Vec<i32>)> = Vec::new();
-            let mut anchor_count = 0usize;
-
-            for doc in docs {
-                if anchor_count >= max_anchors {
-                    break;
-                }
-                if doc.conversation_id.is_empty() {
-                    continue;
-                }
-                let seqs = source_anchor_sequences(doc);
-                if seqs.is_empty() {
-                    continue;
-                }
-                anchor_count += 1;
-                let source = source_key(doc);
-                if let Some((_, group)) = conv_seqs.iter_mut().find(|(key, _)| *key == source) {
-                    group.extend(seqs);
-                } else {
-                    conv_seqs.push((source, seqs));
-                }
-            }
-            packet.diagnostics.anchors = anchor_count;
-
-            // A reader addresses a conversation by user, workspace and
-            // conversation ID. Skip ambiguous revisions instead of guessing
-            // which source owns an otherwise identical sequence number.
-            for (source, mut seqs) in conv_seqs {
-                let conv_id = source.conversation;
-                if docs
-                    .iter()
-                    .any(|doc| doc.conversation_id == conv_id && source_key(doc) != source)
-                {
-                    packet.diagnostics.unavailable += 1;
-                    continue;
-                }
-                seqs.sort_unstable();
-                seqs.dedup();
-                match reader
-                    .read_turns(
-                        &input.user_id,
-                        &input.workspace_id,
-                        conv_id,
-                        &seqs,
-                        opts.neighbor_turns,
-                    )
-                    .await
-                {
-                    Ok(turns) => {
-                        for turn in turns {
-                            if turn.conversation_id != conv_id
-                                || turn.sequence_num < 0
-                                || turn
-                                    .metadata
-                                    .get("source_conversation_revision")
-                                    .is_some_and(|raw| {
-                                        source.revision.is_some_and(|rev| raw.as_i64() != Some(rev))
-                                    })
-                                || !seqs.iter().any(|seq| {
-                                    seq.abs_diff(turn.sequence_num) as usize <= opts.neighbor_turns
-                                })
-                            {
-                                packet.diagnostics.unavailable += 1;
-                                continue;
-                            }
-                            let anchor = seqs.binary_search(&turn.sequence_num).is_ok();
-                            let mut meta = turn.metadata;
-                            if let Some(revision) = source.revision {
-                                meta.insert("source_conversation_revision".into(), json!(revision));
-                            }
-                            meta.insert("source_context".into(), Value::Bool(true));
-                            meta.insert("source_anchor".into(), Value::Bool(anchor));
-                            meta.insert("start_sequence".into(), json!(turn.sequence_num));
-                            meta.insert("end_sequence".into(), json!(turn.sequence_num));
-                            if !turn.speaker.is_empty() {
-                                meta.insert("speaker".into(), Value::String(turn.speaker));
-                            }
-                            if !turn.role.is_empty() {
-                                meta.insert("role".into(), Value::String(turn.role));
-                            }
-                            source_docs.push(MemoryDocument {
-                                id: format!("turn:{}:{}", turn.conversation_id, turn.sequence_num),
-                                node_id: format!(
-                                    "turn:{}:{}",
-                                    turn.conversation_id, turn.sequence_num
-                                ),
-                                user_id: input.user_id.clone(),
-                                workspace_id: input.workspace_id.clone(),
-                                generation_id: source.generation.into(),
-                                partition_id: source.partition.into(),
-                                conversation_id: turn.conversation_id,
-                                memory_type: MemoryType::Segment,
-                                content: turn.text,
-                                source_refs: turn.refs,
-                                metadata: meta,
-                                ..Default::default()
-                            });
-                        }
-                    }
-                    Err(_) => {
-                        packet.diagnostics.unavailable += 1;
-                    }
-                }
-            }
-            // Anchors precede neighboring context turns so a neighbor cannot crowd out a direct citation.
-            source_docs.sort_by(|a, b| {
-                let aa = a.metadata.get("source_anchor") == Some(&Value::Bool(true));
-                let ba = b.metadata.get("source_anchor") == Some(&Value::Bool(true));
-                ba.cmp(&aa)
-            });
-        } else {
-            packet.diagnostics.sources_disabled = true;
-        }
-
-        packet.diagnostics.source_turns = source_docs.len();
-        packet.memories = pack_evidence(docs, &source_docs, opts);
-        if !opts.required_ids.is_empty() {
-            packet.diagnostics.core = Some(measure_evidence_coverage(
-                &opts.required_ids,
-                &packet.memories,
-            ));
-        }
-        for doc in &packet.memories {
-            if doc.metadata.get("source_context") == Some(&Value::Bool(true)) {
-                packet.diagnostics.packed_source_turns += 1;
-                if doc.metadata.get("source_anchor") == Some(&Value::Bool(true)) {
-                    packet.diagnostics.packed_anchor_turns += 1;
-                }
-            }
-        }
-        if !packet.memories.is_empty() {
-            packet.text = build_evidence_system_prompt(&packet.memories);
-        }
-        for (i, doc) in packet.memories.iter().enumerate() {
-            packet
-                .source_ids
-                .insert(format!("memory-{}", i + 1), doc.id.clone());
-        }
-        Ok((packet, source_docs))
     }
 
     /// Runs memory retrieval and injects `[Memory Context]` system prompt and/or memory tools
@@ -2026,7 +1536,7 @@ impl MemoryEngine {
         };
 
         let general_input = SearchInput {
-            workspace_id: ws.clone(),
+            workspace_id: ws,
             user_id: req.user_id.clone(),
             query: query.clone(),
             top_n: 8,
@@ -2035,21 +1545,13 @@ impl MemoryEngine {
             min_score: 0.0,
             ..Default::default()
         };
-        let key_input = SearchInput {
-            workspace_id: ws.clone(),
-            user_id: req.user_id.clone(),
-            query: query.clone(),
-            top_n: 3,
-            include_conversation: false,
-            include_segments: visibility.granted(),
-            memory_types: vec![MemoryType::KeyMemory],
-            min_score: 0.0,
-            ..Default::default()
-        };
-
+        let plan = self
+            .prepare_search(general_input, SearchVariant::Full, visibility)
+            .await?;
+        let general_input = &plan.input;
         let (general_res, key_res) = tokio::join!(
-            self.search_scoped(general_input.clone(), SearchVariant::Full, visibility),
-            self.search_scoped(key_input, SearchVariant::Full, visibility)
+            self.search_view(&plan, SearchView::Primary),
+            self.search_view(&plan, SearchView::KeyMemory)
         );
         let mut general_debug = general_res?;
         let mut key_result = key_res?.result;
@@ -2058,9 +1560,6 @@ impl MemoryEngine {
         visibility.filter(&mut general_result.memories);
         visibility.filter(&mut key_result.memories);
 
-        let mut query_embedding_tokens = general_result
-            .query_embedding_tokens
-            .max(key_result.query_embedding_tokens);
         let mut candidate_pool = general_debug.candidates;
         let mut primary_memories = general_result.memories;
 
@@ -2071,13 +1570,7 @@ impl MemoryEngine {
                 .iter()
                 .any(|doc| doc.memory_type != MemoryType::Segment)
         {
-            let mut seg_input = general_input.clone();
-            seg_input.memory_types = vec![MemoryType::Segment];
-            let mut seg_debug = self
-                .search_scoped(seg_input, SearchVariant::Full, visibility)
-                .await?;
-            query_embedding_tokens =
-                query_embedding_tokens.max(seg_debug.result.query_embedding_tokens);
+            let mut seg_debug = self.search_view(&plan, SearchView::Segments).await?;
             let mut seg_memories = seg_debug.result.memories;
             visibility.filter(&mut seg_debug.candidates);
             visibility.filter(&mut seg_memories);
@@ -2157,7 +1650,7 @@ impl MemoryEngine {
             .collect();
         let (injected_memories, system_prompt) = self
             .pack_injection(
-                &general_input,
+                general_input,
                 question_date,
                 candidate_pool,
                 eligible,
@@ -2169,7 +1662,7 @@ impl MemoryEngine {
         let result = SearchResult {
             total: injected_memories.len(),
             memories: injected_memories,
-            query_embedding_tokens,
+            query_embedding_tokens: plan.embedding_tokens(),
             ..Default::default()
         };
 
@@ -2516,30 +2009,6 @@ fn conversation_companion_factor(memory_type: &MemoryType) -> f64 {
         MemoryType::Artifact | MemoryType::Entity => 0.46,
         _ => 0.40,
     }
-}
-
-fn source_anchor_sequences(doc: &MemoryDocument) -> Vec<i32> {
-    let mut out = Vec::new();
-    let sequence = |v: &Value| i32::try_from(v.as_u64()?).ok();
-    if let Some(start) = doc.metadata.get("start_sequence").and_then(sequence) {
-        out.push(start);
-        if let Some(end) = doc.metadata.get("end_sequence").and_then(sequence)
-            && end > start
-        {
-            out.push(end);
-        }
-    }
-    if let Some(Value::Array(quotes)) = doc.metadata.get("source_quotes") {
-        for q in quotes {
-            if let Some(seq) = q.get("sequence_num").and_then(sequence) {
-                out.push(seq);
-                if out.len() == 32 {
-                    break;
-                }
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]

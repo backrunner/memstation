@@ -1,10 +1,10 @@
-//! Preserve primary evidence and use spare context budget for short, attributable user turns.
+//! Coordinate primary exchanges and short, attributable user turns within one prompt.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use memstation_domain::{MemoryDocument, MemoryType, SearchInput, metadata_bool};
-use memstation_store::lexical::extract_query_terms;
+use memstation_store::lexical::{extract_query_terms, matching_query_terms};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -17,32 +17,52 @@ use super::timeline::{
 };
 use crate::conversation::MessageSpan;
 
+mod exchanges;
+
+type RequiredTurns<'a> = HashSet<(SourceKey<'a>, &'a str, i32)>;
+type Renderer = fn(&[MemoryDocument]) -> String;
+
 pub(super) const MAX_SUPPLEMENT_BYTES: usize = 12 * 1024;
 const HEADER: &str = "\n\nUser excerpts (conversation, date, position, replies omitted)\n";
 
-/// Appends reading guidance and verified user excerpts into `[Memory Context]`
-/// without ever displacing already-packed primary records.
+/// First establish the affordable whole-record window and its spare excerpts.
+/// An exchange may only yield space if its original user turns fit as well.
 pub(super) fn supplement_injection(
     input: &SearchInput,
     candidates: &[MemoryDocument],
     selected: &mut Vec<MemoryDocument>,
     prompt: &mut String,
     opts: &EvidenceOptions,
+    under_pressure: Option<Renderer>,
 ) {
     let Some(body) = prompt.strip_suffix(MEMORY_FOOTER) else {
         return;
     };
     let offset = body.len();
     let guided = format!("{body}\n{MEMORY_READING_GUIDANCE}{MEMORY_FOOTER}");
-    if guided.len() <= opts.max_bytes
-        && estimate_evidence_tokens(&guided) <= opts.max_estimated_tokens
-    {
+    let has_guidance = guided.len() <= opts.max_bytes
+        && estimate_evidence_tokens(&guided) <= opts.max_estimated_tokens;
+    if has_guidance {
         *prompt = guided;
     }
+    let whole_count = selected.len();
     let (extra, excerpts) = pack_supplemental_turns(input, candidates, selected, prompt, opts);
     if !extra.is_empty() {
         prompt.insert_str(offset, &extra);
         selected.extend(excerpts);
+    }
+    if let Some(render) = under_pressure
+        && let Some((records, text)) = exchanges::rebalance(
+            input,
+            candidates,
+            selected.split_at(whole_count),
+            prompt,
+            has_guidance,
+            render,
+        )
+    {
+        *selected = records;
+        *prompt = text;
     }
 }
 
@@ -55,6 +75,24 @@ pub fn pack_supplemental_turns(
     primary: &[MemoryDocument],
     base: &str,
     opts: &EvidenceOptions,
+) -> (String, Vec<MemoryDocument>) {
+    pack_turns(
+        input,
+        candidates,
+        primary,
+        base,
+        opts,
+        &RequiredTurns::new(),
+    )
+}
+
+fn pack_turns(
+    input: &SearchInput,
+    candidates: &[MemoryDocument],
+    primary: &[MemoryDocument],
+    base: &str,
+    opts: &EvidenceOptions,
+    required: &RequiredTurns<'_>,
 ) -> (String, Vec<MemoryDocument>) {
     let mut text = String::new();
     let mut sources = Vec::new();
@@ -88,14 +126,8 @@ pub fn pack_supplemental_turns(
         return (text, sources);
     };
 
-    let mut all_docs: Vec<&MemoryDocument> = Vec::with_capacity(primary.len() + candidates.len());
-    all_docs.extend(primary.iter());
-    all_docs.extend(candidates.iter());
-    let mut aliases: HashMap<SourceKey<'_>, usize> = HashMap::new();
-    for (k, v) in conversation_numbers(primary) {
-        aliases.insert(k, v);
-    }
-    for doc in &all_docs {
+    let mut aliases = conversation_numbers(primary);
+    for doc in candidates {
         if !doc.conversation_id.is_empty() {
             let next = aliases.len() + 1;
             aliases.entry(source_key(doc)).or_insert(next);
@@ -108,7 +140,23 @@ pub fn pack_supplemental_turns(
     }
     prioritize(&mut turns, &input.query);
 
-    let mut groups = select_turns(&turns, &aliases, Space { bytes, words });
+    if !required.is_empty() {
+        let pinned = |t: &Turn<'_>| required.contains(&(t.source, t.doc.id.as_str(), t.sequence));
+        turns.sort_by_key(|t| !pinned(t));
+        if turns.iter().take_while(|t| pinned(t)).count() != required.len() {
+            return (text, sources);
+        }
+    }
+    let mut groups = select_turns(&turns, &aliases, Space { bytes, words }, required.len());
+    // Trading away a complete reply must expose at least one additional
+    // direct match. A larger set of incidental short messages is insufficient.
+    if !required.is_empty()
+        && !groups.iter().flat_map(|g| &g.turns).any(|(t, _)| {
+            t.direct && !required.contains(&(t.source, t.doc.id.as_str(), t.sequence))
+        })
+    {
+        return (text, sources);
+    }
     groups.sort_by_key(|group| (session_time(group.turns[0].0.doc), group.first_rank));
 
     let mut excerpts = HashMap::<usize, Vec<(i32, &str)>>::new();
@@ -131,41 +179,98 @@ pub fn pack_supplemental_turns(
         let Some(parts) = excerpts.remove(&rank) else {
             continue;
         };
-        let mut view = doc.clone();
-        let (sequences, quotes): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
-        view.content = quotes.join("\n[...]\n");
-        view.metadata.remove("user_turn_spans");
-        view.metadata.remove("assistant_turn_spans");
-        view.metadata.remove("content_hash");
-        view.metadata
-            .insert("excerpt_sequences".into(), json!(sequences));
-        sources.push(view);
+        sources.push(excerpt_view(doc, parts));
     }
     (text, sources)
 }
 
+/// Stored segments link consecutive messages in order. One message may
+/// carry several parts. Never assign omitted replies to a user excerpt.
+pub(super) fn links_match_range(doc: &MemoryDocument, start: i64, end: i64) -> bool {
+    if doc.source_refs.is_empty() {
+        return true;
+    }
+    let mut seen = HashSet::new();
+    for parts in doc
+        .source_refs
+        .chunk_by(|a, b| a.message_id == b.message_id)
+    {
+        let first = &parts[0];
+        if first.message_id.trim().is_empty()
+            || first.revision <= 0
+            || !seen.insert(&first.message_id)
+            || parts.iter().enumerate().any(|(i, r)| {
+                r.workspace_id != doc.workspace_id
+                    || r.revision != first.revision
+                    || usize::try_from(r.part_index) != Ok(i)
+                    || r.span.is_some()
+            })
+        {
+            return false;
+        }
+    }
+    usize::try_from(end - start + 1) == Ok(seen.len())
+}
+
+pub(super) fn excerpt_view(doc: &MemoryDocument, parts: Vec<(i32, &str)>) -> MemoryDocument {
+    let (sequences, quotes): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+    let mut view = doc.clone();
+    view.content = quotes.join("\n[...]\n");
+    if !view.source_refs.is_empty() {
+        let mut seq = doc.metadata["start_sequence"].as_i64().unwrap() - 1;
+        view.source_refs.retain(|r| {
+            if r.part_index == 0 {
+                seq += 1;
+            }
+            i32::try_from(seq).is_ok_and(|n| sequences.binary_search(&n).is_ok())
+        });
+    }
+    for field in ["message_times", "message_speakers"] {
+        if let Some(values) = view.metadata.get_mut(field).and_then(Value::as_object_mut) {
+            values.retain(|k, _| k.parse().is_ok_and(|n| sequences.binary_search(&n).is_ok()));
+        }
+    }
+    for key in [
+        "user_turn_spans",
+        "assistant_turn_spans",
+        "content_hash",
+        "overlap_prefix",
+        "overlap_suffix",
+        "start_sequence",
+        "end_sequence",
+        "source_turn",
+    ] {
+        view.metadata.remove(key);
+    }
+    view.metadata
+        .insert("excerpt_sequences".into(), json!(sequences));
+    view
+}
+
 pub(super) fn can_quote(input: &SearchInput, doc: &MemoryDocument) -> bool {
+    !quotable_spans(input, doc).is_empty()
+}
+
+fn quotable_spans(input: &SearchInput, doc: &MemoryDocument) -> Vec<MessageSpan> {
     if doc.memory_type != MemoryType::Segment
-        || doc.user_id != input.user_id
-        || doc.workspace_id != input.workspace_id
+        || !super::engine::in_workspace_scope(doc, &input.user_id, &input.workspace_id)
         || (!input.generation_id.is_empty() && doc.generation_id != input.generation_id)
         || doc.conversation_id.is_empty()
         || !doc.effective_score.is_finite()
         || doc.effective_score <= 0.0
         || metadata_bool(&doc.metadata, "is_superseded")
-        || matches!(
-            doc.status.as_str(),
-            "source_invalidated" | "archived" | "deleted"
-        )
     {
-        return false;
+        return Vec::new();
     }
     let start = doc.metadata.get("start_sequence").and_then(Value::as_i64);
     let end = doc.metadata.get("end_sequence").and_then(Value::as_i64);
     let Some((s, e)) = start.zip(end) else {
-        return false;
+        return Vec::new();
     };
-    s > 0 && e >= s && !verified_spans(doc).is_empty()
+    if s <= 0 || e < s || !links_match_range(doc, s, e) {
+        return Vec::new();
+    }
+    verified_spans(doc)
 }
 
 struct ConversationTurns<'a> {
@@ -182,6 +287,7 @@ struct Turn<'a> {
     sequence: i32,
     quote: &'a str,
     priority: f64,
+    direct: bool,
     earliest: bool,
 }
 
@@ -192,17 +298,26 @@ struct Space {
 }
 
 fn format_turn_line(turn: &Turn<'_>, conv_num: usize) -> String {
-    let mut prefix = format!("#{}", turn.sequence);
-    if let Some(ts) = message_time(turn.doc, turn.sequence) {
-        let _ = write!(prefix, " {}", ts.format("%Y-%m-%d %a %H:%M:%S%:z"));
-    }
-    if let Some(person) = speaker_number(turn.doc, turn.sequence) {
-        let _ = write!(prefix, " C{conv_num}-P{person}");
-    }
-    format!("{prefix} {}\n", turn.quote)
+    format_excerpt_line(turn.doc, turn.sequence, turn.quote, conv_num)
 }
 
-fn format_group_stamp(doc: &MemoryDocument, conv_num: usize) -> String {
+pub(super) fn format_excerpt_line(
+    doc: &MemoryDocument,
+    sequence: i32,
+    quote: &str,
+    conv_num: usize,
+) -> String {
+    let mut prefix = format!("#{sequence}");
+    if let Some(ts) = message_time(doc, sequence) {
+        let _ = write!(prefix, " {}", ts.format("%Y-%m-%d %a %H:%M:%S%:z"));
+    }
+    if let Some(person) = speaker_number(doc, sequence) {
+        let _ = write!(prefix, " C{conv_num}-P{person}");
+    }
+    format!("{prefix} {quote}\n")
+}
+
+pub(super) fn format_group_stamp(doc: &MemoryDocument, conv_num: usize) -> String {
     let session = session_time(doc);
     if session.timestamp() == 0 {
         format!("\n[C{conv_num} session date unavailable]\n")
@@ -218,6 +333,7 @@ fn select_turns<'a>(
     turns: &[Turn<'a>],
     aliases: &HashMap<SourceKey<'a>, usize>,
     mut available: Space,
+    pinned: usize,
 ) -> Vec<ConversationTurns<'a>> {
     let mut groups: HashMap<SourceKey<'a>, ConversationTurns<'a>> = HashMap::new();
     let mut admit = |turn: Turn<'a>, space: &mut Space| {
@@ -248,6 +364,11 @@ fn select_turns<'a>(
         group.turns.push((turn, line));
         true
     };
+
+    let (fixed, turns) = turns.split_at(pinned);
+    if !fixed.iter().all(|&turn| admit(turn, &mut available)) {
+        return Vec::new();
+    }
 
     let mut reserve = Space {
         bytes: available.bytes / 3,
@@ -317,15 +438,14 @@ fn collect_turns<'a>(
 
     let mut turns = Vec::new();
     for (rank, doc) in candidates.iter().enumerate() {
-        if !can_quote(input, doc)
-            || primary
-                .iter()
-                .any(|m| !m.node_id.is_empty() && m.node_id == doc.node_id)
+        if primary
+            .iter()
+            .any(|m| !m.node_id.is_empty() && m.node_id == doc.node_id)
         {
             continue;
         }
         let sk = source_key(doc);
-        for span in verified_spans(doc) {
+        for span in quotable_spans(input, doc) {
             if span.end - span.start > bytes || !seen.insert((sk, span.sequence)) {
                 continue;
             }
@@ -336,6 +456,7 @@ fn collect_turns<'a>(
                 sequence: span.sequence,
                 quote: &doc.content[span.start..span.end],
                 priority: 0.0,
+                direct: false,
                 earliest: false,
             });
         }
@@ -356,14 +477,13 @@ fn collect_turns<'a>(
 
 fn prioritize(turns: &mut [Turn<'_>], query: &str) {
     let query_terms: HashSet<_> = extract_query_terms(query).into_iter().collect();
-    let mut frequency = HashMap::<String, usize>::new();
+    let mut frequency = HashMap::<&str, usize>::new();
     let matches: Vec<_> = turns
         .iter()
         .map(|turn| {
-            let mut terms = extract_query_terms(&turn.quote["user: ".len()..]);
-            terms.retain(|term| query_terms.contains(term));
-            for term in &terms {
-                *frequency.entry(term.clone()).or_default() += 1;
+            let terms = matching_query_terms(&turn.quote["user: ".len()..], &query_terms);
+            for &term in &terms {
+                *frequency.entry(term).or_default() += 1;
             }
             terms
         })
@@ -371,6 +491,7 @@ fn prioritize(turns: &mut [Turn<'_>], query: &str) {
     let count = turns.len() as f64;
     let mut direct = HashMap::new();
     for (turn, terms) in turns.iter_mut().zip(matches) {
+        turn.direct = !terms.is_empty();
         let weight: f64 = terms
             .iter()
             .map(|term| ((1.0 + count) / (1.0 + frequency[term] as f64)).ln())

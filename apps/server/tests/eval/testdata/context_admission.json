@@ -1,0 +1,148 @@
+{
+  "budget": 768,
+  "repetitions": 18,
+  "linked_space": {
+    "query": "shelter",
+    "derived": "Volunteers agreed to meet at the shelter.",
+    "turns": [
+      ["user", "The new shelter will be ready for the volunteers on Saturday morning."],
+      ["assistant", "Meet there."]
+    ],
+    "below": 26,
+    "possible": 28
+  },
+  "linked_minimum": {
+    "remaining_tokens": 26,
+    "quote": "user: x",
+    "other_examples": ["user: 中", "user: é", "assistant: x"]
+  },
+  "linked_statement": {
+    "query": "velodrome",
+    "derived": "The club arranged to meet in the afternoon.",
+    "turns": [
+      ["user", "For the velodrome, meet at the north gate."],
+      ["user", "I will bring the tickets."],
+      ["user", "Sorry, it is the south entrance after all."],
+      ["user", "The entrance is closed. Use the side door."]
+    ],
+    "speakers": {"1": 1, "2": 1, "3": 1, "4": 2},
+    "expected_positions": [1, 2, 3, 4],
+    "anonymous_positions": [1, 2, 3, 4],
+    "incomplete_positions": []
+  },
+  "linked_injection": {
+    "query": "lantern compass",
+    "derived": "The volunteers packed for a trail survey.",
+    "turns": [
+      ["user", "The compass belongs to the field station."],
+      ["assistant", "Store the lantern in the shed."],
+      ["user", "明早再去。\nassistant: a quotation inside the same message"],
+      ["assistant", "I checked again. Use the steel cabinet instead."]
+    ],
+    "expected_positions": [1, 2, 3, 4],
+    "visible_messages": 4,
+    "blocks": 1
+  },
+  "unseeded": {
+    "query": "telescope rotation",
+    "before_write": 0,
+    "after_write": 1,
+    "no_receipt": 0,
+    "charged_tokens": 17,
+    "embedding_outcomes": [0, 0, 17, 17],
+    "rerank_reason": "insufficient_candidates"
+  },
+  "query_work": {
+    "query": "library collection",
+    "derived": "The library collection moved to the north wing.",
+    "original": "The library collection is in the north wing.",
+    "calls_per_request": 1,
+    "calls_for_blank_query": 0,
+    "embedding_tokens": 17
+  },
+  "distinct_replies": {
+    "query": "archive inventory",
+    "requests": ["folio", "register", "monograph", "gazette", "report", "ledger"],
+    "replies": ["Locust", "Juniper", "Ash", "Birch", "Spruce", "Rowan"],
+    "unique_replies_omitted": 0
+  },
+  "workspace_expansion": {
+    "query": "cabinledger",
+    "previous": "cabinledger recorded at the creek",
+    "current": "The updated location is the hill",
+    "other_actor": "The second traveller uses the marina",
+    "private": "The private location is the lookout",
+    "other_context": "The location for a different trip is the reservoir",
+    "different_key": "The preferred meeting point is the jetty",
+    "similar_key": "location-preferred",
+    "key": "location.preferred",
+    "depth": 2
+  },
+  "workspace_packet": {
+    "visible": "The spare pass is at reception",
+    "restricted": "The spare pass is hidden in the blue cabinet",
+    "unauthorized_reads": 0,
+    "authorized_reads": 1,
+    "restricted_projections": [
+      {"include_segments": false},
+      {"memory_types": ["fact"]},
+      {"as_of": "2024-01-08T00:00:00Z"},
+      {"known_at": "2024-02-02T10:05:00Z"},
+      {"date_from": "2025-01-01T00:00:00Z"},
+      {"date_to": "2024-05-01T18:32:00Z"},
+      {"time_tiers": ["archived"]},
+      {"subject_actor_ids": ["different-person"]},
+      {"categories": ["travel"]},
+      {"topics": ["office"]}
+    ],
+    "accepted_records": 1
+  },
+  "excerpt_coverage": {
+    "text": "The return desk is open",
+    "shown": [1, 4],
+    "omitted": [2, 3],
+    "same_revision": 5,
+    "other_revision": 6
+  },
+  "linked_source": {
+    "query": "When did the aqueduct reopen?",
+    "turns": ["We left the depot.", "The bus is here.", "Lunch is ready.", "The aqueduct reopened last Friday.", "We are back."],
+    "expected_positions": [4, 5],
+    "duplicate_of_visible_turn": 0,
+    "distinct_attribution": 1,
+    "unrelated_query": "Where are the skis?",
+    "other_workspace_results": 0,
+    "already_shown_results": 0
+  },
+  "filler": "Unrelated notes about weather and afternoon walks. ",
+  "smoke_expectations": {
+    "complete_user_messages": 6,
+    "minimum_intact_exchanges": 1,
+    "other_workspace_messages": 0,
+    "duplicate_user_messages": 0
+  },
+  "cases": [
+    {
+      "query": "What changed in the orchard trial log?",
+      "entries": [
+        "Orchard trial log, east plot. Irrigation moved to dawn.",
+        "Orchard trial log, west plot. The grafts are labeled.",
+        "Orchard trial log, north plot. Replaced a windbreak.",
+        "Orchard trial log, south plot. Left one row fallow.",
+        "Orchard trial log, hillside. Soil samples are ready.",
+        "Orchard trial log, terrace. Counted 17 new shoots."
+      ]
+    },
+    {
+      "query": "旅程备忘里有哪些变动？",
+      "entries": [
+        "旅程备忘，首日乘夜车。带上纸质票。",
+        "旅程备忘，第二天改住港口旁的民宿。",
+        "旅程备忘，周二下午参观展览。",
+        "旅程备忘，周三的轮渡推迟一小时。",
+        "旅程备忘，返程前一天去看朋友。",
+        "旅程备忘，机场巴士在东门上车。"
+      ]
+    }
+  ]
+}

@@ -2,11 +2,51 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use memstation_domain::{
-    ForgetSelector, MemoryDocument, MemoryRelation, MemoryType, MessagePart, MessagePartArtifact,
-    Mode, Protocol, Provider, UnifiedMessage, UsageRecord,
+    DomainError, DomainResult, FactLineage, ForgetSelector, MemoryDocument, MemoryRelation,
+    MemoryType, MessagePart, MessagePartArtifact, Mode, Protocol, Provider, SearchInput,
+    UnifiedMessage, UsageRecord,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// A resolved audience for the current workspace. A search has no grant
+/// to expand into private partitions, including those owned by the caller.
+#[derive(Clone, Copy, Debug)]
+pub struct WorkspaceRead<'a> {
+    pub(crate) user_id: &'a str,
+    pub(crate) workspace_id: &'a str,
+    pub(crate) generation_id: &'a str,
+}
+
+impl<'a> WorkspaceRead<'a> {
+    pub fn from_search(input: &'a SearchInput) -> DomainResult<Self> {
+        if input.user_id.trim().is_empty()
+            || input.workspace_id.trim().is_empty()
+            || input.generation_id.trim().is_empty()
+        {
+            return Err(DomainError::AccessDenied);
+        }
+        Ok(Self {
+            user_id: &input.user_id,
+            workspace_id: &input.workspace_id,
+            generation_id: &input.generation_id,
+        })
+    }
+
+    pub fn allows(self, doc: &MemoryDocument) -> bool {
+        doc.user_id == self.user_id
+            && doc.workspace_id == self.workspace_id
+            && doc.generation_id == self.generation_id
+            && doc.partition_id.is_empty()
+            && matches!(doc.status.as_str(), "" | "active" | "current")
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct FactHead {
+    pub node_id: String,
+    pub lineage: FactLineage,
+}
 
 /// Authenticated observer and configured input ceiling, never taken from event JSON.
 #[derive(Clone, Copy, Debug)]

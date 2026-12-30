@@ -1623,6 +1623,9 @@ async fn memory_engine_supersession_canonicalization_conversation_expansion_and_
     new_fact.metadata.insert("revision_seq".into(), json!(2));
     new_fact
         .metadata
+        .insert("source_conversation_revision".into(), json!(3));
+    new_fact
+        .metadata
         .insert("source_quotes".into(), json!([{ "sequence_num": 2 }]));
 
     let companion_summary = MemoryDocument {
@@ -1653,31 +1656,40 @@ async fn memory_engine_supersession_canonicalization_conversation_expansion_and_
         async fn read_turns(
             &self,
             _user_id: &str,
-            _workspace_id: &str,
+            workspace_id: &str,
             conversation_id: &str,
             _sequences: &[i32],
             _radius: usize,
         ) -> DomainResult<Vec<SourceContextTurn>> {
+            let refs = |message: &str| {
+                vec![memstation_domain::SourceRef {
+                    workspace_id: workspace_id.into(),
+                    message_id: message.into(),
+                    revision: 1,
+                    ..Default::default()
+                }]
+            };
+            let metadata = HashMap::from([("source_conversation_revision".into(), json!(3))]);
             Ok(vec![
                 SourceContextTurn {
                     conversation_id: conversation_id.to_string(),
                     sequence_num: 1,
                     role: "user".into(),
                     speaker: "Alice".into(),
-                    text: "Neighbor context turn before anchor".into(),
+                    text: "user: Neighbor context turn before anchor".into(),
                     is_anchor: false,
-                    refs: Vec::new(),
-                    metadata: HashMap::new(),
+                    refs: refs("previous"),
+                    metadata: metadata.clone(),
                 },
                 SourceContextTurn {
                     conversation_id: conversation_id.to_string(),
                     sequence_num: 2,
                     role: "user".into(),
                     speaker: "Alice".into(),
-                    text: "I just moved to Tokyo Shibuya yesterday!".into(),
+                    text: "user: I just moved to Tokyo Shibuya yesterday!".into(),
                     is_anchor: true,
-                    refs: Vec::new(),
-                    metadata: HashMap::new(),
+                    refs: refs("current"),
+                    metadata,
                 },
             ])
         }
@@ -1724,6 +1736,8 @@ async fn memory_engine_supersession_canonicalization_conversation_expansion_and_
             &SearchInput {
                 user_id: "u1".into(),
                 workspace_id: ws,
+                generation_id: gen_id.into(),
+                include_segments: true,
                 ..Default::default()
             },
             &[new_fact],

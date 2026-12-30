@@ -221,7 +221,11 @@ pub(super) fn shared_boundary<'a>(
     Some((edge.next, body))
 }
 
-fn segment_header(doc: &MemoryDocument, number: Option<usize>, start: Option<i64>) -> String {
+pub(super) fn segment_header(
+    doc: &MemoryDocument,
+    number: Option<usize>,
+    start: Option<i64>,
+) -> String {
     let mut label = String::new();
     if let Some(number) = number {
         let _ = write!(label, "C{number} ");

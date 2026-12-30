@@ -24,16 +24,17 @@ use uuid::Uuid;
 
 use crate::graph_walk::walk_relations;
 use crate::lexical::{
-    BM25_B, BM25_K1, SearchIndexScope, bm25_lookup_terms, bm25_query_term_idf, build_fact_lineage,
-    build_key_memory_search_payload, build_search_index_payload, canonical_fact_lineage_group_id,
-    ensure_fact_lineage_metadata, extract_query_terms, normalize_bm25_score,
+    BM25_B, BM25_K1, SearchIndexScope, bm25_lookup_terms, bm25_query_term_idf,
+    build_key_memory_search_payload, build_search_index_payload, ensure_fact_lineage_metadata,
+    extract_query_terms, normalize_bm25_score,
 };
+use crate::lineage::{FactRevision, lineage_for, workspace_heads};
 use crate::models::{
     APIKeyRecord, ActorRecord, BlobObject, ConversationFinalizeInput, ConversationStateUpdate,
-    DocumentBatch, EmbeddingIndexProfile, EntityNameMatch, KeyMemoryQuery, LexicalSearchInput,
-    LinkProjection, MemoryGenerationCarry, MemoryGenerationSource, MemoryKeywordRecord,
-    MemorySourceSnapshot, MemoryTombstone, ProviderCredentialRecord, SystemSettingRecord,
-    TokenUsageRecord,
+    DocumentBatch, EmbeddingIndexProfile, EntityNameMatch, FactHead, KeyMemoryQuery,
+    LexicalSearchInput, LinkProjection, MemoryGenerationCarry, MemoryGenerationSource,
+    MemoryKeywordRecord, MemorySourceSnapshot, MemoryTombstone, ProviderCredentialRecord,
+    SystemSettingRecord, TokenUsageRecord, WorkspaceRead,
 };
 use crate::traits::{
     AICallRepository, APIKeyRepository, AuditRepository, ConversationRepository,
@@ -683,6 +684,7 @@ impl State {
             {
                 return Err(DomainError::AccessConflict);
             }
+            doc.created_at = existing.created_at;
             doc.revision = existing.revision.max(doc.revision) + 1;
         } else {
             doc.revision = doc.revision.max(1);
@@ -1045,6 +1047,92 @@ impl MemoryRepository for InMemoryStore {
         Ok(docs)
     }
 
+    async fn load_workspace_conversations(
+        &self,
+        scope: WorkspaceRead<'_>,
+        conversation_ids: &[&str],
+        include_segments: bool,
+    ) -> DomainResult<Vec<MemoryDocument>> {
+        if conversation_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let requested: HashSet<_> = conversation_ids.iter().copied().collect();
+        let mut docs: Vec<_> = self
+            .state
+            .read()
+            .visible_documents()
+            .filter(|d| {
+                scope.allows(d)
+                    && requested.contains(d.conversation_id.as_str())
+                    && (include_segments || d.memory_type != MemoryType::Segment)
+            })
+            .cloned()
+            .collect();
+        docs.sort_unstable_by(|a, b| {
+            a.conversation_id
+                .cmp(&b.conversation_id)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(docs)
+    }
+
+    async fn load_source_segments(
+        &self,
+        scope: WorkspaceRead<'_>,
+        conversation_ids: &[&str],
+        limit: usize,
+    ) -> DomainResult<Option<Vec<MemoryDocument>>> {
+        if conversation_ids.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let requested: HashSet<_> = conversation_ids.iter().copied().collect();
+        let mut docs: Vec<_> = self
+            .state
+            .read()
+            .visible_documents()
+            .filter(|doc| {
+                doc.memory_type == MemoryType::Segment
+                    && scope.allows(doc)
+                    && matches!(doc.status.as_str(), "active" | "current")
+                    && requested.contains(doc.conversation_id.as_str())
+            })
+            .take(limit.saturating_add(1))
+            .cloned()
+            .collect();
+        if docs.len() > limit {
+            return Ok(None);
+        }
+        docs.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        Ok(Some(docs))
+    }
+
+    async fn load_workspace_fact_heads(
+        &self,
+        scope: WorkspaceRead<'_>,
+        lineage_group_ids: &[&str],
+    ) -> DomainResult<Vec<FactHead>> {
+        if lineage_group_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let requested: HashSet<_> = lineage_group_ids.iter().copied().collect();
+        let revisions: Vec<_> = self
+            .state
+            .read()
+            .visible_documents()
+            .filter(|d| {
+                d.memory_type == MemoryType::Fact
+                    && scope.allows(d)
+                    && d.metadata
+                        .get("lineage_group_id")
+                        .and_then(|g| g.as_str())
+                        .is_some_and(|id| requested.contains(id))
+            })
+            .map(FactRevision::from)
+            .collect();
+        Ok(workspace_heads(revisions))
+    }
+
     async fn search(&self, input: SearchInput) -> DomainResult<SearchResult> {
         let top_n = if input.top_n == 0 { 10 } else { input.top_n };
         let allowed_types = if input.memory_types.is_empty() {
@@ -1268,42 +1356,15 @@ impl MemoryRepository for InMemoryStore {
 
         let group_id = metadata_string(&target.metadata, "lineage_group_id");
         if group_id.is_empty() {
-            return Ok(build_fact_lineage(vec![target]));
+            return Ok(lineage_for(&target, [&target]));
         }
-        let siblings: Vec<MemoryDocument> = guard
-            .visible_documents()
-            .filter(|d| {
-                d.user_id == user_id
-                    && d.memory_type == MemoryType::Fact
-                    && matches_doc_generation(generation_id, d)
-                    && metadata_string(&d.metadata, "lineage_group_id") == group_id
-            })
-            .cloned()
-            .collect();
-        Ok(build_fact_lineage(siblings))
-    }
-
-    async fn list_fact_lineage_by_key(
-        &self,
-        user_id: &str,
-        generation_id: &str,
-        fact_key: &str,
-    ) -> DomainResult<FactLineage> {
-        let target_group = canonical_fact_lineage_group_id(user_id, fact_key);
-        let guard = self.state.read();
-        let siblings: Vec<MemoryDocument> = guard
-            .visible_documents()
-            .filter(|d| {
-                d.user_id == user_id
-                    && d.memory_type == MemoryType::Fact
-                    && matches_doc_generation(generation_id, d)
-                    && (metadata_string(&d.metadata, "fact_key")
-                        .eq_ignore_ascii_case(fact_key.trim())
-                        || metadata_string(&d.metadata, "lineage_group_id") == target_group)
-            })
-            .cloned()
-            .collect();
-        Ok(build_fact_lineage(siblings))
+        let siblings = guard.visible_documents().filter(|d| {
+            d.user_id == user_id
+                && d.memory_type == MemoryType::Fact
+                && matches_doc_generation(generation_id, d)
+                && metadata_string(&d.metadata, "lineage_group_id") == group_id
+        });
+        Ok(lineage_for(&target, siblings))
     }
 
     async fn match_entity_names(

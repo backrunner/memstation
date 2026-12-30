@@ -1,7 +1,122 @@
 //! Only the workspace-verified, message-for-message projection is visible to
 //! the production evidence reader. Dataset references are joined afterwards.
 use super::*;
-use memstation_service::{EvidenceOptions, SourceContextReader, SourceContextTurn};
+use memstation_service::{
+    EvidenceOptions, SourceContextReader, SourceContextTurn, memory::pack_evidence,
+};
+
+type Packet = (String, Vec<MemoryDocument>, HashMap<String, String>);
+
+/// Preserve the planner input and any follow-up results before spending the
+/// remaining reader bytes. No deferred turn can change an earlier label.
+pub(crate) struct EvidenceDraft {
+    pub(crate) packet: Packet,
+    radius: usize,
+    budget: usize,
+    pending: Vec<MemoryDocument>,
+}
+
+impl EvidenceDraft {
+    pub(crate) fn new(packet: Packet, budget: usize, radius: usize) -> Self {
+        Self {
+            packet,
+            budget,
+            radius,
+            pending: Vec::new(),
+        }
+    }
+
+    fn protect(
+        &mut self,
+        docs: &[MemoryDocument],
+        required: &[MemoryDocument],
+        turns: Vec<MemoryDocument>,
+    ) -> Vec<MemoryDocument> {
+        if turns.is_empty() {
+            return turns;
+        }
+        // Preserve all turns admitted by the shared evidence policy and
+        // reserve the leading citation's immediate dialogue for the reader.
+        let opts = EvidenceOptions {
+            required_ids: required.iter().map(|d| d.id.clone()).collect(),
+            max_bytes: self.budget,
+            max_estimated_tokens: 0,
+            ..Default::default()
+        };
+        let admitted: HashSet<_> = pack_evidence(docs, &turns, &opts)
+            .into_iter()
+            .filter(|d| d.metadata.get("source_context") == Some(&Value::Bool(true)))
+            .map(|d| d.id)
+            .collect();
+        let leading = turns
+            .iter()
+            .find(|d| d.metadata.get("source_anchor") == Some(&Value::Bool(true)))
+            .map(|d| {
+                (
+                    d.conversation_id.clone(),
+                    d.metadata["start_sequence"].as_i64(),
+                )
+            });
+        let (priority, pending): (Vec<_>, Vec<_>) =
+            turns.into_iter().partition(|d| admitted.contains(&d.id));
+        if let Some((window, Some(seq))) = leading {
+            self.pending.extend(pending.into_iter().filter(|d| {
+                d.conversation_id == window
+                    && d.metadata["start_sequence"]
+                        .as_i64()
+                        .is_some_and(|n| n.abs_diff(seq) <= self.radius as u64)
+            }));
+        }
+        priority
+    }
+
+    pub(crate) fn finish(
+        mut self,
+        sources: &Sources,
+        scope: &Scope,
+        query: &str,
+    ) -> Result<Packet> {
+        if self.radius > 0 && sources.scope.as_ref() != Some(scope) {
+            bail!("retrieval session scope changed during evidence admission");
+        }
+        if self.radius == 0 || self.packet.0.len() >= self.budget {
+            return Ok(self.packet);
+        }
+        let input = SearchInput {
+            user_id: scope.user_id.clone(),
+            workspace_id: scope.workspace_id.clone(),
+            generation_id: sources.generation.clone(),
+            include_segments: true,
+            query: query.into(),
+            ..Default::default()
+        };
+        let shown: HashSet<_> = self
+            .packet
+            .1
+            .iter()
+            .filter(|d| d.memory_type == MemoryType::Segment)
+            .flat_map(|d| d.source_refs.iter().map(|r| r.message_id.as_str()))
+            .collect();
+        self.pending.retain(|d| {
+            d.source_refs
+                .iter()
+                .all(|r| !shown.contains(r.message_id.as_str()))
+        });
+        append_pipeline_context_evidence(&mut self.packet, &self.pending, self.budget);
+        let used = self.packet.0.len();
+        let limit = self.budget.min(used.saturating_add(used / 5));
+        if used < limit {
+            let groups =
+                MemoryEngine::linked_source_groups(&input, &self.packet.1, &sources.windows)?;
+            append_pipeline_context_groups(
+                &mut self.packet,
+                groups.iter().map(Vec::as_slice),
+                limit,
+            );
+        }
+        Ok(self.packet)
+    }
+}
 
 struct Neighbors<'a> {
     scope: &'a Scope,
@@ -48,17 +163,47 @@ impl SourceContextReader for Neighbors<'_> {
 }
 
 impl Sources {
+    async fn source_turns(
+        &self,
+        scope: &Scope,
+        docs: &[MemoryDocument],
+        radius: usize,
+        max_anchors: usize,
+        shown: HashSet<&str>,
+    ) -> Result<Vec<MemoryDocument>> {
+        let input = SearchInput {
+            user_id: scope.user_id.clone(),
+            workspace_id: scope.workspace_id.clone(),
+            generation_id: self.generation.clone(),
+            // This separately authorized projection follows candidate
+            // retrieval, including explicitly hydrated derived records.
+            include_segments: true,
+            ..Default::default()
+        };
+        let projection = Neighbors {
+            scope,
+            windows: &self.windows,
+            shown,
+        };
+        Ok(
+            MemoryEngine::verified_source_turns(&input, docs, radius, max_anchors, &projection)
+                .await?,
+        )
+    }
+
     pub async fn evidence(
         &self,
         scope: &Scope,
         docs: &[MemoryDocument],
         budget: usize,
         radius: usize,
-    ) -> Result<(String, Vec<MemoryDocument>, HashMap<String, String>)> {
+    ) -> Result<EvidenceDraft> {
         self.check(scope, docs)?;
-        let primary = pack_pipeline_context_evidence(docs, budget);
+        let mut primary = pack_pipeline_context_evidence(docs, budget);
+        let mut draft = EvidenceDraft::new(Default::default(), budget, radius);
         if radius == 0 || docs.is_empty() {
-            return Ok(primary);
+            draft.packet = primary;
+            return Ok(draft);
         }
         let shown = primary
             .1
@@ -66,49 +211,26 @@ impl Sources {
             .filter(|d| d.memory_type == MemoryType::Segment)
             .flat_map(|d| d.source_refs.iter().map(|r| r.message_id.as_str()))
             .collect();
-        let projection = Neighbors {
-            scope,
-            windows: &self.windows,
-            shown,
-        };
-        let input = SearchInput {
-            user_id: scope.user_id.clone(),
-            workspace_id: scope.workspace_id.clone(),
-            ..Default::default()
-        };
-        let options = EvidenceOptions {
-            neighbor_turns: radius,
-            max_bytes: budget,
-            max_estimated_tokens: 0,
-            max_anchors: (budget / 1_000).clamp(16, 48),
-            required_ids: primary.1.iter().map(|d| d.id.clone()).collect(),
-        };
-        let packet =
-            MemoryEngine::prepare_evidence_from_reader(&input, docs, &options, &projection).await?;
-        if packet.diagnostics.unavailable != 0 {
-            bail!("source projection failed to verify a retrieved anchor");
-        }
-        // Keep every admitted primary record intact. Only use the original
-        // spare bytes for verified turns. Render opaque labels after admission.
-        let mut combined = primary.1;
-        combined.extend(
-            packet
-                .memories
-                .into_iter()
-                .filter(|d| d.metadata.get("source_context") == Some(&Value::Bool(true))),
-        );
-        Ok(pack_pipeline_context_evidence(&combined, budget))
+        let turns = self
+            .source_turns(scope, docs, radius, (budget / 1_000).clamp(16, 48), shown)
+            .await?;
+        // Charge only the opaque lines that reach this reader. Keep the
+        // admitted records, their original bytes and their labels intact.
+        let turns = draft.protect(docs, &primary.1, turns);
+        append_pipeline_context_evidence(&mut primary, &turns, budget);
+        draft.packet = primary;
+        Ok(draft)
     }
 
     pub async fn evidence_with_followup(
         &self,
         scope: &Scope,
         pass1_pool: &[MemoryDocument],
-        (p1_text, p1_selected): (&str, Vec<MemoryDocument>),
+        mut draft: EvidenceDraft,
         followup_lists: &[Vec<MemoryDocument>],
-        budget: usize,
-        radius: usize,
-    ) -> Result<(String, Vec<MemoryDocument>, HashMap<String, String>)> {
+    ) -> Result<EvidenceDraft> {
+        let (budget, radius) = (draft.budget, draft.radius);
+        let (p1_text, p1_selected, _) = &draft.packet;
         self.check(scope, pass1_pool)?;
         for list in followup_lists {
             self.check(scope, list)?;
@@ -147,7 +269,7 @@ impl Sources {
         }
 
         if novel_followups.is_empty() {
-            return Ok(pack_pipeline_context_evidence(&p1_selected, budget));
+            return Ok(draft);
         }
 
         let has_derived = pass1_pool
@@ -157,7 +279,6 @@ impl Sources {
 
         if !has_derived {
             // Segment-only (`raw`) mode: preserve Pass-1 verbatim records at the front and fill up to `budget`.
-            let mut combined = p1_selected;
             let mut all_seg_msgs = shown_msgs_owned;
             for d in &novel_followups {
                 for r in &d.source_refs {
@@ -167,43 +288,20 @@ impl Sources {
             let mut extra_turns = Vec::new();
             if radius > 0 {
                 let shown: HashSet<&str> = all_seg_msgs.iter().map(String::as_str).collect();
-                let projection = Neighbors {
-                    scope,
-                    windows: &self.windows,
-                    shown,
-                };
-                let input = SearchInput {
-                    user_id: scope.user_id.clone(),
-                    workspace_id: scope.workspace_id.clone(),
-                    ..Default::default()
-                };
-                let options = EvidenceOptions {
-                    neighbor_turns: radius,
-                    max_bytes: budget,
-                    max_estimated_tokens: 0,
-                    max_anchors: novel_followups.len().max(16),
-                    required_ids: novel_followups.iter().map(|d| d.id.clone()).collect(),
-                };
-                let packet = MemoryEngine::prepare_evidence_from_reader(
-                    &input,
-                    &novel_followups,
-                    &options,
-                    &projection,
-                )
-                .await?;
-                if packet.diagnostics.unavailable != 0 {
-                    bail!("source projection failed to verify a retrieved anchor");
-                }
-                extra_turns.extend(
-                    packet
-                        .memories
-                        .into_iter()
-                        .filter(|d| d.metadata.get("source_context") == Some(&Value::Bool(true))),
-                );
+                extra_turns = self
+                    .source_turns(
+                        scope,
+                        &novel_followups,
+                        radius,
+                        novel_followups.len().max(16),
+                        shown,
+                    )
+                    .await?;
             }
-            combined.extend(novel_followups);
-            combined.extend(extra_turns);
-            return Ok(pack_pipeline_context_evidence(&combined, budget));
+            let turns = draft.protect(&novel_followups, &novel_followups, extra_turns);
+            append_pipeline_context_evidence(&mut draft.packet, &novel_followups, budget);
+            append_pipeline_context_evidence(&mut draft.packet, &turns, budget);
+            return Ok(draft);
         }
 
         // Mixed/derived mode: lock 100% of Pass-1 (`p1_selected`) at the front and append a bounded
@@ -238,41 +336,16 @@ impl Sources {
                 }
             }
             let shown: HashSet<&str> = shown_with_b.iter().map(String::as_str).collect();
-            let projection = Neighbors {
-                scope,
-                windows: &self.windows,
-                shown,
-            };
-            let input = SearchInput {
-                user_id: scope.user_id.clone(),
-                workspace_id: scope.workspace_id.clone(),
-                ..Default::default()
-            };
-            let options = EvidenceOptions {
-                neighbor_turns: radius,
-                max_bytes: budget,
-                max_estimated_tokens: 0,
-                max_anchors: max_tier_b,
-                required_ids: tier_b.iter().map(|d| d.id.clone()).collect(),
-            };
-            let packet =
-                MemoryEngine::prepare_evidence_from_reader(&input, &tier_b, &options, &projection)
-                    .await?;
-            if packet.diagnostics.unavailable != 0 {
-                bail!("source projection failed to verify a retrieved anchor");
-            }
-            tier_c.extend(
-                packet
-                    .memories
-                    .into_iter()
-                    .filter(|d| d.metadata.get("source_context") == Some(&Value::Bool(true))),
-            );
+            tier_c = self
+                .source_turns(scope, &tier_b, radius, max_tier_b, shown)
+                .await?;
         }
 
-        let mut combined = p1_selected;
-        combined.extend(tier_b);
-        combined.extend(tier_c);
-        combined.extend(tier_d);
-        Ok(pack_pipeline_context_evidence(&combined, cap))
+        let turns = draft.protect(&tier_b, &tier_b, tier_c);
+        draft.budget = cap;
+        for tier in [&tier_b, &turns, &tier_d] {
+            append_pipeline_context_evidence(&mut draft.packet, tier, cap);
+        }
+        Ok(draft)
     }
 }

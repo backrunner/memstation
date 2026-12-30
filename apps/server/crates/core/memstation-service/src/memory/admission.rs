@@ -11,6 +11,7 @@ use super::evidence::{
     EvidenceOptions, build_evidence_system_prompt, build_injection_system_prompt,
     estimate_evidence_tokens, injection_eligible, pack_injection_memories,
 };
+use super::timeline::source_key;
 use super::user_turns::{can_quote, supplement_injection};
 
 fn limits(tokens: usize) -> EvidenceOptions {
@@ -37,6 +38,24 @@ impl MemoryEngine {
         } else {
             default
         };
+        let (mut records, mut prompt) = self
+            .pack_primary(input, &candidates, head, budget, inject_context)
+            .await?;
+        if inject_context && input.include_segments {
+            self.extend_linked_injection(input, &mut records, &mut prompt, budget, &candidates)
+                .await?;
+        }
+        Ok((records, prompt))
+    }
+
+    async fn pack_primary(
+        &self,
+        input: &SearchInput,
+        candidates: &[MemoryDocument],
+        head: Vec<MemoryDocument>,
+        budget: usize,
+        inject_context: bool,
+    ) -> DomainResult<(Vec<MemoryDocument>, String)> {
         let has_derived = head
             .iter()
             .any(|d| !matches!(d.memory_type, MemoryType::KeyMemory | MemoryType::Segment));
@@ -46,7 +65,7 @@ impl MemoryEngine {
             || !candidates.iter().any(|d| can_quote(input, d))
         {
             return self
-                .pack_injection_window(input, &candidates, head, budget, inject_context)
+                .pack_injection_window(input, candidates, head, budget, inject_context)
                 .await;
         }
 
@@ -66,13 +85,13 @@ impl MemoryEngine {
         let mut verbatim_head = keys.clone();
         verbatim_head.extend(segments.clone());
         let (w1_records, w1_text) = self
-            .pack_injection_window(input, &candidates, verbatim_head, budget, inject_context)
+            .pack_injection_window(input, candidates, verbatim_head, budget, inject_context)
             .await?;
 
         let mut novel = Vec::new();
         let mut covered = Vec::new();
         for (ord, doc) in derived.into_iter().enumerate() {
-            if is_covered_by_verbatim_window(&doc, &w1_records, &w1_text) {
+            if is_covered_by_verbatim_window(&doc, &w1_records) {
                 covered.push((ord, doc));
             } else {
                 novel.push((ord, doc));
@@ -95,7 +114,7 @@ impl MemoryEngine {
                 spare_head.extend(spare_items);
                 spare_head.extend(segments.clone());
                 let (ws_records, ws_text) = self
-                    .pack_injection_window(input, &candidates, spare_head, budget, inject_context)
+                    .pack_injection_window(input, candidates, spare_head, budget, inject_context)
                     .await?;
                 if covered_source_count(&ws_records) >= covered_source_count(&w1_records)
                     && verbatim_segment_count(&ws_records) >= verbatim_segment_count(&w1_records)
@@ -110,12 +129,12 @@ impl MemoryEngine {
         hybrid_head.extend(ordered_novel.iter().map(|(_, d)| d.clone()));
         hybrid_head.extend(segments.clone());
         let (w2_records, w2_text) = self
-            .pack_injection_window(input, &candidates, hybrid_head, budget, inject_context)
+            .pack_injection_window(input, candidates, hybrid_head, budget, inject_context)
             .await?;
 
         let newly_uncovered: Vec<(usize, MemoryDocument)> = covered
             .into_iter()
-            .filter(|(_, d)| !is_covered_by_verbatim_window(d, &w2_records, &w2_text))
+            .filter(|(_, d)| !is_covered_by_verbatim_window(d, &w2_records))
             .collect();
         let (wf_records, wf_text) = if newly_uncovered.is_empty() {
             (w2_records, w2_text)
@@ -127,7 +146,7 @@ impl MemoryEngine {
             let mut reconciled_head = keys;
             reconciled_head.extend(merged.into_iter().map(|(_, d)| d));
             reconciled_head.extend(segments);
-            self.pack_injection_window(input, &candidates, reconciled_head, budget, inject_context)
+            self.pack_injection_window(input, candidates, reconciled_head, budget, inject_context)
                 .await?
         };
 
@@ -151,13 +170,8 @@ impl MemoryEngine {
         let cfg = self.evidence_config();
         let opts = limits(budget);
         let (mut records, mut prompt) = if cfg.enabled {
-            let scope = SearchInput {
-                user_id: input.user_id.clone(),
-                workspace_id: input.workspace_id.clone(),
-                ..Default::default()
-            };
             let mut ev_opts = opts.clone();
-            let baseline = self.prepare_evidence(&scope, &head, &ev_opts).await?;
+            let baseline = self.prepare_evidence(input, &head, &ev_opts).await?;
             let mut pool = baseline.memories;
             ev_opts.required_ids = pool.iter().map(|d| d.id.clone()).collect();
             ev_opts.neighbor_turns = cfg.neighbor_turns;
@@ -167,7 +181,7 @@ impl MemoryEngine {
                     pool.push(doc.clone());
                 }
             }
-            let (packet, _) = self.prepare_with_sources(&scope, &pool, &ev_opts).await?;
+            let packet = self.prepare_evidence(input, &pool, &ev_opts).await?;
             (packet.memories, packet.text)
         } else {
             let packed = pack_injection_memories(&head, budget);
@@ -186,7 +200,27 @@ impl MemoryEngine {
         if prompt.is_empty() {
             prompt = build_evidence_system_prompt(&[]);
         }
-        supplement_injection(input, candidates, &mut records, &mut prompt, &opts);
+        let under_pressure = records
+            .iter()
+            .any(|d| d.metadata.contains_key("assistant_turn_spans"))
+            && head.iter().any(|d| {
+                d.memory_type == MemoryType::Segment
+                    && !records.iter().any(|m| m.id == d.id)
+                    && can_quote(input, d)
+            });
+        let render: fn(&[MemoryDocument]) -> String = if cfg.enabled {
+            build_evidence_system_prompt
+        } else {
+            build_injection_system_prompt
+        };
+        supplement_injection(
+            input,
+            candidates,
+            &mut records,
+            &mut prompt,
+            &opts,
+            under_pressure.then_some(render),
+        );
         if records.is_empty() {
             return Ok((Vec::new(), String::new()));
         }
@@ -199,9 +233,9 @@ impl MemoryEngine {
 fn is_covered_by_verbatim_window(
     doc: &MemoryDocument,
     verbatim_records: &[MemoryDocument],
-    verbatim_text: &str,
 ) -> bool {
-    if metadata_bool(&doc.metadata, "supersession_canonicalized")
+    if doc.conversation_id.is_empty()
+        || metadata_bool(&doc.metadata, "supersession_canonicalized")
         || doc
             .metadata
             .get("supersedes_fact_ids")
@@ -211,34 +245,55 @@ fn is_covered_by_verbatim_window(
         return false;
     }
 
-    let quotes: Vec<&str> = doc
+    // A phrase can recur across revisions, roles or separate messages.
+    // Test the cited position against the actual view, never the whole prompt.
+    let source = source_key(doc);
+    let visible = |text: &str, position: Option<i64>| {
+        let text = text.trim();
+        !text.is_empty()
+            && verbatim_records.iter().any(|seg| {
+                if seg.memory_type != MemoryType::Segment
+                    || source_key(seg) != source
+                    || !seg.content.contains(text)
+                {
+                    return false;
+                }
+                if let Some(sequences) = seg.metadata.get("excerpt_sequences") {
+                    return position.is_some_and(|seq| {
+                        sequences
+                            .as_array()
+                            .is_some_and(|list| list.iter().any(|n| n.as_i64() == Some(seq)))
+                    });
+                }
+                position.is_none_or(|seq| {
+                    seg.metadata
+                        .get("start_sequence")
+                        .and_then(serde_json::Value::as_i64)
+                        .is_some_and(|first| first <= seq)
+                        && seg
+                            .metadata
+                            .get("end_sequence")
+                            .and_then(serde_json::Value::as_i64)
+                            .is_some_and(|last| seq <= last)
+                })
+            })
+    };
+    if let Some(quotes) = doc
         .metadata
         .get("source_quotes")
         .and_then(serde_json::Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|q| q.get("quote").and_then(serde_json::Value::as_str))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if !quotes.is_empty() {
-        if !doc.conversation_id.is_empty() {
-            return quotes.iter().all(|q| {
-                verbatim_records.iter().any(|seg| {
-                    seg.memory_type == MemoryType::Segment
-                        && seg.conversation_id == doc.conversation_id
-                        && seg.content.contains(q)
-                })
-            });
-        }
-        return quotes.iter().all(|q| verbatim_text.contains(q));
+        .filter(|quotes| !quotes.is_empty())
+    {
+        return quotes.iter().all(|q| {
+            let Some(seq) = q["sequence_num"].as_i64().filter(|n| *n > 0) else {
+                return false;
+            };
+            q["quote"]
+                .as_str()
+                .is_some_and(|text| visible(text, Some(seq)))
+        });
     }
-
-    let body = doc.content.trim();
-    !body.is_empty() && verbatim_text.contains(body)
+    visible(&doc.content, None)
 }
 
 fn prioritize_distinct_conversations(
@@ -317,13 +372,13 @@ fn cap_complementary_derived(
     candidates: &[MemoryDocument],
     budget: usize,
 ) {
-    if !input.include_segments || budget == 0 || !candidates.iter().any(|d| can_quote(input, d)) {
+    if !input.include_segments || budget == 0 {
         return;
     }
     let has_derived = head
         .iter()
         .any(|d| !matches!(d.memory_type, MemoryType::KeyMemory | MemoryType::Segment));
-    if !has_derived {
+    if !has_derived || !candidates.iter().any(|d| can_quote(input, d)) {
         return;
     }
 
@@ -363,4 +418,66 @@ fn cap_complementary_derived(
     head.extend(keys);
     head.extend(kept_derived);
     head.extend(segments);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn repeated_text_in_an_excerpt_does_not_cover_a_different_citation() {
+        let data: Value = serde_json::from_str(include_str!(
+            "../../../../../tests/eval/testdata/context_admission.json"
+        ))
+        .unwrap();
+        let case = &data["excerpt_coverage"];
+        let phrase = case["text"].as_str().unwrap();
+        let mut view = MemoryDocument {
+            user_id: "user".into(),
+            workspace_id: "workspace".into(),
+            generation_id: "current".into(),
+            conversation_id: "dialogue".into(),
+            memory_type: MemoryType::Segment,
+            content: format!("user: {phrase}\n[...]\nuser: {phrase}"),
+            ..Default::default()
+        };
+        view.metadata
+            .insert("excerpt_sequences".into(), case["shown"].clone());
+        view.metadata.insert(
+            "source_conversation_revision".into(),
+            case["same_revision"].clone(),
+        );
+        let mut fact = view.clone();
+        fact.memory_type = MemoryType::Fact;
+        fact.content = "The desk accepts returns".into();
+        fact.metadata.remove("excerpt_sequences");
+        let covered = |fact: &MemoryDocument| {
+            is_covered_by_verbatim_window(fact, std::slice::from_ref(&view))
+        };
+        for (group, expected) in [("shown", true), ("omitted", false)] {
+            for position in case[group].as_array().unwrap() {
+                fact.metadata.insert(
+                    "source_quotes".into(),
+                    json!([{"sequence_num":position,"quote":phrase}]),
+                );
+                assert_eq!(covered(&fact), expected, "position {position}");
+            }
+        }
+        fact.metadata.insert(
+            "source_quotes".into(),
+            json!([{"sequence_num":1,"quote":phrase}]),
+        );
+        fact.metadata.insert(
+            "source_conversation_revision".into(),
+            case["other_revision"].clone(),
+        );
+        assert!(!covered(&fact));
+        fact.metadata.insert(
+            "source_conversation_revision".into(),
+            case["same_revision"].clone(),
+        );
+        fact.partition_id = "another-agent".into();
+        assert!(!covered(&fact));
+    }
 }
