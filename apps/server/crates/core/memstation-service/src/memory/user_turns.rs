@@ -126,8 +126,15 @@ fn pack_turns(
         return (text, sources);
     };
 
+    let space = Space { bytes, words };
+    if !space.can_fit_line("user: ".len() + 1, true) {
+        return (text, sources);
+    }
+
     let mut turns = collect_turns(input, candidates, primary, bytes);
-    if turns.is_empty() {
+    // A first turn must pay for a conversation stamp. Only skip the whole
+    // ranking pass: even an unaffordable turn can influence a neighbour's score.
+    if !turns.iter().any(|turn| space.can_start(turn.quote)) {
         return (text, sources);
     }
     prioritize(&mut turns, &input.query);
@@ -140,7 +147,7 @@ fn pack_turns(
             return (text, sources);
         }
     }
-    let mut groups = select_turns(&turns, Space { bytes, words }, required.len());
+    let mut groups = select_turns(&turns, space, required.len());
     // Trading away a complete reply must expose at least one additional
     // direct match. A larger set of incidental short messages is insufficient.
     if !required.is_empty()
@@ -361,6 +368,33 @@ struct Space {
     words: usize,
 }
 
+impl Space {
+    // Lower bounds for a single-digit position and the shortest group header.
+    // Timestamps, speaker labels and larger numbers can only add to these.
+    const LINE_BYTES: usize = "#1 \n".len();
+    const STAMP_BYTES: usize = "\n[C1 session date unavailable]\n".len();
+    const STAMP_WORDS: usize = 4;
+
+    fn can_fit_line(self, quote_bytes: usize, new_group: bool) -> bool {
+        // Position, role and nonempty body, plus a stamp once per group.
+        let (bytes, words) = if new_group {
+            (Self::LINE_BYTES + Self::STAMP_BYTES, 3 + Self::STAMP_WORDS)
+        } else {
+            (Self::LINE_BYTES, 3)
+        };
+        self.bytes >= quote_bytes + bytes && self.words >= words
+    }
+
+    fn can_start(self, quote: &str) -> bool {
+        if !self.can_fit_line(quote.len(), true) {
+            return false;
+        }
+        let words = self.words - Self::STAMP_WORDS - 1;
+        // Each word after the first needs at least one separator byte.
+        words >= quote.len().div_ceil(2) || quote.split_whitespace().nth(words).is_none()
+    }
+}
+
 pub(super) fn format_excerpt_line(
     doc: &MemoryDocument,
     sequence: i32,
@@ -396,12 +430,16 @@ fn select_turns<'a>(
 ) -> Vec<ConversationTurns<'a>> {
     let mut groups: HashMap<usize, ConversationTurns<'a>> = HashMap::new();
     let mut admit = |turn: Turn<'a>, space: &mut Space| {
-        if turn.quote.len() > space.bytes {
+        let conv_num = turn.conversation_number;
+        if space.words < 3 || turn.quote.len() > space.bytes {
             return false;
         }
-        let conv_num = turn.conversation_number;
+        let started = groups.contains_key(&conv_num);
+        if !space.can_fit_line(turn.quote.len(), !started) {
+            return false;
+        }
         let line = format_excerpt_line(turn.doc, turn.sequence, turn.quote, conv_num);
-        let stamp = if groups.contains_key(&conv_num) {
+        let stamp = if started {
             String::new()
         } else {
             format_group_stamp(turn.doc, conv_num)

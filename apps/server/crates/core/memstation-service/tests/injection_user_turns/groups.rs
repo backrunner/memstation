@@ -76,3 +76,81 @@ fn excerpt_grouping_preserves_revision_identity_and_numbering() {
     assert!(!tail.contains("C1-P2"));
     assert!(tail.contains("C2-P2") && tail.contains("C3-P2"));
 }
+
+#[test]
+fn excerpt_limits_charge_the_first_stamp_only_once() {
+    let data: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../tests/eval/testdata/excerpt_groups.json"
+    ))
+    .unwrap();
+    let budget = &data["budget"];
+    let message = |key: &str| (MessageRole::User, budget[key].as_str().unwrap());
+    for keys in [vec!["shortest"], vec!["spaced"], vec!["shortest", "next"]] {
+        let messages: Vec<_> = keys.iter().map(|key| message(key)).collect();
+        let mut docs = segments(&messages, 512, 0);
+        docs[0]
+            .metadata
+            .insert("session_started_at".into(), json!("1970-01-01T00:00:00Z"));
+        let pack = |base: &str, bytes, tokens| {
+            pack_supplemental_turns(
+                &input(),
+                &docs,
+                &[],
+                base,
+                &EvidenceOptions {
+                    max_bytes: bytes,
+                    max_estimated_tokens: tokens,
+                    ..Default::default()
+                },
+            )
+        };
+        let (all, views) = pack("", 1024, 512);
+        assert_eq!(all.matches("session date unavailable").count(), 1);
+        assert_eq!(
+            views[0].metadata["excerpt_sequences"]
+                .as_array()
+                .unwrap()
+                .len(),
+            messages.len()
+        );
+        assert_eq!(pack("", all.len(), 0).0, all);
+        assert_ne!(pack("", all.len() - 1, 0).0, all);
+
+        // Make the word limit bind independently of the byte limit.
+        let base = "x ".repeat(all.len());
+        let limit = estimate_evidence_tokens(&format!("{base}{all}"));
+        assert_eq!(pack(&base, 4096, limit).0, all);
+        assert_ne!(pack(&base, 4096, limit - 1).0, all);
+    }
+}
+
+#[test]
+fn expensive_first_turn_does_not_hide_a_shorter_match() {
+    let data: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../tests/eval/testdata/excerpt_groups.json"
+    ))
+    .unwrap();
+    let case = &data["budget"];
+    let short = case["shortest"].as_str().unwrap();
+    let long = case["long"].as_str().unwrap();
+    let docs = segments(
+        &[(MessageRole::User, long), (MessageRole::User, short)],
+        512,
+        0,
+    );
+    let base = "x ".repeat(200);
+    let (text, views) = pack_supplemental_turns(
+        &input(),
+        &docs,
+        &[],
+        &base,
+        &EvidenceOptions {
+            max_bytes: 2048,
+            max_estimated_tokens: 440,
+            ..Default::default()
+        },
+    );
+    assert_eq!(views[0].metadata["excerpt_sequences"], json!([2]));
+    assert!(text.contains(short));
+    assert!(!text.contains(long));
+}

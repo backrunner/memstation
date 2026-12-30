@@ -5,5 +5,11 @@
   "other": "orchard path, west entrance",
   "excluded": "orchard path, blocked entrance",
   "expected": ["first", "revised", "different"],
-  "speakers": ["C1-P2", "C2-P2", "C3-P2"]
+  "speakers": ["C1-P2", "C2-P2", "C3-P2"],
+  "budget": {
+    "shortest": "梨",
+    "spaced": "orchard　fruit\t fresh",
+    "long": "I will take the orchard path across the hillside at sunrise.",
+    "next": "later"
+  }
 }
