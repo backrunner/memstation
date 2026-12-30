@@ -11,5 +11,12 @@
   "citation": {"sequence_num": 1, "quote": "left locker", "start_byte": 29, "end_byte": 40},
   "alternative": "The workshop inspection finished on Monday.",
   "unverified_revisions": [null, 0, -1, "3"],
+  "same_session": {
+    "initial": "Return the workshop keys to the east counter.",
+    "update": "The east counter has since closed. Leave the keys with the caretaker inside the western entrance on the next working day. Ask for a signed receipt before leaving.",
+    "background": "We discussed the arrangements for returning the workshop keys.",
+    "later_position": 2,
+    "spare_tokens": 200
+  },
   "revision": 3
 }

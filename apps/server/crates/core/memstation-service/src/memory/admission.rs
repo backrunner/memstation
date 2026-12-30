@@ -149,7 +149,7 @@ impl MemoryEngine {
                 .await?
         };
 
-        if !supports_source_trade(&w1_records, &wf_records) {
+        if !supports_source_trade(&w1_records, &wf_records, candidates) {
             return Ok((w1_records, w1_text));
         }
         Ok((wf_records, wf_text))
@@ -395,11 +395,55 @@ fn has_cited_source(doc: &MemoryDocument) -> bool {
             })
 }
 
-/// Spare space and explicit trade-offs have different guarantees. In the
-/// latter case preserve the source count in each scope. When a verbatim
-/// source would disappear, prefer the original window if going back costs
-/// only background records without independent evidence.
-fn supports_source_trade(before: &[MemoryDocument], after: &[MemoryDocument]) -> bool {
+/// A shorter excerpt is a different record but not necessarily new evidence.
+/// Compare the union of visible positions, including overlapping segments.
+/// No sequence range is expanded from stored endpoints.
+fn adds_verbatim_statement(
+    doc: &MemoryDocument,
+    before: &[MemoryDocument],
+    candidates: &[MemoryDocument],
+) -> bool {
+    let key = source_key(doc);
+    let same_source = || {
+        before
+            .iter()
+            .filter(|d| d.memory_type == MemoryType::Segment && source_key(d) == key)
+    };
+    if same_source().any(|d| {
+        d.id == doc.id
+            && d.node_id == doc.node_id
+            && d.revision == doc.revision
+            && !d.metadata.contains_key("excerpt_sequences")
+    }) {
+        return false;
+    }
+    let Some(excerpt) = doc.metadata.get("excerpt_sequences") else {
+        return true;
+    };
+    let Some(positions) = excerpt.as_array() else {
+        return false;
+    };
+    // cited_turn checks the entire view against the original record, including
+    // every position and separator, even when asking for just the first turn.
+    let Some(start) = positions.first().and_then(serde_json::Value::as_i64) else {
+        return false;
+    };
+    if key.revision.is_none_or(|n| n <= 0) || cited_turn(doc, candidates, start).is_none() {
+        return false;
+    }
+    positions
+        .iter()
+        .filter_map(serde_json::Value::as_i64)
+        .any(|seq| !same_source().any(|old| cited_turn(old, candidates, seq).is_some()))
+}
+
+/// Keep the source count in each scope. A background record alone cannot
+/// justify dropping a statement even if its conversation stays represented.
+fn supports_source_trade(
+    before: &[MemoryDocument],
+    after: &[MemoryDocument],
+    candidates: &[MemoryDocument],
+) -> bool {
     fn scope(doc: &MemoryDocument) -> (&str, &str, &str, &str) {
         (
             &doc.user_id,
@@ -419,15 +463,16 @@ fn supports_source_trade(before: &[MemoryDocument], after: &[MemoryDocument]) ->
     }
 
     scopes.into_iter().all(|identity| {
-        let required: HashSet<_> = before
-            .iter()
-            .filter(|d| {
-                d.memory_type == MemoryType::Segment
-                    && scope(d) == identity
-                    && !d.conversation_id.is_empty()
-            })
-            .map(source_key)
-            .collect();
+        let mut loses_record = false;
+        let mut required = HashSet::new();
+        for doc in before.iter().filter(|d| {
+            d.memory_type == MemoryType::Segment
+                && scope(d) == identity
+                && !d.conversation_id.is_empty()
+        }) {
+            required.insert(source_key(doc));
+            loses_record |= !after.contains(doc);
+        }
         let mut represented = HashSet::new();
         let mut original = HashSet::new();
         let mut has_derived = false;
@@ -443,14 +488,17 @@ fn supports_source_trade(before: &[MemoryDocument], after: &[MemoryDocument]) ->
             represented.insert(key);
             if doc.memory_type == MemoryType::Segment {
                 original.insert(key);
-                independent |= !before.contains(doc);
+                if loses_record && !independent && !before.contains(doc) {
+                    independent = adds_verbatim_statement(doc, before, candidates);
+                }
             } else {
                 has_derived = true;
                 independent |= has_cited_source(doc) || carries_replacement(doc);
             }
         }
         represented.len() >= required.len()
-            && (required.is_subset(&original) || (has_derived && independent))
+            && (required.is_subset(&original) || has_derived)
+            && (!loses_record || independent)
     })
 }
 

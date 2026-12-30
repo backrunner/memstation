@@ -180,8 +180,8 @@ fn a_source_can_change_segments_but_not_scope_or_kind() {
     let before = std::slice::from_ref(&a);
     let mut b = segment("second", &[fx["other"].clone()]);
     b.conversation_id.clone_from(&a.conversation_id);
-    assert!(supports_source_trade(before, std::slice::from_ref(&b)));
-    assert!(!supports_source_trade(before, &[fact(&a)]));
+    assert!(supports_source_trade(before, std::slice::from_ref(&b), &[]));
+    assert!(!supports_source_trade(before, &[fact(&a)], &[]));
     for field in [
         "user",
         "workspace",
@@ -201,7 +201,7 @@ fn a_source_can_change_segments_but_not_scope_or_kind() {
                 changed.metadata.remove("source_conversation_revision");
             }
         }
-        assert!(!supports_source_trade(before, &[changed]), "{field}");
+        assert!(!supports_source_trade(before, &[changed], &[]), "{field}");
     }
     for kind in [MemoryType::KeyMemory, MemoryType::Segment] {
         let mut original = a.clone();
@@ -209,7 +209,7 @@ fn a_source_can_change_segments_but_not_scope_or_kind() {
         original.conversation_id.clear();
         let mut replacement = original.clone();
         replacement.content.push('!');
-        assert!(!supports_source_trade(&[original], &[replacement]));
+        assert!(!supports_source_trade(&[original], &[replacement], &[]));
     }
 }
 
@@ -277,11 +277,12 @@ fn only_distinct_scoped_citations_can_justify_an_explicit_trade() {
         span: None,
     });
     let valid = std::slice::from_ref(&linked);
-    assert!(supports_source_trade(before, valid));
+    assert!(supports_source_trade(before, valid, &[]));
     other.conversation_id = "third".into();
     assert!(!supports_source_trade(
         &[raw.clone(), other],
-        &[linked.clone(), linked.clone()]
+        &[linked.clone(), linked.clone()],
+        &[]
     ));
     for bad in [
         "quote",
@@ -317,7 +318,7 @@ fn only_distinct_scoped_citations_can_justify_an_explicit_trade() {
             "partition" => invalid.partition_id.push('x'),
             _ => invalid.status = "retired".into(),
         }
-        assert!(!supports_source_trade(before, &[invalid]), "{bad}");
+        assert!(!supports_source_trade(before, &[invalid], &[]), "{bad}");
     }
 }
 
@@ -380,21 +381,24 @@ fn a_background_record_must_not_cause_loss_of_independent_evidence() {
     for item in [known, replacement] {
         assert!(supports_source_trade(
             &prior,
-            &[raw.clone(), item, summary.clone()]
+            &[raw.clone(), item, summary.clone()],
+            &[]
         ));
     }
     assert!(!supports_source_trade(
         &prior,
-        &[raw.clone(), summary.clone()]
+        &[raw.clone(), summary.clone()],
+        &[]
     ));
     let mut other = segment("another", &[fx["alternative"].clone()]);
     other.conversation_id.clone_from(&raw.conversation_id);
     assert!(supports_source_trade(
         &prior,
-        &[raw.clone(), other, summary.clone()]
+        &[raw.clone(), other, summary.clone()],
+        &[]
     ));
     summary.partition_id = "foreign".into();
-    assert!(!supports_source_trade(&prior, &[raw, summary]));
+    assert!(!supports_source_trade(&prior, &[raw, summary], &[]));
 }
 
 #[test]
@@ -423,4 +427,128 @@ fn matching_unverified_revisions_do_not_prove_the_source_is_the_same() {
             );
         }
     }
+}
+
+fn background(source: &MemoryDocument) -> MemoryDocument {
+    let mut summary = fact(source);
+    summary.memory_type = MemoryType::Summary;
+    summary.content = fixture()["same_session"]["background"]
+        .as_str()
+        .unwrap()
+        .into();
+    summary
+}
+
+#[tokio::test]
+async fn a_summary_cannot_evict_a_later_statement_from_the_same_session() {
+    let fx = fixture();
+    let case = &fx["same_session"];
+    let first = segment("first", &[case["initial"].clone()]);
+    let mut next = segment("next", &[case["update"].clone()]);
+    next.conversation_id.clone_from(&first.conversation_id);
+    let position = &case["later_position"];
+    for field in ["start_sequence", "end_sequence"] {
+        next.metadata.insert(field.into(), position.clone());
+    }
+    next.metadata.get_mut("user_turn_spans").unwrap()[0]["sequence"] = position.clone();
+    assert_eq!(verified_spans(&next).len(), 1);
+    let summary = background(&first);
+    let raw = vec![first.clone(), next.clone()];
+    let cap = estimate_evidence_tokens(&build_injection_system_prompt(&raw));
+    assert_eq!(packed(raw.clone(), cap).await, raw);
+    let mixed = vec![first.clone(), next.clone(), summary.clone()];
+    let spare = case["spare_tokens"].as_u64().unwrap() as usize;
+    assert_eq!(
+        packed(mixed.clone(), cap + spare).await,
+        vec![summary, first, next]
+    );
+    let selected = packed(mixed, cap).await;
+    assert_eq!(selected, raw);
+}
+
+fn single_view(doc: &MemoryDocument, index: usize) -> MemoryDocument {
+    let span = &verified_spans(doc)[index];
+    excerpt_view(
+        doc,
+        vec![(span.sequence, &doc.content[span.start..span.end])],
+    )
+}
+
+#[test]
+fn cropping_a_segment_does_not_add_a_statement() {
+    let fx = fixture();
+    let raw = segment("first", fx["statements"].as_array().unwrap());
+    let summary = background(&raw);
+    let users = excerpt(&raw);
+    let one = single_view(&raw, 0);
+    let three = single_view(&raw, 1);
+    assert!(!supports_source_trade(
+        std::slice::from_ref(&raw),
+        &[users.clone(), summary.clone()],
+        std::slice::from_ref(&raw)
+    ));
+    assert!(!supports_source_trade(
+        std::slice::from_ref(&users),
+        &[three.clone(), summary.clone()],
+        std::slice::from_ref(&raw)
+    ));
+    assert!(supports_source_trade(
+        std::slice::from_ref(&one),
+        &[three.clone(), summary.clone()],
+        std::slice::from_ref(&raw)
+    ));
+    // Combining two positions already visible in separate views is not new evidence.
+    let other = segment("separate", &[fx["other"].clone()]);
+    let mut third = summary;
+    third.conversation_id = "third".into();
+    assert!(!supports_source_trade(
+        &[one, three, other],
+        &[users, third],
+        std::slice::from_ref(&raw)
+    ));
+}
+
+#[test]
+fn a_subset_cannot_pay_for_losing_a_different_source() {
+    let fx = fixture();
+    let raw = segment("first", fx["statements"].as_array().unwrap());
+    let other = segment("second", &[fx["other"].clone()]);
+    let mut note = background(&raw);
+    note.conversation_id = "third".into();
+    let single = single_view(&raw, 0);
+    assert!(!supports_source_trade(
+        &[raw.clone(), other],
+        &[single, note],
+        std::slice::from_ref(&raw)
+    ));
+}
+
+#[test]
+fn a_new_excerpt_must_verify_and_add_a_position_across_overlapping_segments() {
+    let fx = fixture();
+    let raw = segment("first", fx["statements"].as_array().unwrap());
+    let summary = background(&raw);
+    let prior = [single_view(&raw, 0)];
+    let mut next = single_view(&raw, 1);
+    assert!(!supports_source_trade(
+        &prior,
+        &[next.clone(), summary.clone()],
+        &[]
+    ));
+    next.content.push('!');
+    assert!(!supports_source_trade(
+        &prior,
+        &[next, summary.clone()],
+        std::slice::from_ref(&raw)
+    ));
+
+    let mut overlap = raw.clone();
+    overlap.id = "overlap".into();
+    overlap.node_id = "overlapping-node".into();
+    let duplicate = single_view(&overlap, 0);
+    assert!(!supports_source_trade(
+        &prior,
+        &[duplicate, summary],
+        &[raw, overlap]
+    ));
 }
