@@ -280,7 +280,7 @@ pub struct CorePipelines {
     pub kv_norm_rope_pack_2level: Pipeline,
     pub kv_dequant_i8_pack_varlen_doc: Pipeline,
 
-    pub flash_attn_causal_d128: Pipeline,
+    pub(super) flash_attn_causal_d128: AttentionPipelines,
     pub flash_attn_causal_generic: Pipeline,
     pub flash_attn_causal_varlen_d128: Pipeline,
     pub flash_attn_causal_varlen_generic: Pipeline,
@@ -384,7 +384,11 @@ impl MetalContext {
                 kv_norm_rope_pack_2level: mk("kv_norm_rope_pack_2level")?,
                 kv_dequant_i8_pack_varlen_doc: mk("kv_dequant_i8_pack_varlen_doc")?,
 
-                flash_attn_causal_d128: mk("flash_attn_causal_d128")?,
+                flash_attn_causal_d128: AttentionPipelines::new(
+                    &device,
+                    &core_lib,
+                    "flash_attn_causal_d128",
+                )?,
                 flash_attn_causal_generic: mk("flash_attn_causal_generic")?,
                 flash_attn_causal_varlen_d128: mk("flash_attn_causal_varlen_d128")?,
                 flash_attn_causal_varlen_generic: mk("flash_attn_causal_varlen_generic")?,
@@ -867,15 +871,70 @@ fn compile_library(
     Err(MetalError::ShaderCompile(last_err))
 }
 
+/// A single attention algorithm specialized for dense and padded batches.
+/// Dense execution needs no per-sequence bound load.
+pub(super) struct AttentionPipelines {
+    dense: Pipeline,
+    bounded: Pipeline,
+}
+
+impl AttentionPipelines {
+    fn new(
+        device: &ProtocolObject<dyn MTLDevice>,
+        library: &ProtocolObject<dyn MTLLibrary>,
+        name: &str,
+    ) -> Result<Self> {
+        Ok(Self {
+            dense: build_pipeline(device, library, name, Some(false))?,
+            bounded: build_pipeline(device, library, name, Some(true))?,
+        })
+    }
+
+    pub(super) fn for_batch(&self, bounded: bool) -> &Pipeline {
+        if bounded { &self.bounded } else { &self.dense }
+    }
+}
+
 fn make_pipeline(
     device: &ProtocolObject<dyn MTLDevice>,
     library: &ProtocolObject<dyn MTLLibrary>,
     fn_name: &str,
 ) -> Result<Pipeline> {
+    build_pipeline(device, library, fn_name, None)
+}
+
+fn build_pipeline(
+    device: &ProtocolObject<dyn MTLDevice>,
+    library: &ProtocolObject<dyn MTLLibrary>,
+    fn_name: &str,
+    bounded: Option<bool>,
+) -> Result<Pipeline> {
     let ns_name = NSString::from_str(fn_name);
-    let func = library
-        .newFunctionWithName(&ns_name)
-        .ok_or_else(|| MetalError::ShaderCompile(format!("missing Metal function {fn_name:?}")))?;
+    let func = if let Some(use_bounds) = bounded {
+        let values = objc2_metal::MTLFunctionConstantValues::new();
+        let mut value = u32::from(use_bounds);
+        // SAFETY: constant 0 is an MSL uint. Metal copies the live, aligned
+        // u32 while this call is in progress.
+        unsafe {
+            values.setConstantValue_type_atIndex(
+                NonNull::from(&mut value).cast(),
+                objc2_metal::MTLDataType::UInt,
+                0,
+            );
+        }
+        library
+            .newFunctionWithName_constantValues_error(&ns_name, &values)
+            .map_err(|e| {
+                MetalError::ShaderCompile(format!(
+                    "failed to specialize {fn_name:?}: {}",
+                    e.localizedDescription()
+                ))
+            })?
+    } else {
+        library.newFunctionWithName(&ns_name).ok_or_else(|| {
+            MetalError::ShaderCompile(format!("missing Metal function {fn_name:?}"))
+        })?
+    };
     let pso = device
         .newComputePipelineStateWithFunction_error(&func)
         .map_err(|e| {
@@ -906,5 +965,119 @@ mod tests {
         let buf2 = ctx.buffer_from_slice(&two).unwrap();
         assert_eq!(buf2.as_slice::<u32>(2), &[42, 99]);
         assert_eq!(buf2.as_slice::<u32>(4)[2..], [0, 0]);
+    }
+
+    #[test]
+    fn causal_attention_keeps_prefix_and_skips_padded_rows() {
+        if MTLCreateSystemDefaultDevice().is_none() {
+            return;
+        }
+        let ctx = MetalContext::new().expect("compile attention pipelines");
+        autoreleasepool(|_| {
+            for dim in [128] {
+                for prefix in [0, 43] {
+                    check_attention_rows(&ctx, dim, prefix);
+                }
+            }
+        });
+    }
+
+    fn check_attention_rows(ctx: &MetalContext, dim: usize, prefix: usize) {
+        const HEADS: usize = 4;
+        const KV: usize = 2;
+        const ROWS: usize = 35;
+        const VALID: [usize; 6] = [0, 1, 8, 17, 32, ROWS];
+        const GUARD: u16 = 0x7fc1;
+        let batch = VALID.len();
+        let keys = prefix + ROWS;
+        let last: Vec<_> = VALID.iter().map(|&n| (prefix + n) as i32 - 1).collect();
+        let ends = ctx.buffer_from_slice(&last).unwrap();
+        let count = batch * HEADS * ROWS * dim;
+        let data = |n: usize, step: usize| -> Vec<bf16> {
+            (0..n)
+                .map(|i| bf16::from_f32(((i * step + i / dim) % 31) as f32 / 16.0 - 0.875))
+                .collect()
+        };
+        let q = data(count, 7);
+        let k = data(batch * KV * keys * dim, 11);
+        let v = data(k.len(), 19);
+        let qb = ctx.buffer_from_slice(&q).unwrap();
+        let kb = ctx.buffer_from_slice(&k).unwrap();
+        let vb = ctx.buffer_from_slice(&v).unwrap();
+        let out = ctx.buffer_from_slice(&vec![GUARD; count + 64]).unwrap();
+        let params = FlashAttnParams {
+            bsz: batch as u32,
+            h_q: HEADS as u32,
+            h_kv: KV as u32,
+            l_q: ROWS as u32,
+            l_k: keys as u32,
+            prefix_len: prefix as u32,
+            head_dim: dim as u32,
+            scale: 1.0 / (dim as f32).sqrt(),
+        };
+        let kernel = &ctx.core.flash_attn_causal_d128;
+        let dense = ctx.buffer_from_slice(&vec![GUARD; count + 64]).unwrap();
+        let pass = ctx.begin_pass().unwrap();
+        for (target, limits, bounded) in [(&out, &ends, true), (&dense, &ctx.dummy_buf, false)] {
+            pass.dispatch_tg(
+                kernel.for_batch(bounded),
+                &[&qb, &kb, &vb, target, limits],
+                Some(&params),
+                (ROWS.div_ceil(8), HEADS, batch),
+                (256, 1, 1),
+            );
+        }
+        pass.commit_and_wait().unwrap();
+        let result = out.as_slice::<u16>(count + 64);
+        let reference = dense.as_slice::<u16>(count + 64);
+        assert!(
+            reference[..count]
+                .iter()
+                .all(|&bits| bf16::from_bits(bits).is_finite())
+        );
+        assert!(reference[count..].iter().all(|&bits| bits == GUARD));
+        for (b, &len) in VALID.iter().enumerate() {
+            for h in 0..HEADS {
+                let start = (b * HEADS + h) * ROWS * dim;
+                let kv = (b * KV + h / (HEADS / KV)) * keys * dim;
+                for t in 0..len {
+                    let pos = start + t * dim;
+                    assert_eq!(result[pos..pos + dim], reference[pos..pos + dim]);
+                    let mut weights: Vec<_> = (0..=prefix + t)
+                        .map(|j| {
+                            let dot: f32 = (0..dim)
+                                .map(|d| q[pos + d].to_f32() * k[kv + j * dim + d].to_f32())
+                                .sum();
+                            dot * params.scale
+                        })
+                        .collect();
+                    let peak = weights.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    for w in &mut weights {
+                        *w = (*w - peak).exp();
+                    }
+                    let mass: f32 = weights.iter().sum();
+                    for (i, &bits) in result[pos..pos + dim].iter().enumerate() {
+                        let expected = weights
+                            .iter()
+                            .enumerate()
+                            .map(|(j, x)| x * v[kv + j * dim + i].to_f32())
+                            .sum::<f32>()
+                            / mass;
+                        let value = bf16::from_bits(bits).to_f32();
+                        assert!(
+                            (expected - value).abs() < 0.005,
+                            "d={dim}, prefix={prefix}, b={b}, h={h}, row={t}, column={i}"
+                        );
+                    }
+                }
+                assert!(
+                    result[start + len * dim..start + ROWS * dim]
+                        .iter()
+                        .all(|&x| x == GUARD),
+                    "padding written at d={dim} b={b}"
+                );
+            }
+        }
+        assert!(result[count..].iter().all(|&x| x == GUARD));
     }
 }

@@ -1572,7 +1572,11 @@ kernel void kv_dequant_i8_pack_varlen_doc(
 }
 
 // ---------------------------------------------------------------------------
-// Pure-MSL Causal GQA FlashAttention (Tiled Online Softmax in FP32)
+// Causal GQA with FP32 online softmax. last_k is the inclusive final key
+// already used in the last layer. Only valid query rows are unpacked.
+// Only whole tiles may exit early. Even inactive SIMD groups in a partial
+// tile must load shared keys and values and reach both barriers.
+constant uint use_attention_row_bounds [[function_constant(0)]];
 // ---------------------------------------------------------------------------
 
 kernel void flash_attn_causal_d128(
@@ -1580,7 +1584,8 @@ kernel void flash_attn_causal_d128(
     device const bfloat* K [[buffer(1)]],
     device const bfloat* V [[buffer(2)]],
     device bfloat* O [[buffer(3)]],
-    constant FlashAttnParams& p [[buffer(4)]],
+    device const int* last_k [[buffer(4)]],
+    constant FlashAttnParams& p [[buffer(5)]],
     uint3 tgid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]
@@ -1590,6 +1595,11 @@ kernel void flash_attn_causal_d128(
     uint h_q = tgid.y;
     uint b = tgid.z;
     if (b >= p.bsz || h_q >= p.h_q || q_base >= p.l_q) return;
+    uint rows = p.l_q;
+    if (use_attention_row_bounds != 0) {
+        rows = min(rows, uint(max(0, last_k[b] + 1 - int(p.prefix_len))));
+        if (q_base >= rows) return;
+    }
 
     uint gqa_ratio = p.h_q / p.h_kv;
     uint h_kv = h_q / gqa_ratio;
@@ -1598,7 +1608,7 @@ kernel void flash_attn_causal_d128(
     threadgroup bfloat v_tile[32][128];
 
     float q_r[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    if (q_idx < p.l_q) {
+    if (q_idx < rows) {
         uint q_off = (((b * p.h_q + h_q) * p.l_q + q_idx) * 128) + lane * 4;
         q_r[0] = float(Q[q_off + 0]);
         q_r[1] = float(Q[q_off + 1]);
@@ -1606,7 +1616,7 @@ kernel void flash_attn_causal_d128(
         q_r[3] = float(Q[q_off + 3]);
     }
 
-    uint last_q_in_tg = min(q_base + 7, p.l_q - 1);
+    uint last_q_in_tg = min(q_base + 7, rows - 1);
     uint max_k_tg = min(p.l_k, p.prefix_len + last_q_in_tg + 1);
 
     float m = -1e30f;
@@ -1630,7 +1640,7 @@ kernel void flash_attn_causal_d128(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (q_idx < p.l_q) {
+        if (q_idx < rows) {
             uint q_max_k = min(p.l_k, p.prefix_len + q_idx + 1);
             if (q_max_k > k_base) {
                 uint k_limit = min(32u, q_max_k - k_base);
@@ -1655,7 +1665,7 @@ kernel void flash_attn_causal_d128(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (q_idx < p.l_q) {
+    if (q_idx < rows) {
         float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
         uint o_off = (((b * p.h_q + h_q) * p.l_q + q_idx) * 128) + lane * 4;
         O[o_off + 0] = bfloat(o_r[0] * inv_l);

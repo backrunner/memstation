@@ -358,6 +358,7 @@ struct BucketGpuMeta {
     g_idx: MetalBuffer,
     map_bl: MetalBuffer,
     max_k_per_b: MetalBuffer,
+    has_empty_tile: bool,
     q_g_idx: MetalBuffer,
 }
 
@@ -745,6 +746,7 @@ impl MetalCausalRunner {
                     &sc.k_pack,
                     &sc.v_pack,
                     &sc.sdpa_out,
+                    None,
                     1,
                     pl.n_heads,
                     pl.n_kv,
@@ -1800,6 +1802,7 @@ impl MetalCausalRunner {
             let mut gather_rows = Vec::with_capacity(bsz * max_len);
             let mut map_bl = Vec::new();
             let mut max_k_per_b = Vec::with_capacity(bsz);
+            let mut has_empty_tile = false;
             let mut q_g_idx = Vec::with_capacity(bsz);
 
             let bucket_tok_start = tok_offset;
@@ -1826,6 +1829,8 @@ impl MetalCausalRunner {
                 for l in 0..slen {
                     map_bl.push((base_b + l) as i32);
                 }
+                // Skip bounds work unless at least one whole group of eight query rows is padding.
+                has_empty_tile |= slen.div_ceil(8) < max_len.div_ceil(8);
                 max_k_per_b.push((prefix_len + slen - 1) as i32);
                 last_flat_indices.push((start + slen - 1) as i32);
                 pos_last_list.push((prefix_len + slen - 1) as i32);
@@ -1849,6 +1854,7 @@ impl MetalCausalRunner {
                 g_idx: self.ctx.buffer_from_slice(&gather_rows)?,
                 map_bl: self.ctx.buffer_from_slice(&map_bl)?,
                 max_k_per_b: self.ctx.buffer_from_slice(&max_k_per_b)?,
+                has_empty_tile,
                 q_g_idx: self.ctx.buffer_from_slice(&q_g_idx)?,
             });
         }
@@ -2935,6 +2941,7 @@ impl MetalCausalRunner {
             k_pack,
             v_pack,
             sdpa_out,
+            bm.has_empty_tile.then_some(&bm.max_k_per_b),
             bm.bsz,
             pl.n_heads,
             pl.n_kv,
@@ -3077,6 +3084,7 @@ impl MetalCausalRunner {
         k: &MetalBuffer,
         v: &MetalBuffer,
         o: &MetalBuffer,
+        last_k: Option<&MetalBuffer>,
         bsz: usize,
         h_q: usize,
         h_kv: usize,
@@ -3096,14 +3104,21 @@ impl MetalCausalRunner {
             head_dim: head_dim as u32,
             scale,
         };
-        let pipe = if head_dim == 128 {
-            &self.ctx.core.flash_attn_causal_d128
+        let buffers = [q, k, v, o, last_k.unwrap_or(&self.ctx.dummy_buf)];
+        let (pipe, n) = if head_dim == 128 {
+            (
+                self.ctx
+                    .core
+                    .flash_attn_causal_d128
+                    .for_batch(last_k.is_some()),
+                5,
+            )
         } else {
-            &self.ctx.core.flash_attn_causal_generic
+            (&self.ctx.core.flash_attn_causal_generic, 4)
         };
         pass.dispatch_tg(
             pipe,
-            &[q, k, v, o],
+            &buffers[..n],
             Some(&fp),
             (l_q.div_ceil(8), h_q, bsz),
             (256, 1, 1),
