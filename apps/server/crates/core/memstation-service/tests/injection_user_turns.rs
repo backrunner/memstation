@@ -1007,6 +1007,7 @@ struct OverflowConvFixture {
 #[derive(serde::Deserialize)]
 struct NovelDerivedDedupFixture {
     budget_tokens: i32,
+    source_conversation_revision: i64,
     query: String,
     question_time: String,
     visible_conversations: Vec<VisibleConvFixture>,
@@ -1017,6 +1018,15 @@ struct NovelDerivedDedupFixture {
 #[tokio::test]
 async fn covered_single_turn_derived_facts_are_suppressed_while_uncovered_overflow_facts_are_injected()
  {
+    check_novel_derived_dedup(true).await;
+}
+
+#[tokio::test]
+async fn identical_quotes_with_unknown_conversation_revisions_keep_the_fact() {
+    check_novel_derived_dedup(false).await;
+}
+
+async fn check_novel_derived_dedup(known_revision: bool) {
     let fx: NovelDerivedDedupFixture = serde_json::from_str(include_str!(
         "../../../../tests/eval/testdata/novel_derived_dedup.json"
     ))
@@ -1024,6 +1034,17 @@ async fn covered_single_turn_derived_facts_are_suppressed_while_uncovered_overfl
     let scope = input();
     let store = Arc::new(InMemoryStore::new());
 
+    assert!(fx.source_conversation_revision > 0);
+    // The worker stamps the segment and the fact with the source conversation
+    // revision, which is independent of their own document revisions.
+    let stamp = |doc: &mut MemoryDocument| {
+        if known_revision {
+            doc.metadata.insert(
+                "source_conversation_revision".into(),
+                json!(fx.source_conversation_revision),
+            );
+        }
+    };
     for (idx, vc) in fx.visible_conversations.iter().enumerate() {
         let dt: chrono::DateTime<chrono::Utc> = vc.date.parse().unwrap();
         let mut seg = segments(
@@ -1038,6 +1059,7 @@ async fn covered_single_turn_derived_facts_are_suppressed_while_uncovered_overfl
         seg.id = format!("seg-vis-{idx}");
         seg.node_id = format!("node:seg-vis-{idx}");
         seg.conversation_id = vc.conv_id.clone();
+        stamp(&mut seg);
         seg.created_at = dt;
         seg.updated_at = dt;
         seg.activity_at = Some(dt);
@@ -1079,6 +1101,7 @@ async fn covered_single_turn_derived_facts_are_suppressed_while_uncovered_overfl
             "source_quotes".into(),
             json!([{ "source_id": "msg-1", "sequence_num": 1, "quote": vc.quote }]),
         );
+        stamp(&mut dup_fact);
         store.store_document(dup_fact).await.unwrap();
     }
 
@@ -1107,6 +1130,7 @@ async fn covered_single_turn_derived_facts_are_suppressed_while_uncovered_overfl
     ov_seg.id = "seg-overflow".into();
     ov_seg.node_id = "node:seg-overflow".into();
     ov_seg.conversation_id = ov.conv_id.clone();
+    stamp(&mut ov_seg);
     ov_seg.created_at = ov_dt;
     ov_seg.updated_at = ov_dt;
     ov_seg.activity_at = Some(ov_dt);
@@ -1146,6 +1170,7 @@ async fn covered_single_turn_derived_facts_are_suppressed_while_uncovered_overfl
         "source_quotes".into(),
         json!([{ "source_id": "msg-1", "sequence_num": 1, "quote": ov.quote }]),
     );
+    stamp(&mut ov_fact);
     store.store_document(ov_fact).await.unwrap();
 
     let filler = MemoryDocument {
@@ -1184,6 +1209,13 @@ async fn covered_single_turn_derived_facts_are_suppressed_while_uncovered_overfl
             "expected visible verbatim user turn in prompt: {}\n{prompt}",
             vc.user
         );
+        if !known_revision {
+            assert!(
+                prompt.contains(&vc.duplicate_fact),
+                "unverified revision must keep the fact"
+            );
+            continue;
+        }
         assert!(
             !prompt.contains(&vc.duplicate_fact),
             "already-visible single-turn quote must not duplicate derived paraphrase: {}\n{prompt}",

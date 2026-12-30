@@ -104,10 +104,13 @@ See [architecture](docs/architecture/overview.md), [LLM generation](docs/archite
 
 [Context selection](docs/architecture/memory-processing.md) preserves `KeyMemory`,
 provenance-grounded complementary derived memories and verbatim source segments
-within the configured token budget. The gateway fills spare space with attributed
+within the configured token budget. The gateway checks each citation against
+the message it names in the same conversation revision. A matching phrase
+in another turn cannot hide a fact. It fills spare space with attributed
 user turns. When whole exchanges compete for space, it can omit a long reply
-only if another retained exchange contains that exact reply. It keeps the leading segment intact and
-checks both the rendered bytes and the estimated tokens against the first layout.
+only if another retained exchange contains that exact reply. It keeps the
+leading segment intact and checks both the rendered bytes and the estimated
+tokens against the first layout.
 
 With source access, a selected summary or fact can also lead to a direct
 match in a verified original. The gateway batches these reads. It adds an

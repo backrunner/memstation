@@ -212,10 +212,81 @@ pub(super) fn links_match_range(doc: &MemoryDocument, start: i64, end: i64) -> b
     usize::try_from(end - start + 1) == Ok(seen.len())
 }
 
+/// Return a message body only when its position is visible. A role label
+/// or an excerpt delimiter can also occur literally inside a message.
+pub(super) fn cited_turn<'a>(
+    view: &'a MemoryDocument,
+    candidates: &'a [MemoryDocument],
+    sequence: i64,
+) -> Option<&'a str> {
+    let excerpt = view.metadata.get("excerpt_sequences");
+    let original = if excerpt.is_some() {
+        candidates.iter().find(|d| {
+            d.memory_type == MemoryType::Segment
+                && d.id == view.id
+                && d.node_id == view.node_id
+                && d.revision == view.revision
+                && source_key(d) == source_key(view)
+        })?
+    } else {
+        view
+    };
+    let start = original.metadata.get("start_sequence")?.as_i64()?;
+    let end = original.metadata.get("end_sequence")?.as_i64()?;
+    if start <= 0 || !(start..=end).contains(&sequence) || !links_match_range(original, start, end)
+    {
+        return None;
+    }
+    if excerpt.is_none() && start == end {
+        if metadata_bool(&view.metadata, "source_context") {
+            let role = view.metadata.get("role")?.as_str()?;
+            if !matches!(role, "user" | "tool") {
+                return None;
+            }
+            return view.content.strip_prefix(role)?.strip_prefix(": ");
+        }
+        if let Some(body) = view.content.strip_prefix("tool: ")
+            && content_intact(view)
+        {
+            return Some(body);
+        }
+    }
+
+    let mut spans = verified_spans(original).into_iter();
+    let line = if let Some(shown) = excerpt {
+        // Rebuild the exact view from the ordered original spans. Never
+        // infer positions from text or from a gap between two excerpts.
+        let mut remaining = view.content.as_str();
+        let mut cited = None;
+        for (index, n) in shown.as_array()?.iter().enumerate() {
+            if index > 0 {
+                remaining = remaining.strip_prefix(EXCERPT_SEPARATOR)?;
+            }
+            let n = n.as_i64()?;
+            let span = spans.find(|s| i64::from(s.sequence) == n)?;
+            let line = &original.content[span.start..span.end];
+            if n == sequence {
+                cited = Some(line);
+            }
+            remaining = remaining.strip_prefix(line)?;
+        }
+        if !remaining.is_empty() {
+            return None;
+        }
+        cited?
+    } else {
+        let span = spans.find(|s| i64::from(s.sequence) == sequence)?;
+        &original.content[span.start..span.end]
+    };
+    line.strip_prefix("user: ")
+}
+
+const EXCERPT_SEPARATOR: &str = "\n[...]\n";
+
 pub(super) fn excerpt_view(doc: &MemoryDocument, parts: Vec<(i32, &str)>) -> MemoryDocument {
     let (sequences, quotes): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
     let mut view = doc.clone();
-    view.content = quotes.join("\n[...]\n");
+    view.content = quotes.join(EXCERPT_SEPARATOR);
     if !view.source_refs.is_empty() {
         let mut seq = doc.metadata["start_sequence"].as_i64().unwrap() - 1;
         view.source_refs.retain(|r| {

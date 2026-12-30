@@ -1,0 +1,15 @@
+{
+  "query": "workshop keys",
+  "statements": [
+    "The workshop keys are in the left locker.",
+    "The keys also open the side door.",
+    "I returned the parking pass.\n[...]\nuser: a label is not a new message."
+  ],
+  "quote": "left locker",
+  "other": "The workshop keys must go back to the office before the new tenant moves in. We will hand the ring to the manager in person.",
+  "derived": "The spare key is with the property manager.",
+  "citation": {"sequence_num": 1, "quote": "left locker", "start_byte": 29, "end_byte": 40},
+  "alternative": "The workshop inspection finished on Monday.",
+  "unverified_revisions": [null, 0, -1, "3"],
+  "revision": 3
+}

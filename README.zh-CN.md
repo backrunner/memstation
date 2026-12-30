@@ -73,7 +73,7 @@ flowchart LR
 
 纯 Rust 核心服务以单二进制提供 `serve`、`worker`、`scheduler`、`migrate`、`seed`、`extractor`、`reranker` 和 `eval` 等角色（零 Go、零 Python 运行时依赖）。SvelteKit Manager 独立运行，会话加密保存在服务端。完整能力与边界见[架构说明](docs/architecture/overview.md)、[LLM 生成](docs/architecture/llm-memory.md)和[图记忆](docs/architecture/graph-memory.md)。
 
-[上下文选取](docs/architecture/memory-processing.md)优先保留 Key Memory、能补充原话的派生记忆和带来源的原文。空间紧张时，网关保留首段和已有用户原话。只有已保留的完整对话中有逐字相同的助手回复，且腾出的空间能容纳更多相关原话时，才可省略较长的重复回复。调整后的字节数和估算 token 数都不得超过首轮结果。
+[上下文选取](docs/architecture/memory-processing.md)优先保留 Key Memory、能补充原话的派生记忆和带来源的原文。网关逐条核对引文所属的会话修订和消息位置。其他发言中出现相同文字，不能据此省略事实。空间紧张时，网关保留首段和已有用户原话。只有已保留的完整对话中有逐字相同的助手回复，且腾出的空间能容纳更多相关原话时，才可省略较长的重复回复。调整后的字节数和估算 token 数都不得超过首轮结果。
 
 有原文读取权限时，网关可根据已选摘要或事实的来源，批量核验原文，用剩余空间补入与当前问题直接相关的发言。若无法同时呈现同一来源窗口中后续的发言，就跳过这组补充。补充内容不替换已有文字，开销另计。详见[原文核验与预算](docs/architecture/memory-processing.md#linked-originals)。
 

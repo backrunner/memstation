@@ -131,19 +131,32 @@ The gateway selects whole records and complete user messages from up to 128
 authorized candidates while keeping the separate Key Memory lookup at highest
 priority. The search API continues to return full records at the requested limit.
 
-When authorized raw segments coexist with derived typed records, the gateway
-retains an un-crowded segment candidate pool, omits entity mentions and
-redundant summary or impression records already covered by segment candidates
-under default `<= 2,048`-token budgets, and filters derived candidates by
-retrieval relevance against the leading hit so off-topic companions do not
-enter primary slots. It first packs `KeyMemory` and verbatim segments,
-suppresses non-superseding derived records whose cited `source_quotes` are
-already visible verbatim at the cited positions in the same conversation,
-partition, generation and revision,
-prioritizes distinct uncovered conversations in spare slack before trading
-space under a `<= 20%` complementary cap (`<= 128` tokens per item, `<= 6`
-items), and tags derived lines with `recorded`, `scope`, and non-active
-`status` provenance.
+The gateway reserves a candidate pool for authorized original segments.
+At budgets of 2,048 tokens or less it omits entity mentions and redundant
+summaries or impressions covered by segment candidates. It also compares
+derived records with the leading hit to filter out unrelated material.
+
+The first pass packs `KeyMemory` and original segments. A derived record
+with `source_quotes` can count as redundant only if every quote is visible
+in the specified message. The user, workspace, partition, generation,
+conversation and positive conversation revision must match. The gateway
+reconstructs excerpts from the original ordered spans and checks any
+byte offsets against the UTF-8 message body without its role label. Text
+in another turn cannot satisfy a citation. Without quotes, a whole segment
+must contain the full text of the record. Records carrying a supersession
+are exempt from this duplicate check.
+
+The gateway first tries uncovered conversations in spare space, retaining
+every previously selected record and excerpt. When space must be shared,
+it preserves Key Memory and checks the number of distinct conversation
+revisions separately for each user, workspace, generation and partition.
+If a verbatim source would disappear, it keeps the original window when
+the only additions are background records with no independent citation,
+supersession or new original text. With quotable segments the allowance
+for derived records is one fifth of the budget, with a 96-token minimum
+within the overall cap. Up to six records can fit, each costing at most
+128 additional estimated tokens. Their lines include `recorded`, `scope`
+and any non-active `status`.
 
 Search and injection report `query_embedding_tokens` once per request from the
 completed query embedding, including a miss or a subsequent vector-store error.

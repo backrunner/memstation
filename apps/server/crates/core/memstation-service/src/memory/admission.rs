@@ -12,7 +12,7 @@ use super::evidence::{
     estimate_evidence_tokens, injection_eligible, pack_injection_memories,
 };
 use super::timeline::source_key;
-use super::user_turns::{can_quote, supplement_injection};
+use super::user_turns::{can_quote, cited_turn, supplement_injection};
 
 fn limits(tokens: usize) -> EvidenceOptions {
     EvidenceOptions {
@@ -91,7 +91,7 @@ impl MemoryEngine {
         let mut novel = Vec::new();
         let mut covered = Vec::new();
         for (ord, doc) in derived.into_iter().enumerate() {
-            if is_covered_by_verbatim_window(&doc, &w1_records) {
+            if is_covered_by_verbatim_window(&doc, &w1_records, candidates) {
                 covered.push((ord, doc));
             } else {
                 novel.push((ord, doc));
@@ -116,9 +116,8 @@ impl MemoryEngine {
                 let (ws_records, ws_text) = self
                     .pack_injection_window(input, candidates, spare_head, budget, inject_context)
                     .await?;
-                if covered_source_count(&ws_records) >= covered_source_count(&w1_records)
-                    && verbatim_segment_count(&ws_records) >= verbatim_segment_count(&w1_records)
-                {
+                // A different excerpt of the same segment is a material change.
+                if w1_records.iter().all(|record| ws_records.contains(record)) {
                     return Ok((ws_records, ws_text));
                 }
             }
@@ -134,7 +133,7 @@ impl MemoryEngine {
 
         let newly_uncovered: Vec<(usize, MemoryDocument)> = covered
             .into_iter()
-            .filter(|(_, d)| !is_covered_by_verbatim_window(d, &w2_records))
+            .filter(|(_, d)| !is_covered_by_verbatim_window(d, &w2_records, candidates))
             .collect();
         let (wf_records, wf_text) = if newly_uncovered.is_empty() {
             (w2_records, w2_text)
@@ -150,7 +149,7 @@ impl MemoryEngine {
                 .await?
         };
 
-        if covered_source_count(&wf_records) < covered_source_count(&w1_records) {
+        if !supports_source_trade(&w1_records, &wf_records) {
             return Ok((w1_records, w1_text));
         }
         Ok((wf_records, wf_text))
@@ -228,72 +227,99 @@ impl MemoryEngine {
     }
 }
 
-/// Returns true when a non-superseding derived record is already verbatim-covered
-/// by the visible whole segments or user excerpts in a packed injection window.
-fn is_covered_by_verbatim_window(
-    doc: &MemoryDocument,
-    verbatim_records: &[MemoryDocument],
-) -> bool {
-    if doc.conversation_id.is_empty()
-        || metadata_bool(&doc.metadata, "supersession_canonicalized")
+/// Source positions are one-based. Optional byte offsets refer to the
+/// original message body, excluding the renderer's role prefix.
+struct Citation<'a> {
+    sequence: i64,
+    text: &'a str,
+    bytes: Option<std::ops::Range<usize>>,
+}
+
+impl<'a> Citation<'a> {
+    fn parse(quote: &'a serde_json::Value) -> Option<Self> {
+        let sequence = quote.get("sequence_num")?.as_i64()?;
+        let text = quote.get("quote")?.as_str()?;
+        if sequence <= 0 || text.trim().is_empty() {
+            return None;
+        }
+        let bytes = match (quote.get("start_byte"), quote.get("end_byte")) {
+            (None, None) => None,
+            (Some(start), Some(end)) => {
+                let start = usize::try_from(start.as_u64()?).ok()?;
+                let end = usize::try_from(end.as_u64()?).ok()?;
+                if end.checked_sub(start)? != text.len() {
+                    return None;
+                }
+                Some(start..end)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            sequence,
+            text,
+            bytes,
+        })
+    }
+}
+
+fn carries_replacement(doc: &MemoryDocument) -> bool {
+    metadata_bool(&doc.metadata, "supersession_canonicalized")
         || doc
             .metadata
             .get("supersedes_fact_ids")
             .and_then(serde_json::Value::as_array)
             .is_some_and(|arr| !arr.is_empty())
-    {
+}
+
+/// Returns true when a non-superseding derived record is already verbatim-covered
+/// by the visible whole segments or user excerpts in a packed injection window.
+fn is_covered_by_verbatim_window(
+    doc: &MemoryDocument,
+    verbatim_records: &[MemoryDocument],
+    candidates: &[MemoryDocument],
+) -> bool {
+    if doc.conversation_id.is_empty() || carries_replacement(doc) {
         return false;
     }
 
-    // A phrase can recur across revisions, roles or separate messages.
-    // Test the cited position against the actual view, never the whole prompt.
+    // A phrase elsewhere in the segment (or in another speaker's reply)
+    // does not prove the cited statement is present.
     let source = source_key(doc);
-    let visible = |text: &str, position: Option<i64>| {
-        let text = text.trim();
-        !text.is_empty()
-            && verbatim_records.iter().any(|seg| {
-                if seg.memory_type != MemoryType::Segment
-                    || source_key(seg) != source
-                    || !seg.content.contains(text)
-                {
-                    return false;
-                }
-                if let Some(sequences) = seg.metadata.get("excerpt_sequences") {
-                    return position.is_some_and(|seq| {
-                        sequences
-                            .as_array()
-                            .is_some_and(|list| list.iter().any(|n| n.as_i64() == Some(seq)))
-                    });
-                }
-                position.is_none_or(|seq| {
-                    seg.metadata
-                        .get("start_sequence")
-                        .and_then(serde_json::Value::as_i64)
-                        .is_some_and(|first| first <= seq)
-                        && seg
-                            .metadata
-                            .get("end_sequence")
-                            .and_then(serde_json::Value::as_i64)
-                            .is_some_and(|last| seq <= last)
-                })
-            })
-    };
-    if let Some(quotes) = doc
-        .metadata
-        .get("source_quotes")
-        .and_then(serde_json::Value::as_array)
-        .filter(|quotes| !quotes.is_empty())
-    {
-        return quotes.iter().all(|q| {
-            let Some(seq) = q["sequence_num"].as_i64().filter(|n| *n > 0) else {
-                return false;
-            };
-            q["quote"]
-                .as_str()
-                .is_some_and(|text| visible(text, Some(seq)))
-        });
+    // Two unknown revisions do not establish a shared message sequence.
+    if source.revision.is_none_or(|revision| revision <= 0) {
+        return false;
     }
-    visible(&doc.content, None)
+    let matching = || {
+        verbatim_records
+            .iter()
+            .filter(|seg| seg.memory_type == MemoryType::Segment && source_key(seg) == source)
+    };
+    if let Some(value) = doc.metadata.get("source_quotes") {
+        let Some(quotes) = value.as_array() else {
+            return false;
+        };
+        if !quotes.is_empty() {
+            return quotes.iter().all(|q| {
+                let Some(citation) = Citation::parse(q) else {
+                    return false;
+                };
+                matching().any(|seg| {
+                    seg.content.contains(citation.text)
+                        && cited_turn(seg, candidates, citation.sequence).is_some_and(|body| {
+                            match &citation.bytes {
+                                None => body.contains(citation.text),
+                                Some(range) => body.get(range.clone()) == Some(citation.text),
+                            }
+                        })
+                })
+            });
+        }
+    }
+    let text = doc.content.trim();
+    !text.is_empty()
+        && matching().any(|seg| {
+            !seg.metadata.contains_key("excerpt_sequences") && seg.content.contains(text)
+        })
 }
 
 fn prioritize_distinct_conversations(
@@ -342,24 +368,90 @@ fn take_within_derived_allowance(
     kept
 }
 
-fn verbatim_segment_count(records: &[MemoryDocument]) -> usize {
-    records
-        .iter()
-        .filter(|d| d.memory_type == MemoryType::Segment)
-        .count()
+/// Source references alone may describe invalidation dependencies. Only
+/// a current record with an explicit positional citation can justify a
+/// trade. This is a budget rule, never proof that the quote is visible.
+fn has_cited_source(doc: &MemoryDocument) -> bool {
+    !matches!(doc.memory_type, MemoryType::KeyMemory | MemoryType::Segment)
+        && matches!(doc.status.as_str(), "active" | "current")
+        && !metadata_bool(&doc.metadata, "is_superseded")
+        && !doc.conversation_id.is_empty()
+        && source_key(doc)
+            .revision
+            .is_some_and(|revision| revision > 0)
+        && !doc.source_refs.is_empty()
+        && doc.source_refs.iter().all(|r| {
+            r.workspace_id == doc.workspace_id
+                && r.revision > 0
+                && !r.message_id.trim().is_empty()
+                && r.part_index >= 0
+        })
+        && doc
+            .metadata
+            .get("source_quotes")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|quotes| {
+                !quotes.is_empty() && quotes.iter().all(|q| Citation::parse(q).is_some())
+            })
 }
 
-fn covered_source_count(records: &[MemoryDocument]) -> usize {
-    let mut convs = HashSet::new();
-    let mut standalone = 0usize;
-    for d in records {
-        if !d.conversation_id.is_empty() {
-            convs.insert(d.conversation_id.as_str());
-        } else if d.memory_type != MemoryType::KeyMemory {
-            standalone += 1;
+/// Spare space and explicit trade-offs have different guarantees. In the
+/// latter case preserve the source count in each scope. When a verbatim
+/// source would disappear, prefer the original window if going back costs
+/// only background records without independent evidence.
+fn supports_source_trade(before: &[MemoryDocument], after: &[MemoryDocument]) -> bool {
+    fn scope(doc: &MemoryDocument) -> (&str, &str, &str, &str) {
+        (
+            &doc.user_id,
+            &doc.workspace_id,
+            &doc.generation_id,
+            &doc.partition_id,
+        )
+    }
+
+    let mut scopes = HashSet::new();
+    for doc in before {
+        if doc.memory_type == MemoryType::Segment && !doc.conversation_id.is_empty() {
+            scopes.insert(scope(doc));
+        } else if !after.contains(doc) {
+            return false;
         }
     }
-    convs.len() + standalone
+
+    scopes.into_iter().all(|identity| {
+        let required: HashSet<_> = before
+            .iter()
+            .filter(|d| {
+                d.memory_type == MemoryType::Segment
+                    && scope(d) == identity
+                    && !d.conversation_id.is_empty()
+            })
+            .map(source_key)
+            .collect();
+        let mut represented = HashSet::new();
+        let mut original = HashSet::new();
+        let mut has_derived = false;
+        let mut independent = false;
+        for doc in after
+            .iter()
+            .filter(|d| scope(d) == identity && !d.conversation_id.is_empty())
+        {
+            if doc.memory_type == MemoryType::KeyMemory {
+                continue;
+            }
+            let key = source_key(doc);
+            represented.insert(key);
+            if doc.memory_type == MemoryType::Segment {
+                original.insert(key);
+                independent |= !before.contains(doc);
+            } else {
+                has_derived = true;
+                independent |= has_cited_source(doc) || carries_replacement(doc);
+            }
+        }
+        represented.len() >= required.len()
+            && (required.is_subset(&original) || (has_derived && independent))
+    })
 }
 
 /// Bound non-profile derived records (`Fact`, `Event`, `Task`, etc.) to a
@@ -433,27 +525,33 @@ mod tests {
         .unwrap();
         let case = &data["excerpt_coverage"];
         let phrase = case["text"].as_str().unwrap();
-        let mut view = MemoryDocument {
-            user_id: "user".into(),
-            workspace_id: "workspace".into(),
-            generation_id: "current".into(),
-            conversation_id: "dialogue".into(),
-            memory_type: MemoryType::Segment,
-            content: format!("user: {phrase}\n[...]\nuser: {phrase}"),
-            ..Default::default()
-        };
-        view.metadata
-            .insert("excerpt_sequences".into(), case["shown"].clone());
-        view.metadata.insert(
+        let mut raw = anchors::segment("dialogue", &vec![json!(phrase); 4]);
+        raw.metadata.insert(
             "source_conversation_revision".into(),
             case["same_revision"].clone(),
         );
+        let parts = super::super::user_turns::verified_spans(&raw)
+            .into_iter()
+            .filter(|s| {
+                case["shown"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(s.sequence))
+            })
+            .map(|s| (s.sequence, &raw.content[s.start..s.end]))
+            .collect();
+        let view = super::super::user_turns::excerpt_view(&raw, parts);
+        assert_eq!(view.metadata["excerpt_sequences"], case["shown"]);
         let mut fact = view.clone();
         fact.memory_type = MemoryType::Fact;
         fact.content = "The desk accepts returns".into();
         fact.metadata.remove("excerpt_sequences");
         let covered = |fact: &MemoryDocument| {
-            is_covered_by_verbatim_window(fact, std::slice::from_ref(&view))
+            is_covered_by_verbatim_window(
+                fact,
+                std::slice::from_ref(&view),
+                std::slice::from_ref(&raw),
+            )
         };
         for (group, expected) in [("shown", true), ("omitted", false)] {
             for position in case[group].as_array().unwrap() {
@@ -481,3 +579,6 @@ mod tests {
         assert!(!covered(&fact));
     }
 }
+
+#[cfg(test)]
+mod anchors;
