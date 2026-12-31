@@ -4,8 +4,10 @@ use super::*;
 use axum::{Json, Router, extract::State, routing::post};
 use std::sync::Mutex;
 
+type Reply = (&'static str, &'static str, Option<&'static str>);
+
 struct Script {
-    replies: std::collections::VecDeque<(&'static str, &'static str)>,
+    replies: std::collections::VecDeque<Reply>,
     budgets: Vec<i32>,
 }
 
@@ -14,11 +16,11 @@ async fn complete(State(script): State<Arc<Mutex<Script>>>, Json(req): Json<Valu
     state
         .budgets
         .push(req["max_tokens"].as_i64().unwrap() as i32);
-    let (reason, content) = state.replies.pop_front().expect("undeclared retry");
+    let (reason, content, model) = state.replies.pop_front().expect("undeclared retry");
     Json(json!({
-        "model":"loopback",
+        "model":model,
         "choices":[{"message":{"content":content},"finish_reason":reason}],
-        "usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}
+        "usage":{"prompt_tokens":7,"prompt_cache_hit_tokens":4,"prompt_cache_miss_tokens":3,"completion_tokens":3,"total_tokens":10}
     }))
 }
 
@@ -26,6 +28,20 @@ async fn exercise(
     judge: bool,
     cap: i32,
     replies: &[(&'static str, &'static str)],
+    expected: &[i32],
+    success: bool,
+) {
+    let responses: Vec<_> = replies
+        .iter()
+        .map(|&(finish, text)| (finish, text, Some("upstream-revision")))
+        .collect();
+    exercise_models(judge, cap, &responses, expected, success).await;
+}
+
+async fn exercise_models(
+    judge: bool,
+    cap: i32,
+    replies: &[Reply],
     expected: &[i32],
     success: bool,
 ) {
@@ -61,6 +77,8 @@ async fn exercise(
     assert_eq!(raw, replies.last().unwrap().1);
     assert_eq!(err.is_none(), success);
     assert_eq!(attempts, expected.len());
+    assert_eq!(usage.cached_input_tokens, 4 * expected.len() as i32);
+    assert_eq!(usage.input_tokens, 7 * expected.len() as i32);
     assert_eq!(usage.total_tokens, 10 * expected.len() as i32);
     assert_eq!(state.budgets, expected);
     assert!(state.replies.is_empty());
@@ -126,6 +144,25 @@ async fn judge_respects_its_own_ceiling_including_recovery() {
         8192,
         &[("length", VERDICT), ("length", VERDICT)],
         &[4096, 8192],
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn missing_or_changing_reported_models_fail_without_losing_usage() {
+    for model in [None, Some("  ")] {
+        exercise_models(false, 64, &[("stop", "yes", model)], &[64], false).await;
+        exercise_models(true, 128, &[("stop", VERDICT, model)], &[128], false).await;
+    }
+    exercise_models(
+        false,
+        320,
+        &[
+            ("length", "yes", Some("first")),
+            ("stop", "no", Some("second")),
+        ],
+        &[64, 320],
         false,
     )
     .await;

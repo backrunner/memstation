@@ -16,7 +16,8 @@ use memstation_domain::{
     StreamEventType, ToolCall, ToolDefinition, ToolResult, UnifiedMessage, UnifiedRequest,
     UnifiedResponse, UsageRecord,
 };
-use serde::Deserialize;
+use memstation_provider::openai::{chat_thinking_type, validate_reasoning_controls};
+use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -139,6 +140,7 @@ struct UnifiedRequestBuild {
     max_output_tokens: i32,
     temperature: Option<f64>,
     json_output: bool,
+    reasoning_effort: String,
 }
 
 fn build_unified_request(params: UnifiedRequestBuild) -> UnifiedRequest {
@@ -152,6 +154,7 @@ fn build_unified_request(params: UnifiedRequestBuild) -> UnifiedRequest {
         max_output_tokens,
         temperature,
         json_output,
+        reasoning_effort,
     } = params;
     let generated_conversation_id = headers.conversation_id.trim().is_empty();
     let conversation_id = if generated_conversation_id {
@@ -192,7 +195,7 @@ fn build_unified_request(params: UnifiedRequestBuild) -> UnifiedRequest {
         max_output_tokens,
         temperature,
         json_output,
-        reasoning_effort: String::new(),
+        reasoning_effort,
         memory_persist: Some(headers.memory_persist),
         source_retain: headers.source_retain,
         messages,
@@ -216,6 +219,46 @@ pub async fn list_models_handler(
 // OpenAI Chat Completions (`/v1/chat/completions`)
 // ---------------------------------------------------------------------------
 
+// Effort names are model-defined. Keep the supplied name intact and
+// distinguish an omitted control from an explicitly empty or null one.
+fn deserialize_effort<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let effort = String::deserialize(input)?;
+    if effort.is_empty() {
+        return Err(D::Error::custom("reasoning effort cannot be empty"));
+    }
+    Ok(effort)
+}
+
+fn deserialize_thinking<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    let value = Value::deserialize(input)?;
+    let mode = chat_thinking_type(&value).ok_or_else(|| {
+        D::Error::custom("thinking must contain only type set to enabled or disabled")
+    })?;
+    Ok(Some(mode.to_owned()))
+}
+
+fn reject_responses_control<'de, D: Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(D::Error::custom(
+        "Chat Completions accepts reasoning_effort",
+    ))
+}
+
+async fn resolve_openai_request(
+    state: &AppState,
+    access: &memstation_domain::AccessContext,
+    request: UnifiedRequest,
+) -> Result<UnifiedRequest, ApiError> {
+    let resolved = state
+        .services
+        .gateway
+        .resolve_request_defaults(Some(access), request)
+        .await
+        .map_err(map_gateway_error)?;
+    // Report an incompatible upstream before the client receives SSE headers.
+    validate_reasoning_controls(&resolved, &resolved.provider)?;
+    Ok(resolved)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct OpenAIChatCompletionsRequest {
     #[serde(default)]
@@ -234,6 +277,16 @@ pub struct OpenAIChatCompletionsRequest {
     pub temperature: Option<f64>,
     #[serde(default)]
     pub response_format: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_effort")]
+    pub reasoning_effort: String,
+    #[serde(default, deserialize_with = "deserialize_thinking")]
+    pub thinking: Option<String>,
+    #[serde(
+        default,
+        rename = "reasoning",
+        deserialize_with = "reject_responses_control"
+    )]
+    pub unsupported_responses_control: (),
 }
 
 #[derive(Debug, Deserialize)]
@@ -346,7 +399,7 @@ pub fn normalize_chat_completion(
         .and_then(Value::as_str)
         .is_some_and(|t| t == "json_object" || t == "json_schema");
 
-    build_unified_request(UnifiedRequestBuild {
+    let mut unified = build_unified_request(UnifiedRequestBuild {
         protocol: Protocol::OpenAIChat,
         model: req.model,
         stream: req.stream,
@@ -356,7 +409,14 @@ pub fn normalize_chat_completion(
         max_output_tokens,
         temperature: req.temperature,
         json_output,
-    })
+        reasoning_effort: req.reasoning_effort,
+    });
+    if let Some(mode) = req.thinking {
+        unified
+            .provider_metadata
+            .insert("thinking".into(), json!({"type":mode}));
+    }
+    unified
 }
 
 pub fn format_chat_completion(resp: &UnifiedResponse) -> Value {
@@ -478,15 +538,8 @@ pub async fn chat_completions_handler(
 ) -> Result<Response, ApiError> {
     let Json(req) = payload.map_err(|e| ApiError::bad_request("invalid_request", e.to_string()))?;
     let stream = req.stream;
-    let mut unified = normalize_chat_completion(req, parse_header_options(&headers));
-    if let Ok(resolved) = state
-        .services
-        .gateway
-        .resolve_request_defaults(Some(&access), unified.clone())
-        .await
-    {
-        unified = resolved;
-    }
+    let unified = normalize_chat_completion(req, parse_header_options(&headers));
+    let unified = resolve_openai_request(&state, &access, unified).await?;
     let resp_headers = gateway_response_headers(&unified);
 
     if stream {
@@ -698,6 +751,20 @@ fn chat_chunk(
 // OpenAI Responses API (`/v1/responses`)
 // ---------------------------------------------------------------------------
 
+fn deserialize_responses_effort<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let reasoning = Value::deserialize(input)?;
+    reasoning
+        .get("effort")
+        .and_then(Value::as_str)
+        .filter(|effort| !effort.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| D::Error::custom("reasoning.effort must be a nonempty string"))
+}
+
+fn reject_chat_control<'de, D: Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(D::Error::custom("Responses accepts reasoning.effort"))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct OpenAIResponsesRequest {
     #[serde(default)]
@@ -712,6 +779,20 @@ pub struct OpenAIResponsesRequest {
     pub max_output_tokens: Option<i32>,
     #[serde(default)]
     pub temperature: Option<f64>,
+    #[serde(
+        default,
+        rename = "reasoning",
+        deserialize_with = "deserialize_responses_effort"
+    )]
+    pub reasoning_effort: String,
+    #[serde(default, rename = "thinking", deserialize_with = "reject_chat_control")]
+    pub unsupported_thinking: (),
+    #[serde(
+        default,
+        rename = "reasoning_effort",
+        deserialize_with = "reject_chat_control"
+    )]
+    pub unsupported_chat_effort: (),
 }
 
 pub fn normalize_responses(req: OpenAIResponsesRequest, headers: HeaderOptions) -> UnifiedRequest {
@@ -736,6 +817,7 @@ pub fn normalize_responses(req: OpenAIResponsesRequest, headers: HeaderOptions) 
         max_output_tokens: req.max_output_tokens.unwrap_or(0).max(0),
         temperature: req.temperature,
         json_output: false,
+        reasoning_effort: req.reasoning_effort,
     })
 }
 
@@ -860,15 +942,8 @@ pub async fn responses_handler(
 ) -> Result<Response, ApiError> {
     let Json(req) = payload.map_err(|e| ApiError::bad_request("invalid_request", e.to_string()))?;
     let stream = req.stream;
-    let mut unified = normalize_responses(req, parse_header_options(&headers));
-    if let Ok(resolved) = state
-        .services
-        .gateway
-        .resolve_request_defaults(Some(&access), unified.clone())
-        .await
-    {
-        unified = resolved;
-    }
+    let unified = normalize_responses(req, parse_header_options(&headers));
+    let unified = resolve_openai_request(&state, &access, unified).await?;
     let resp_headers = gateway_response_headers(&unified);
 
     if stream {
@@ -1142,6 +1217,7 @@ pub fn normalize_anthropic(
         max_output_tokens: req.max_tokens.unwrap_or(0).max(0),
         temperature: req.temperature,
         json_output: false,
+        reasoning_effort: String::new(),
     })
 }
 

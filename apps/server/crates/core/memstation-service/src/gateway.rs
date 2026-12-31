@@ -438,6 +438,10 @@ impl GatewayService {
         if !explicit_provider {
             if let Some(p) = req_prov {
                 req.provider = p;
+                // HTTP preflight consumes the explicit prefix. Keep that choice
+                // through the final resolution, just like an explicit header.
+                req.request_metadata
+                    .insert("_explicit_provider".into(), Value::Bool(true));
             } else if let Some(p) = set_prov.clone() {
                 req.provider = p;
             } else if req.provider == Provider::OpenAICompatible {
@@ -502,6 +506,7 @@ impl GatewayService {
             }
         }
 
+        memstation_provider::openai::validate_reasoning_controls(&req, &req.provider)?;
         let injection = if req.mode == Mode::Inject {
             let visibility = match access {
                 Some(ctx) => SourceAccess::for_search(ctx, &req.user_id, &req.workspace_id)?,

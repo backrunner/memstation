@@ -218,6 +218,7 @@ impl crate::ProviderAdapter for OpenAIAdapter {
     }
 
     async fn complete(&self, req: &UnifiedRequest) -> Result<UnifiedResponse, DomainError> {
+        validate_reasoning_controls(req, &self.name)?;
         let cfg = self.resolve_config().await?;
         if self.use_responses {
             self.complete_responses(req, &cfg).await
@@ -231,6 +232,7 @@ impl crate::ProviderAdapter for OpenAIAdapter {
         req: &UnifiedRequest,
         tx: mpsc::Sender<StreamEvent>,
     ) -> Result<UnifiedResponse, DomainError> {
+        validate_reasoning_controls(req, &self.name)?;
         let cfg = self.resolve_config().await?;
         if self.use_responses {
             self.stream_responses(req, &cfg, tx).await
@@ -242,6 +244,62 @@ impl crate::ProviderAdapter for OpenAIAdapter {
     fn set_timeout(&self, timeout: Duration) {
         self.http.set_timeout(timeout);
     }
+}
+
+/// Accept only the explicit Chat toggle. Other vendor parameters must
+/// never travel with this control in untrusted provider metadata.
+pub fn chat_thinking_type(value: &Value) -> Option<&str> {
+    let fields = value.as_object()?;
+    if fields.len() != 1 {
+        return None;
+    }
+    fields
+        .get("type")?
+        .as_str()
+        .filter(|kind| matches!(*kind, "enabled" | "disabled"))
+}
+
+/// Check the resolved route before streaming or forwarding caller controls.
+/// A request may arrive from HTTP or through provider metadata on the RPC.
+pub fn validate_reasoning_controls(
+    req: &UnifiedRequest,
+    upstream: &Provider,
+) -> Result<(), DomainError> {
+    let effort = &req.reasoning_effort;
+    if !effort.is_empty() {
+        if !matches!(
+            upstream,
+            Provider::OpenAICompatible | Provider::OpenAIResponses
+        ) {
+            return Err(DomainError::Validation(
+                "reasoning effort requires an OpenAI Chat or Responses upstream".into(),
+            ));
+        }
+        if effort
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(DomainError::Validation("invalid reasoning effort".into()));
+        }
+    }
+    if let Some(thinking) = req.provider_metadata.get("thinking") {
+        if req.protocol != Protocol::OpenAIChat || *upstream != Provider::OpenAICompatible {
+            return Err(DomainError::Validation(
+                "thinking requires Chat Completions on both sides of the gateway".into(),
+            ));
+        }
+        let mode = chat_thinking_type(thinking).ok_or_else(|| {
+            DomainError::Validation(
+                "thinking must contain only type set to enabled or disabled".into(),
+            )
+        })?;
+        if (mode == "disabled" && !effort.is_empty()) || (mode == "enabled" && effort == "none") {
+            return Err(DomainError::Validation(
+                "conflicting thinking and reasoning_effort".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Build an OpenAI Chat Completions (`/chat/completions`) request JSON payload.
@@ -265,6 +323,14 @@ pub fn build_chat_payload(req: &UnifiedRequest, stream: bool) -> Value {
     }
     if req.json_output {
         payload.insert("response_format".into(), json!({ "type": "json_object" }));
+    }
+    if req.protocol == Protocol::OpenAIChat
+        && let Some(kind) = req
+            .provider_metadata
+            .get("thinking")
+            .and_then(chat_thinking_type)
+    {
+        payload.insert("thinking".into(), json!({ "type": kind }));
     }
     if !req.reasoning_effort.trim().is_empty() {
         payload.insert(
@@ -395,7 +461,7 @@ pub fn parse_chat_response(
         parsed.id
     };
     let model = first_non_empty(&[&parsed.model, &req.model]).to_string();
-    let usage = parsed.usage.into_usage_record();
+    let usage = parse_chat_usage(&parsed.usage)?;
 
     let mut unified = new_unified_response(
         req.protocol.clone(),
@@ -564,8 +630,8 @@ impl ChatStreamState {
             }
         }
 
-        if let Some(raw_usage) = chunk.usage {
-            let record = raw_usage.into_usage_record();
+        if !chunk.usage.is_null() {
+            let record = parse_chat_usage(&chunk.usage)?;
             if usage_is_non_empty(&record) {
                 self.usage = record.clone();
                 events.push(StreamEvent {
@@ -809,7 +875,7 @@ impl ResponsesStreamState {
 #[derive(Debug, Default, Deserialize)]
 struct OpenAITokenDetails {
     #[serde(default)]
-    cached_tokens: i32,
+    cached_tokens: Option<i32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -822,26 +888,52 @@ struct OpenAIChatUsage {
     total_tokens: i32,
     #[serde(default)]
     prompt_tokens_details: Option<OpenAITokenDetails>,
+    #[serde(default)]
+    prompt_cache_hit_tokens: Option<i32>,
 }
 
-impl OpenAIChatUsage {
-    fn into_usage_record(self) -> UsageRecord {
-        let total = if self.total_tokens > 0 {
-            self.total_tokens
-        } else {
-            self.prompt_tokens.saturating_add(self.completion_tokens)
-        };
-        UsageRecord {
-            input_tokens: self.prompt_tokens,
-            output_tokens: self.completion_tokens,
-            total_tokens: total,
-            cached_input_tokens: self
-                .prompt_tokens_details
-                .map(|d| d.cached_tokens)
-                .unwrap_or(0),
-            cache_creation_tokens: 0,
-        }
+/// Chat cache hits are a subset of prompt tokens. DeepSeek can report
+/// the same count in two fields, including an explicit nested zero.
+pub fn parse_chat_usage(value: &Value) -> Result<UsageRecord, DomainError> {
+    if value.is_null() {
+        return Ok(UsageRecord::default());
     }
+    let invalid = || DomainError::Unavailable("invalid chat completion usage".into());
+    if !value.is_object()
+        || value
+            .get("prompt_tokens_details")
+            .is_some_and(|v| !v.is_null() && !v.is_object())
+    {
+        return Err(invalid());
+    }
+    let usage = OpenAIChatUsage::deserialize(value).map_err(|_| invalid())?;
+    let cached = usage
+        .prompt_tokens_details
+        .and_then(|details| details.cached_tokens)
+        .or(usage.prompt_cache_hit_tokens)
+        .unwrap_or(0);
+    if usage.prompt_tokens < 0
+        || usage.completion_tokens < 0
+        || usage.total_tokens < 0
+        || usage
+            .prompt_cache_hit_tokens
+            .is_some_and(|n| !(0..=usage.prompt_tokens).contains(&n))
+        || !(0..=usage.prompt_tokens).contains(&cached)
+    {
+        return Err(invalid());
+    }
+    let total = if usage.total_tokens > 0 {
+        usage.total_tokens
+    } else {
+        usage.prompt_tokens.saturating_add(usage.completion_tokens)
+    };
+    Ok(UsageRecord {
+        input_tokens: usage.prompt_tokens,
+        output_tokens: usage.completion_tokens,
+        total_tokens: total,
+        cached_input_tokens: cached,
+        cache_creation_tokens: 0,
+    })
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -869,7 +961,7 @@ impl OpenAIResponsesUsage {
             total_tokens: total,
             cached_input_tokens: self
                 .input_tokens_details
-                .map(|d| d.cached_tokens)
+                .and_then(|d| d.cached_tokens)
                 .unwrap_or(0),
             cache_creation_tokens: 0,
         }
@@ -887,7 +979,7 @@ struct OpenAIChatResponse {
     #[serde(default)]
     choices: Vec<OpenAIChatChoice>,
     #[serde(default)]
-    usage: OpenAIChatUsage,
+    usage: Value,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -936,7 +1028,7 @@ struct OpenAIChatStreamChunk {
     #[serde(default)]
     choices: Vec<OpenAIChatStreamChoice>,
     #[serde(default)]
-    usage: Option<OpenAIChatUsage>,
+    usage: Value,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1986,6 +2078,123 @@ mod tests {
     use memstation_domain::ToolResult;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn chat_usage_normalizes_flat_cache_hits_once() {
+        for (details, expected) in [
+            (Value::Null, 32),
+            (json!({}), 32),
+            (json!({"cached_tokens":32}), 32),
+            (json!({"cached_tokens":0}), 0),
+        ] {
+            let usage = json!({
+                "prompt_tokens": 80,
+                "completion_tokens": 7,
+                "prompt_cache_hit_tokens": 32,
+                "prompt_cache_miss_tokens": 48,
+                "prompt_tokens_details": details
+            });
+            let raw = json!({"usage":usage, "choices":[{"message":{"content":"answer"}}]});
+            let response = parse_chat_response(
+                raw.to_string().as_bytes(),
+                &UnifiedRequest::default(),
+                Provider::OpenAICompatible,
+            )
+            .unwrap();
+            let record = parse_chat_usage(&usage).unwrap();
+            assert_eq!(response.usage, record);
+            assert_eq!(record.cached_input_tokens, expected);
+            assert_eq!(record.cache_creation_tokens, 0);
+            assert_eq!(record.input_tokens, 80);
+            assert_eq!(record.total_tokens, 87);
+        }
+        assert_eq!(
+            parse_chat_usage(&Value::Null).unwrap(),
+            UsageRecord::default()
+        );
+        for invalid in [
+            json!({"prompt_cache_hit_tokens":-1}),
+            json!({"prompt_tokens":2, "prompt_cache_hit_tokens":4}),
+            json!({"prompt_tokens_details":{"cached_tokens":"2"}}),
+            json!({"prompt_tokens_details":[0]}),
+            json!({"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":-1}),
+            json!({"prompt_tokens":4_294_967_296_u64}),
+        ] {
+            assert!(parse_chat_usage(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn chat_stream_normalizes_flat_cache_hits_without_reasoning() {
+        let mut state =
+            ChatStreamState::new(Protocol::OpenAIChat, Provider::OpenAICompatible, "fixture");
+        let mut events = Vec::new();
+        for chunk in [
+            json!({"choices":[{"delta":{"role":"assistant","reasoning_content":"hidden"}}]}),
+            json!({"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":90,"completion_tokens":7,"total_tokens":97,
+                    "prompt_cache_hit_tokens":64,"prompt_cache_miss_tokens":26}}),
+        ] {
+            events.extend(
+                state
+                    .apply_sse_event(&SseEvent {
+                        event: String::new(),
+                        data: chunk.to_string(),
+                    })
+                    .unwrap(),
+            );
+        }
+        let (_, response) = state.finalize();
+        assert_eq!(response.message.text, "answer");
+        assert_eq!(response.usage.cached_input_tokens, 64);
+        assert_eq!(response.usage.total_tokens, 97);
+        assert_eq!(events.last().unwrap().usage.as_ref(), Some(&response.usage));
+        assert!(!serde_json::to_string(&events).unwrap().contains("hidden"));
+        assert!(!serde_json::to_string(&response).unwrap().contains("hidden"));
+    }
+
+    #[test]
+    fn chat_thinking_is_validated_and_isolated() {
+        let mut req = UnifiedRequest::default();
+        assert!(build_chat_payload(&req, false).get("thinking").is_none());
+        for bad in [
+            Value::Null,
+            json!("enabled"),
+            json!(["enabled"]),
+            json!({"type":"automatic"}),
+            json!({"type":"disabled","extra":true}),
+        ] {
+            req.provider_metadata.insert("thinking".into(), bad);
+            assert!(validate_reasoning_controls(&req, &Provider::OpenAICompatible).is_err());
+            assert!(build_chat_payload(&req, true).get("thinking").is_none());
+        }
+        for kind in ["disabled", "enabled"] {
+            req.provider_metadata
+                .insert("thinking".into(), json!({"type":kind}));
+            validate_reasoning_controls(&req, &Provider::OpenAICompatible).unwrap();
+            for stream in [false, true] {
+                assert_eq!(
+                    build_chat_payload(&req, stream)["thinking"],
+                    json!({"type":kind})
+                );
+                assert!(
+                    build_responses_payload(&req, stream)
+                        .get("thinking")
+                        .is_none()
+                );
+            }
+            for upstream in [
+                Provider::OpenAIResponses,
+                Provider::Anthropic,
+                Provider::Gemini,
+            ] {
+                assert!(validate_reasoning_controls(&req, &upstream).is_err());
+            }
+        }
+        req.protocol = Protocol::OpenAIResponses;
+        assert!(validate_reasoning_controls(&req, &Provider::OpenAICompatible).is_err());
+        assert!(build_chat_payload(&req, true).get("thinking").is_none());
+    }
 
     #[test]
     fn chat_payload_includes_multimodal_tools_reasoning_json_and_cache_key() {

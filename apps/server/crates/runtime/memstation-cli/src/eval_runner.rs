@@ -1344,23 +1344,14 @@ async fn call_openai_chat(
         .as_str()
         .unwrap_or_default()
         .to_string();
-    let returned_model = parsed["model"].as_str().unwrap_or(&cfg.model).to_string();
-    let prompt_tokens = parsed["usage"]["prompt_tokens"].as_i64().unwrap_or(0) as i32;
-    let completion_tokens = parsed["usage"]["completion_tokens"].as_i64().unwrap_or(0) as i32;
-    let total_tokens = parsed["usage"]["total_tokens"]
-        .as_i64()
-        .map(|t| t as i32)
-        .unwrap_or(prompt_tokens + completion_tokens);
+    // A local tag may resolve to a different, revision-pinned remote model.
+    // Never manufacture the response identity from the request.
+    let returned_model = parsed["model"].as_str().unwrap_or_default().to_string();
+    let usage = memstation_provider::openai::parse_chat_usage(&parsed["usage"])?;
     Ok(ChatCompletionResponse {
         content,
         model: returned_model,
-        usage: UsageRecord {
-            input_tokens: prompt_tokens,
-            output_tokens: completion_tokens,
-            total_tokens,
-            cached_input_tokens: 0,
-            cache_creation_tokens: 0,
-        },
+        usage,
         finish_reason,
     })
 }
@@ -5998,6 +5989,11 @@ pub async fn run_qa_eval(args: &EvalQaEvalArgs) -> Result<LongMemEvalQAEvaluatio
         let prompt = build_longmemeval_qa_prompt(reference, &hyp.hypothesis)?;
         let (label, raw_response, error) =
             match call_openai_chat(&client, &judge_cfg, None, &prompt, 10, false).await {
+                Ok(resp) if resp.model.trim().is_empty() => (
+                    false,
+                    resp.content,
+                    "missing upstream judge model identity".into(),
+                ),
                 Ok(resp) => match parse_longmemeval_judge_label(&resp.content) {
                     Ok(lbl) => (lbl, resp.content, String::new()),
                     Err(err) => (false, resp.content, err.to_string()),
@@ -8195,6 +8191,9 @@ async fn plan_queries(
     let reply = result.map_err(|_| anyhow!("evidence planner request failed"))?;
     answer.planner_usage.merge(&reply.usage);
     answer.planner_model_returned = reply.model;
+    if answer.planner_model_returned.trim().is_empty() {
+        bail!("missing upstream planner model identity");
+    }
     if reply.finish_reason != "stop" {
         bail!("evidence plan did not finish normally");
     }

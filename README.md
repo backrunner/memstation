@@ -195,6 +195,12 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d "{\"model\":\"$MEMSTATION_MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"Remember that I prefer concise answers.\"}]}"
 ```
 
+For DeepSeek through Ollama, configure an OpenAI-compatible upstream and
+keep the full model tag, including its revision. Set `reasoning_effort`
+on Chat requests when the model supports it. See
+[reasoning controls and cache usage](docs/contracts/openai-reasoning.md)
+for Responses, native DeepSeek Chat and tool calls.
+
 | Interface | Entry points |
 | --- | --- |
 | Gateway | `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/models` |

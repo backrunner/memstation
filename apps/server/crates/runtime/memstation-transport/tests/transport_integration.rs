@@ -664,6 +664,133 @@ async fn http_admin_cookie_lifecycle_config_queues_and_cors() {
     assert_eq!(session_after["authenticated"], false);
 }
 
+#[test]
+fn openai_effort_controls_follow_the_resolved_provider() {
+    use memstation_provider::{
+        build_chat_payload, build_responses_payload, openai::validate_reasoning_controls,
+    };
+    use memstation_transport::http::protocol::{
+        normalize_chat_completion, normalize_responses, parse_header_options,
+    };
+
+    for stream in [false, true] {
+        let chat = normalize_chat_completion(
+            serde_json::from_value(json!({
+                "stream":stream, "reasoning_effort":"low", "thinking":{"type":"enabled"},
+                "messages":[{"role":"assistant","content":"answer","reasoning_content":"private"}]
+            }))
+            .unwrap(),
+            parse_header_options(&Default::default()),
+        );
+        validate_reasoning_controls(&chat, &Provider::OpenAICompatible).unwrap();
+        let body = build_chat_payload(&chat, stream);
+        assert_eq!(body["reasoning_effort"], "low");
+        assert_eq!(body["thinking"], json!({"type":"enabled"}));
+        assert!(!serde_json::to_string(&chat).unwrap().contains("private"));
+        assert_eq!(chat.provider_metadata.len(), 1);
+        let responses = normalize_responses(
+            serde_json::from_value(json!({"stream":stream,"reasoning":{"effort":"max"}})).unwrap(),
+            parse_header_options(&Default::default()),
+        );
+        validate_reasoning_controls(&responses, &Provider::OpenAIResponses).unwrap();
+        let body = build_responses_payload(&responses, stream);
+        assert_eq!(body["reasoning"], json!({"effort":"max"}));
+        assert!(body.get("thinking").is_none());
+        assert_eq!(
+            build_chat_payload(&responses, stream)["reasoning_effort"],
+            "max"
+        );
+        assert!(validate_reasoning_controls(&responses, &Provider::Gemini).is_err());
+        let plain = normalize_chat_completion(
+            serde_json::from_value(json!({})).unwrap(),
+            parse_header_options(&Default::default()),
+        );
+        assert!(plain.reasoning_effort.is_empty());
+        assert!(plain.provider_metadata.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn http_reasoning_errors_precede_streaming_and_dispatch() {
+    let env = setup_env().await;
+    let auth = format!("Bearer {}", env.full_api_key);
+    let chat = "/v1/chat/completions";
+    let responses = "/v1/responses";
+    for (path, provider, mut input) in [
+        (chat, "openai_compatible", json!({"thinking":null})),
+        (
+            chat,
+            "openai_compatible",
+            json!({"thinking":{"type":"auto"}}),
+        ),
+        (
+            chat,
+            "openai_compatible",
+            json!({"thinking":{"type":"disabled","other":1}}),
+        ),
+        (
+            chat,
+            "openai_compatible",
+            json!({"thinking":{"type":"disabled"},"reasoning_effort":"low"}),
+        ),
+        (
+            chat,
+            "openai_compatible",
+            json!({"thinking":{"type":"enabled"},"reasoning_effort":"none"}),
+        ),
+        (chat, "openai_compatible", json!({"reasoning_effort":"  "})),
+        (chat, "openai_compatible", json!({"reasoning_effort":false})),
+        (
+            chat,
+            "openai_compatible",
+            json!({"reasoning":{"effort":"high"}}),
+        ),
+        (
+            chat,
+            "openai_responses",
+            json!({"thinking":{"type":"disabled"}}),
+        ),
+        (chat, "anthropic", json!({"reasoning_effort":"high"})),
+        (
+            responses,
+            "openai_responses",
+            json!({"thinking":{"type":"disabled"}}),
+        ),
+        (
+            responses,
+            "openai_responses",
+            json!({"reasoning_effort":"high"}),
+        ),
+        (
+            responses,
+            "openai_responses",
+            json!({"reasoning":{"effort":""}}),
+        ),
+        (
+            responses,
+            "openai_responses",
+            json!({"reasoning":{"effort":1}}),
+        ),
+        (responses, "openai_responses", json!({"reasoning":"high"})),
+    ] {
+        input["stream"] = json!(true);
+        input["model"] = json!("fixture");
+        let (status, _, body) = send_json(
+            &env.router,
+            Method::POST,
+            path,
+            &[
+                ("authorization", &auth),
+                ("x-memstation-provider", provider),
+            ],
+            Some(input),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "invalid_request");
+    }
+}
+
 #[tokio::test]
 async fn http_gateway_protocols_sync_sse_and_capabilities() {
     let env = setup_env().await;

@@ -348,6 +348,32 @@ async fn config_services_encrypted_overrides_and_live_reload_hooks() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn explicit_chat_prefix_survives_preflight_and_keeps_the_cloud_tag() {
+    let store = Arc::new(InMemoryStore::new());
+    let gateway = GatewayService::new(
+        Arc::new(ProviderRegistry::new(Provider::Anthropic, vec![])),
+        Arc::new(MemoryEngine::new(store.clone(), None, None)),
+        Arc::new(ConversationService::new(store, 32, 64_000)),
+        None,
+        Provider::Anthropic,
+    );
+    let req = UnifiedRequest {
+        protocol: Protocol::OpenAIChat,
+        model: "openai_compatible:fixture-flash:revision-cloud".into(),
+        reasoning_effort: "low".into(),
+        ..Default::default()
+    };
+    let preflight = gateway.resolve_request_defaults(None, req).await.unwrap();
+    let resolved = gateway
+        .resolve_request_defaults(None, preflight)
+        .await
+        .unwrap();
+    assert_eq!(resolved.provider, Provider::OpenAICompatible);
+    assert_eq!(resolved.model, "fixture-flash:revision-cloud");
+    assert_eq!(resolved.reasoning_effort, "low");
+}
+
+#[tokio::test]
 async fn gateway_proxy_multi_round_tools_audit_and_finalization() {
     let store = Arc::new(InMemoryStore::new());
     let ws = personal_workspace_id("u1");
@@ -402,6 +428,22 @@ async fn gateway_proxy_multi_round_tools_audit_and_finalization() {
     assert!(matches!(
         gw.proxy(Some(&bad_access), UnifiedRequest::default()).await,
         Err(DomainError::AccessDenied)
+    ));
+
+    // Resolve the final provider before injecting memory or sending to an adapter.
+    let invalid = UnifiedRequest {
+        protocol: Protocol::OpenAIChat,
+        provider: Provider::Anthropic,
+        reasoning_effort: "low".into(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        gw.proxy(Some(&bad_access), invalid.clone()).await,
+        Err(DomainError::AccessDenied)
+    ));
+    assert!(matches!(
+        gw.proxy(None, invalid).await,
+        Err(DomainError::Validation(_))
     ));
 
     // Full authorized proxy request with Mode::Inject, tools, write enabled, and end_conversation!

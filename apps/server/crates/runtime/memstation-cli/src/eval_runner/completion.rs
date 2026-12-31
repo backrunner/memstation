@@ -49,7 +49,12 @@ async fn complete<T: Default>(
         };
         outcome.usage.merge(&reply.usage);
         outcome.raw = reply.content;
+        let changed = attempt > 1 && reply.model != outcome.model;
         outcome.model = reply.model;
+        if outcome.model.trim().is_empty() || changed {
+            outcome.error = Some("missing or inconsistent upstream model identity".into());
+            break;
+        }
         match reply.finish_reason.as_str() {
             "stop" => match decode(&outcome.raw) {
                 Ok(value) => outcome.value = value,

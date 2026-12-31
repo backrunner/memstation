@@ -80,6 +80,25 @@ protocol differences. This is remote inference with a same-model judge.
 Separate it from independent grading and from model-free retrieval replays.
 Deployment model selection remains configurable.
 
+Pin the request tag and returned identity separately. Ollama can accept
+`deepseek-v4.1-flash:1214-cloud` and report `deepseek-v4.1-flash:1214`.
+Check the full tag, digest and remote model in `/api/tags` before a run.
+Compare the returned model with the pinned remote identity. Do not assume
+that stripping a suffix identifies the same model. The pipeline requires
+a nonempty reported model and rejects changes across attempts for a
+single answer or grade. It retains measured usage on identity failures.
+
+For a gateway comparison, send the same effort explicitly on both arms.
+The [gateway controls](../../../../docs/contracts/openai-reasoning.md)
+and the evaluation role settings are independent. Verify the model's
+accepted levels and default with Ollama's `/api/show`. A request for a
+lower level has no effect if it fails to reach the upstream.
+Record prompt totals, cache hits and generation tokens for each attempt,
+including truncated replies. The Chat decoder counts a cache hit once
+when both native and nested counts are present. Keep answer text separate
+from private reasoning. Compare complete turns and exact wire inputs
+before interpreting answer changes.
+
 LOCOMO policy
 - MemStation uses a `LOCOMO-first` benchmark method, but the raw upstream dataset stays external.
 - As of 2026-03-15, the upstream LOCOMO dataset is distributed under `CC BY-NC 4.0`.
