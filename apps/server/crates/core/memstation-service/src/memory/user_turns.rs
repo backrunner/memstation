@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use memstation_domain::{MemoryDocument, MemoryType, SearchInput, metadata_bool};
-use memstation_store::lexical::{extract_query_terms, matching_query_terms};
+use memstation_store::lexical::{LiteralMatcher, extract_query_terms};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -579,11 +579,12 @@ fn collect_turns<'a>(
 
 fn prioritize(turns: &mut [Turn<'_>], query: &str) {
     let query_terms: HashSet<_> = extract_query_terms(query).into_iter().collect();
+    let matcher = LiteralMatcher::new(&query_terms);
     let mut frequency = HashMap::<&str, usize>::new();
     let matches: Vec<_> = turns
         .iter()
         .map(|turn| {
-            let terms = matching_query_terms(&turn.quote["user: ".len()..], &query_terms);
+            let terms = matcher.matches(&turn.quote["user: ".len()..]);
             for &term in &terms {
                 *frequency.entry(term).or_default() += 1;
             }

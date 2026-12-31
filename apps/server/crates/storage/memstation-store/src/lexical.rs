@@ -269,13 +269,17 @@ pub fn tokenize_weighted(text: &str) -> Vec<(String, f64)> {
 
 // The fallback depends on whether tokenization emitted anything, even if the
 // consumer ignored every term (for instance, no word matched the query).
-fn visit_terms(text: &str, mut emit: impl FnMut(Cow<'_, str>, f64)) {
+fn visit_terms(text: &str, emit: impl FnMut(Cow<'_, str>, f64)) {
+    visit_filtered_terms(text, |_| true, emit);
+}
+
+fn visit_filtered_terms(
+    text: &str,
+    accept: impl Fn(&str) -> bool,
+    mut emit: impl FnMut(Cow<'_, str>, f64),
+) {
     for filter_stopwords in [true, false] {
         let mut emitted = false;
-        let mut send = |term: Cow<'_, str>, weight| {
-            emitted = true;
-            emit(term, weight);
-        };
         let mut iter = text.char_indices().peekable();
         while let Some((start, ch)) = iter.next() {
             let cjk = is_cjk(ch);
@@ -288,10 +292,20 @@ fn visit_terms(text: &str, mut emit: impl FnMut(Cow<'_, str>, f64)) {
             {
                 end += next.len_utf8();
             }
+            // Until a term has been emitted we must still detect stopword-only
+            // messages, even when none of their words can match the query.
+            let raw = &text[start..end];
+            if !cjk && emitted && !accept(raw) {
+                continue;
+            }
+            let mut send = |term: Cow<'_, str>, weight| {
+                emitted = true;
+                emit(term, weight);
+            };
             if cjk {
-                visit_cjk(&text[start..end], &mut send);
+                visit_cjk(raw, &mut send);
             } else {
-                visit_word(&text[start..end], filter_stopwords, &mut send);
+                visit_word(raw, filter_stopwords, &mut send);
             }
         }
         if emitted {
@@ -438,22 +452,60 @@ pub fn extract_query_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// Distinct literal hits in text order, borrowing the normalized query.
-/// Evidence selection needs neither weights nor a term table for non-hits.
-pub fn matching_query_terms<'a>(text: &str, query: &'a HashSet<String>) -> Vec<&'a str> {
-    let mut hits = Vec::new();
-    if query.is_empty() {
-        return hits;
-    }
-    let mut seen = HashSet::new();
-    visit_terms(text, |word, _| {
-        if let Some(hit) = query.get(word.as_ref())
-            && seen.insert(hit.as_str())
-        {
-            hits.push(hit.as_str());
+/// Reuse a query's literal terms across many independent messages.
+/// The prefix table is only a negative filter. Hits still require an exact
+/// normalized token match, in order of first occurrence in each message.
+pub struct LiteralMatcher<'a> {
+    query: &'a HashSet<String>,
+    prefixes: [u64; 64],
+}
+
+impl<'a> LiteralMatcher<'a> {
+    pub fn new(query: &'a HashSet<String>) -> Self {
+        let mut prefixes = [0; 64];
+        for term in query {
+            if let [a, b, ..] = term.as_bytes() {
+                prefixes[usize::from(a & 63)] |= 1_u64 << (b & 63);
+            }
         }
-    });
-    hits
+        Self { query, prefixes }
+    }
+
+    fn may_match(&self, word: &str) -> bool {
+        let &[a, b, ..] = word.as_bytes() else {
+            return false;
+        };
+        // English stemming preserves the first two letters. Outer separators,
+        // compounds, internal capitals and Unicode can produce other prefixes.
+        if !a.is_ascii_alphanumeric()
+            || self.prefixes[usize::from(a.to_ascii_lowercase() & 63)] & (1_u64 << (b & 63)) != 0
+        {
+            return true;
+        }
+        word.as_bytes()[1..]
+            .iter()
+            .any(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
+    }
+
+    pub fn matches(&self, text: &str) -> Vec<&'a str> {
+        let mut hits = Vec::new();
+        if self.query.is_empty() {
+            return hits;
+        }
+        let mut seen = HashSet::new();
+        visit_filtered_terms(
+            text,
+            |word| self.may_match(word),
+            |word, _| {
+                if let Some(hit) = self.query.get(word.as_ref())
+                    && seen.insert(hit.as_str())
+                {
+                    hits.push(hit.as_str());
+                }
+            },
+        );
+        hits
+    }
 }
 
 fn add_field_tokens(acc: &mut HashMap<String, (u32, f64)>, text: &str, field_boost: f64) -> u32 {
@@ -793,11 +845,19 @@ mod tests {
                 .map(|(t, _)| t.as_str())
                 .filter(|&t| seen.insert(t))
                 .collect();
-            assert_eq!(matching_query_terms(&text, &query), distinct, "{text}");
+            assert_eq!(
+                LiteralMatcher::new(&query).matches(&text),
+                distinct,
+                "{text}"
+            );
         }
         // No query hit after filtering still counts as a successful scan.
         let query = HashSet::from([String::from("the")]);
-        assert!(matching_query_terms("the harbour", &query).is_empty());
+        assert!(
+            LiteralMatcher::new(&query)
+                .matches("the harbour")
+                .is_empty()
+        );
     }
 
     #[test]
@@ -827,7 +887,7 @@ mod tests {
                     .into_iter()
                     .filter(|t| terms.contains(t))
                     .collect();
-                assert_eq!(matching_query_terms(text, &terms), expected);
+                assert_eq!(LiteralMatcher::new(&terms).matches(text), expected);
             }
         }
     }
@@ -908,5 +968,31 @@ mod tests {
         // Short 2-word mediocre hit does not over-saturate above strong dense matches.
         let short_weak = normalize_bm25_score(5.0, 4.0, 6.0);
         assert!(short_weak < 0.50, "got {short_weak}");
+    }
+
+    #[test]
+    fn matching_across_turns_is_the_literal_intersection_in_text_order() {
+        let cases: Vec<(String, Vec<(String, f64)>)> = serde_json::from_str(include_str!(
+            "../../../../tests/eval/testdata/lexical_stream.json"
+        ))
+        .unwrap();
+        // A previous turn must never supply a hit or disable stopword fallback.
+        for (query, _) in &cases {
+            let terms: HashSet<_> = extract_query_terms(query).into_iter().collect();
+            let matcher = LiteralMatcher::new(&terms);
+            for (text, _) in &cases {
+                for line in [
+                    text.clone(),
+                    format!("harbour {text}"),
+                    format!("the {text} {text}"),
+                ] {
+                    let expected: Vec<_> = extract_query_terms(&line)
+                        .into_iter()
+                        .filter(|t| terms.contains(t))
+                        .collect();
+                    assert_eq!(matcher.matches(&line), expected, "{query:?} / {line:?}");
+                }
+            }
+        }
     }
 }

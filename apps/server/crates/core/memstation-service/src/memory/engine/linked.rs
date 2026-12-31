@@ -10,7 +10,7 @@ use crate::ports::SourceContextTurn;
 use memstation_domain::{
     DomainError, DomainResult, MemoryDocument, MemoryType, SearchInput, metadata_bool,
 };
-use memstation_store::lexical::{extract_query_terms, matching_query_terms};
+use memstation_store::lexical::{LiteralMatcher, extract_query_terms};
 use std::collections::{HashMap, HashSet};
 
 mod gateway;
@@ -106,6 +106,7 @@ impl MemoryEngine {
         }
 
         let query: HashSet<_> = extract_query_terms(&input.query).into_iter().collect();
+        let matcher = LiteralMatcher::new(&query);
         let mut frequency = HashMap::new();
         let mut matches = Vec::new();
         let mut total = 0;
@@ -162,7 +163,7 @@ impl MemoryEngine {
                 }
                 for turn in statement {
                     total += 1;
-                    let direct = matching_query_terms(&turn.text, &query);
+                    let direct = matcher.matches(&turn.text);
                     for &term in &direct {
                         *frequency.entry(term).or_insert(0usize) += 1;
                     }

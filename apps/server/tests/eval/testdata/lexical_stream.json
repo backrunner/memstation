@@ -11,5 +11,15 @@
   ["AC-17", [["ac-17",1.0],["ac",0.9],["17",0.9]]],
   ["fieldMark", [["fieldmark",1.0],["field",0.9],["mark",0.9]]],
   ["running cities tried flying keys babies stalls", [["run",1.0],["citi",1.0],["tri",1.0],["fly",1.0],["key",1.0],["babi",1.0],["stall",1.0]]],
-  ["rusty testés", [["rusti",1.0],["testés",1.0]]]
+  ["rusty testés", [["rusti",1.0],["testés",1.0]]],
+  ["mark",[["mark",1.0]]],
+  ["id",[["id",1.0]]],
+  ["walk",[["walk",1.0]]],
+  ["42",[["42",1.0]]],
+  ["other-wordId",[["other-wordid",1.0],["wordid",0.9]]],
+  ["harbour fieldMark useID wave_id ac-42",[["harbour",1.0],["fieldmark",1.0],["field",0.9],["mark",0.9],["useid",1.0],["use",0.9],["id",0.9],["wave_id",1.0],["wav",0.9],["id",0.9],["ac-42",1.0],["ac",0.9],["42",0.9]]],
+  ["harbour WALKED walking Walks walk",[["harbour",1.0],["walk",1.0],["walk",1.0],["walk",1.0],["walk",1.0]]],
+  ["harbour Kelvin 云",[["harbour",1.0],["kelvin",1.0],["云",0.85]]],
+  ["kelvin",[["kelvin",1.0]]],
+  ["the",[["the",1.0]]]
 ]
