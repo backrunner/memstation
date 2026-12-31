@@ -91,8 +91,8 @@ flowchart LR
    The gateway can keep verified replies, follow-up choices and dated reports
    with their original context within the prompt budget. Consecutive messages
    with the same timestamp can share a [time label](docs/architecture/memory-processing.md#shared-time-labels)
-   and list speakers by message position. Each position keeps its own source
-   and speaker alias. The [storage checks](docs/guides/ci.md#storage-contracts)
+   and list each speaker once with their exact message positions. Each
+   message keeps its original source. The [storage checks](docs/guides/ci.md#storage-contracts)
    cover both source visibility and follow-up reads. Manager exposes the source,
    history and editing controls.
 

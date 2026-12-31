@@ -233,6 +233,39 @@ pub(super) fn segment_header(
     ClockLayout::Reservation.header(doc, number, start)
 }
 
+/// A speaker can recur at disjoint positions under one clock. List every
+/// position explicitly and order aliases by their first visible turn.
+fn write_speakers(
+    out: &mut String,
+    conversation: usize,
+    speakers: impl Iterator<Item = (i32, u32)>,
+) {
+    let mut speakers = speakers.peekable();
+    let Some((pos, person)) = speakers.next() else {
+        return;
+    };
+    if speakers.peek().is_none() {
+        let _ = write!(out, "#{pos} speaker C{conversation}-P{person} ");
+        return;
+    }
+
+    let mut positions = HashMap::<u32, Vec<i32>>::new();
+    positions.insert(person, vec![pos]);
+    for (pos, person) in speakers {
+        positions.entry(person).or_default().push(pos);
+    }
+    let mut groups: Vec<_> = positions.into_iter().collect();
+    groups.sort_unstable_by_key(|(_, turns)| turns[0]);
+    out.push_str("speakers ");
+    for (person, turns) in groups {
+        let _ = write!(out, "#{}", turns[0]);
+        for pos in &turns[1..] {
+            let _ = write!(out, ",#{pos}");
+        }
+        let _ = write!(out, "=C{conversation}-P{person} ");
+    }
+}
+
 /// Reserve exact individual timestamps throughout selection. Only the
 /// final, immutable window can share a clock across consecutive messages.
 #[derive(Clone, Copy)]
@@ -298,22 +331,9 @@ impl ClockLayout {
             }
             // This interval only includes keys actually consumed above.
             if let Some(c) = number {
-                let mut speakers = (seq..=last)
-                    .filter_map(|pos| speaker_number(doc, pos).map(|person| (pos, person)))
-                    .peekable();
-                let Some((pos, person)) = speakers.next() else {
-                    continue;
-                };
-                if speakers.peek().is_none() {
-                    let _ = write!(details, "#{pos} speaker C{c}-P{person} ");
-                } else {
-                    // Only share the field name. Missing ordinals must never
-                    // shift a later speaker to a different position.
-                    let _ = write!(details, "speakers #{pos}=C{c}-P{person} ");
-                    for (pos, person) in speakers {
-                        let _ = write!(details, "#{pos}=C{c}-P{person} ");
-                    }
-                }
+                let speakers = (seq..=last)
+                    .filter_map(|pos| speaker_number(doc, pos).map(|person| (pos, person)));
+                write_speakers(&mut details, c, speakers);
             }
         }
         if timed == 0

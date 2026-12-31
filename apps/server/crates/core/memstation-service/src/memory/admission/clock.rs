@@ -178,10 +178,50 @@ fn sparse_speakers_keep_exact_positions_and_conversation_aliases() {
     let mut text = build_injection_system_prompt(&docs);
     compact_clocks(&docs, &mut text, false);
     let label = fixture()["label"].as_str().unwrap().to_owned();
-    assert!(text.contains(&format!("{label} speakers #1=C1-P7 #3=C1-P7")));
+    assert!(text.contains(&format!("{label} speakers #1,#3=C1-P7")));
     assert!(text.contains(&format!("{label} speakers #2=C2-P7 #3=C2-P11")));
     assert!(!text.contains("#2=C1-P"));
     assert!(!text.contains("#1=C2-P"));
+}
+
+#[test]
+fn repeated_speaker_positions_are_local_to_one_time_range() {
+    use crate::memory::evidence::compact_clocks;
+
+    let f = fixture();
+    let case = &f["repeated"];
+    let mut doc = source();
+    doc.metadata
+        .insert("message_speakers".into(), case["ordinals"].clone());
+    let docs = [doc];
+    for evidence in [false, true] {
+        let original = if evidence {
+            build_evidence_system_prompt(&docs)
+        } else {
+            build_injection_system_prompt(&docs)
+        };
+        let mut text = original.clone();
+        compact_clocks(&docs, &mut text, evidence);
+        let label = case["label"].as_str().unwrap();
+        assert!(text.contains(label));
+        assert!(text.contains("#4 speaker C1-P12"));
+        assert!(text.contains(&docs[0].content));
+        let previous = text.replacen(label, case["expanded"].as_str().unwrap(), 1);
+        assert!(text.len() < previous.len());
+        assert!(estimate_evidence_tokens(&text) <= estimate_evidence_tokens(&previous));
+        let stamp = "2025-01-04 Sat 08:12:13+08:00";
+        let expanded = [12, 4, 12]
+            .iter()
+            .enumerate()
+            .map(|(i, speaker)| {
+                let n = i + 1;
+                format!("#{n}={stamp} #{n} speaker C1-P{speaker}")
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let grouped = format!("{} {label}", f["label"].as_str().unwrap());
+        assert_eq!(text.replacen(&grouped, &expanded, 1), original);
+    }
 }
 
 #[test]

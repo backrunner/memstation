@@ -235,12 +235,14 @@ Speaker labels remain attached to individual positions. A gap, invalid time,
 different UTC offset or different instant starts a new run. Equality is checked
 before formatting to seconds, including fractional seconds.
 
-When at least two positions under a shared time label have known speakers,
-the gateway writes the field name once. For example, `speakers #3=C1-P2 #5=C1-P1`
-identifies the speakers at positions 3 and 5. Position 4 has no recorded
-speaker in this example. A single known speaker keeps the individual format,
-such as `#3 speaker C1-P2`. Aliases are local to the request and keep their
-original conversation and position bindings.
+When two or more positions under the same time label have known speakers,
+the gateway lists each speaker alias once, in order of first appearance.
+For example, `speakers #3,#5=C1-P2 #4=C1-P1` assigns positions 3 and 5 to
+the same speaker and position 4 to another. The message bodies stay in
+chronological order. Only the listed positions belong to an alias. A missing
+speaker leaves a gap. A single attributed position keeps the individual
+format, such as `#3 speaker C1-P2`. Each alias belongs to one conversation
+in the current request.
 
 This step uses recorded position metadata and verifies the full original
 prefix. It leaves the selected records, references, user text, guidance and
