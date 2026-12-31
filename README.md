@@ -12,7 +12,6 @@
     <a href="apps/server/Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.100.0-DEA584" alt="Rust 1.100.0" /></a>
     <a href="apps/manager/package.json"><img src="https://img.shields.io/badge/Svelte-5-FF3E00" alt="Svelte 5" /></a>
   </p>
-  <p>English &nbsp; <a href="README.zh-CN.md">简体中文</a></p>
   <p><a href="#quick-start">Quick start</a> &nbsp; <a href="#how-memory-works">Memory lifecycle</a> &nbsp; <a href="#documentation">Documentation</a> &nbsp; <a href="CONTRIBUTING.md">Contribute</a></p>
 </div>
 

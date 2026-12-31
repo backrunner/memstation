@@ -16,9 +16,14 @@ importance judgments. LLM-derived records retain their validated model scores.
 
 | Policy | Local encoder | Generative processing |
 | --- | --- | --- |
-| `generative` | Always used for source entity indexing | Existing summary, direct-original-source analysis and Key Memory consolidation |
+| `generative` | Always used for source entity indexing | Summarization and analysis of original sources, followed by Key Memory reconciliation |
 | `lightweight` | Exact entity mentions and a routing classification | Not requested |
 | `hybrid` | Same grounded observations | Model signal, unsupported attachment input or a reproducible audit sample promotes the original conversation |
+
+For active generations, the [Key Memory worker](llm-memory.md#key-memory-reconciliation)
+currently copies qualifying validated facts into pending entries. The required
+LLM merge with existing Key Memory is still missing. Automatic promotion uses
+the union of the tool and automatic key lists in the production worker.
 
 Lightweight records are `entity` observations whose `interpretation` is
 `source_mention`. They preserve the exact source quote, code-point SourceRef and
@@ -34,7 +39,7 @@ The encoder receives only source text windows and the configured inference
 identity, not persistent user/workspace IDs, benchmark IDs, answers or labels.
 Windows have at most 512 code points with 64-code-point overlap, at most 256
 windows per request. Overflow fails explicitly after original indexing. Responses
-are limited to 1 MiB, and checkpoints to 4 MiB. Returned model revision,
+are limited to 1 MiB. Returned model revision,
 splitter, spans, confidence ranges and record counts are validated before writes.
 Overlap mentions are deduplicated by exact original source position.
 
@@ -55,16 +60,15 @@ can retry failures after correcting configuration. Explicit generation rebuilds
 also use the configured policy and immutable retained snapshots; historical data
 is not automatically deleted or rebuilt when changing policy.
 
-Validated local extraction checkpoints are persisted with first-writer-wins
-semantics. Their identity includes the exact source revision/content, generation,
-model/weight revision, splitter, schema version, threshold and audit/budget policy.
-Replay validates persisted spans again. Source checkpoints are storage internals,
-excluded from public conversation and memory metadata. Source deletion and
-generation disposal continue through existing lifecycle controls.
+The worker writes validated local mentions and generated documents without
+a separate checkpoint of the model response. Replaying a job can repeat
+extraction or generation. See [Failures and retries](llm-memory.md#failures-and-retries)
+for validation and retry behavior. Source deletion and generation disposal
+continue through existing lifecycle controls.
 
 ## Observed windows
 
-See the [upgrade and recovery guide](../contracts/independent-memory-integration.md#升级与初始化)
+See the [upgrade and recovery guide](../contracts/independent-memory-integration.md#upgrade-and-initialization)
 for the message and snapshot provenance fields and the stream progress migration.
 
 The event API preserves the Integration namespace, external thread, original
@@ -91,7 +95,7 @@ Each stream has two positions. The accepted position advances on commit.
 The indexed position is the longest consecutive prefix whose surviving
 windows are processed and whose required node revisions have been embedded.
 A failed or incomplete earlier window blocks later completions. Track the
-generation together with the positions. See the [event contract](../contracts/memory-service.md#事件来源与窗口).
+generation together with the positions. See the [event contract](../contracts/memory-service.md#events-sources-and-windows).
 
 ### Rebuilding an observed index
 

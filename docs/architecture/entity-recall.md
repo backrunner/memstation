@@ -113,11 +113,19 @@ quality-candidate replacement.
 
 Contract tests cover admission beyond the direct pool, same-name separation,
 confirmed aliases, scope/audience/generation boundaries, deletion, bounded fanout,
-query cache reuse, timeout and fail-closed authorization. The opt-in
-`TestLiveLightweightSourceIndex` also exercises a real encoder through source
-indexing, query extraction, SQL-style name matching in the in-memory repository,
-posting lookup, ranking and cache reuse. PostgreSQL has separate real-store
-contract tests.
+query cache reuse, timeout and fail-closed authorization. Run these two checks
+from the repository root to exercise source and query extraction and verify that
+lightweight indexing records mentions without invoking an LLM.
+
+```sh
+cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-extractor \
+  --test extractor_tests test_in_process_extractor_direct_and_query_skips_routing
+cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-worker \
+  --test worker_integration lightweight_processing_policy_extracts_mentions_without_invoking_llm
+```
+
+Both tests use `MockSpanExtractor`. They cannot establish the accuracy of the
+deployed encoder. PostgreSQL has separate [storage contract tests](../guides/ci.md#storage-contracts).
 
 Use `full_no_entities` to ablate the newly added channel while retaining the
 pre-existing reviewed-alias behavior and ordinary graph recall. Corpus evaluations

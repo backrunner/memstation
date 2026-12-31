@@ -1,57 +1,57 @@
-# 独立记忆服务接入契约 1.0
+# Standalone memory service integration contract 1.0
 
-本文描述当前实现的 MemStation 数据面和管理面。完整 Run 调度、context handle 和网关自动补群历史仍属于后续架构扩展，不是本契约的可调用接口。Mimic 保留自己的 AI Runtime、短期窗口、参与判断、发送状态和上下文预算，独立摄取与检索不会再次代理经过 MemStation Gateway。
+This contract covers the current MemStation data plane and administration interfaces. Full Run scheduling, context handles, and automatic group history backfill by the Gateway remain future extensions with no callable interfaces in this contract. Mimic retains its own AI runtime, short-term context window, participation decisions, delivery state, and context budget. Independent ingestion and retrieval bypass the MemStation Gateway.
 
-部署、broker、自动化检查入口和恢复步骤见 [接入说明](independent-memory-integration.md)。
+See the [integration guide](independent-memory-integration.md) for deployment, broker configuration, automated checks, and recovery.
 
-## 认证与范围
+## Authentication and scope
 
-数据面使用 MemStation Agent API Key：`Authorization: Bearer <memory service credential>`。它与 MemStation 调用外部 AI broker 的凭据不同，两者均不是模型厂商密钥。数据面不接受 admin token。
+Authenticate data plane requests with a MemStation Agent API key in `Authorization: Bearer <memory service credential>`. MemStation uses a separate credential to call the external AI broker. Neither credential is a model provider key. The data plane rejects admin tokens.
 
-| 字段 | 实际语义 |
+| Field | Semantics |
 | --- | --- |
-| `X-MemStation-Workspace` | 已授权 Workspace ID；省略时使用凭据或 Agent 默认值。不能通过 body 指定 owner |
-| `X-MemStation-Audience` | 可选 JSON：`{"kind":"workspace"}` 或 `{"kind":"direct","actor_ids":["actor-id"]}`。由宿主核心填写，不交给 LLM |
-| `Idempotency-Key` | events batch、创建窗口、forget、retract、export 的稳定请求标识 |
-| `partition_id` | 已绑定空间内的分区选择；空串为 Workspace 受众。私有分区同时要求被授权 Agent 和完整输出受众均匹配 |
-| `expected_revision` | finalize、候选审核、发布撤回和管理修正的 CAS；不是任意覆盖开关 |
+| `X-MemStation-Workspace` | Authorized Workspace ID. If omitted, the service uses the credential or Agent default. The body cannot specify the owner. |
+| `X-MemStation-Audience` | Optional JSON such as `{"kind":"workspace"}` or `{"kind":"direct","actor_ids":["actor-id"]}`. The host core supplies this field. Never delegate it to the LLM. |
+| `Idempotency-Key` | Stable request identifier for event batches, window creation, forget, retract, and export. |
+| `partition_id` | Selects a partition in the bound Workspace. An empty string selects the Workspace audience. A private partition requires both an authorized Agent and an exact match for the entire output audience. |
+| `expected_revision` | Compare-and-swap (CAS) precondition for finalization, candidate review, publication retraction, and administrative corrections. It cannot force an overwrite. |
 
-HTTP Header 同名多值和非法受众 JSON 均拒绝。gRPC 使用小写同名 metadata；授权先于读取，消息中的昵称、role、metadata 和任意 workspace/actor 文本不授予权限。候选在 top-k 之前按空间、分区和查询条件过滤；精排后重读来源/记录与当前授权。Admin 私有读取需要显式 partition，记录审计。
+The service rejects multiple values for the same HTTP header and invalid audience JSON. gRPC uses the same metadata names in lowercase. Authorization precedes reads. Nicknames, roles, metadata, and Workspace or Actor text in messages confer no permissions. The service filters candidates by Workspace, partition, and query conditions before selecting the top k. After reranking it rereads the sources and records and rechecks current permissions. Administrative reads of private data require an explicit partition and are audited.
 
-成员 Actor 与 Agent 权限分别建模。外部身份由管理员绑定的 Integration 命名空间映射，显示名不参与授权。客户端不能凭相同人名跨空间查询。`GET /api/v1/capabilities` 只列出当前范围。
+Actor membership and Agent permissions are modeled separately. External identities map through the Integration namespace bound by an administrator. Display names carry no authority. Matching names cannot authorize queries across workspaces. `GET /api/v1/capabilities` lists only the current scope.
 
-只授予 `memory.read` 时，Agent 可以检索派生记录和来源版本标识。要读取原文片段或引用正文，还须授予 `sources.read`。显式请求片段而缺少原文权限时返回 403，单独查询不可见的记录返回 404。网关注入、工具检索和详情使用相同边界。已批准的派生记录本身仍可能包含原文中的信息，需按内容敏感性授予读取权限。
+With `memory.read` alone, an Agent can retrieve derived records and source version identifiers. Reading original excerpts or quoted text also requires `sources.read`. An explicit excerpt request without that permission returns 403. A lookup of an individual record outside the caller's visibility returns 404. Gateway injection, tool retrieval, and detail views enforce the same rules. Approved derived records can still contain information from the originals. Grant read access according to the sensitivity of the content.
 
-## 数据面接口
+## Data plane endpoints
 
-| HTTP | 权限 | 返回与语义 |
+| HTTP | Permission | Response and behavior |
 | --- | --- | --- |
-| `GET /api/v1/capabilities` | 有效业务凭据 | 版本、有效能力、当前 access、runtime、限制；`ready` 或 `memory-disabled` |
-| `POST /api/v1/events/batch` | `events.write` + Integration grant | 202 receipt；源事件、消息投影和 outbox 同事务，不调用文本模型 |
-| `POST /api/v1/conversations` | `events.write` | 201 窗口；body 为 workspace/integration/external_space/thread/partition |
-| `GET /api/v1/conversations/{id}` | `events.write` | 窗口 ID、stream、revision 和状态 |
-| `POST /api/v1/conversations/{id}/finalize` | `events.write` | `{"expected_revision":n}`；202，重复版本封存幂等 |
-| `GET /api/v1/ingestions/{id}` | `events.write` + 当前集成授权 | 返回同用户、工作区和分区下的连续水位、generation、阶段与失败状态 |
-| `POST /api/v1/memory/search` | `memory.read` | query、subject_actor_ids、date_from/date_to、top_n 等已有过滤；返回 records 和 trace |
-| `GET /api/v1/memory/records/{node_id}` | `memory.read` | 节点对应业务记录及 generation/revision；隐藏的 ID 返回 404 |
-| `GET /api/v1/sources/{message_id}` | `sources.read` | 当前有效 revision 的正文、主体和引用；失效正文不可读取 |
-| `POST /api/v1/memory/candidates` | `candidates.write` | 工具候选，不直接写事实；明确 kind/content/subject_actor_ids/source_refs |
-| `GET /api/v1/memory/candidates[/{id}]` | `candidates.write` | 候选及处理结果；列表 `after` 为上一页最后 ID，最多 100 条 |
-| `POST /api/v1/sources/retract` | `sources.retract` | `{"source_refs":[...]}`，返回可追踪删除 operation |
-| `POST /api/v1/memory/forget` | `memory.forget` | source_refs/node_ids/actor_id/workspace + partition_id；先阻断读取，再异步清理 |
-| `POST /api/v1/exports` | `memory.export` | 当前选定分区导出 operation；结果保留 24 小时，下载再次复核来源 |
-| `GET /api/v1/operations/{id}` | 对应删除/撤回/导出权限 | read_blocked、online_cleaned、journal_persisted、backup_status、失败、到期时间及结果 |
-| `GET /api/v1/usage` | `usage.read` | 按已授权的工作区和分区读取 direct / broker / 本地抽取调用。支持阶段、策略、模型、状态及时间筛选。`after` 为上一页最后 ID，最多 100 条 |
-| `GET /api/v1/usage/summary` | `usage.read` | 按服务开始调用的时间聚合整个区间的次数、时长、输入、输出与缓存明细。费用以调用记录的上游回报为准，缺失价格不视为零。见 [处理与用量](../architecture/memory-processing.md) |
-| `POST /api/v1/usage/{id}/reconcile` | `usage.read` | 对账本工作区和当前分区内的 broker unknown 调用。结果未知不宣称零费用 |
+| `GET /api/v1/capabilities` | Valid application credential | Returns the version, effective capabilities, current access, runtime, limits, and status (`ready` or `memory-disabled`). |
+| `POST /api/v1/events/batch` | `events.write` + Integration grant | Returns a 202 receipt. The source event, message projection, and outbox entry commit in one transaction without a text model call. |
+| `POST /api/v1/conversations` | `events.write` | Returns 201 with the window. The body specifies Workspace, Integration, external space, thread, and partition. |
+| `GET /api/v1/conversations/{id}` | `events.write` | Returns the window ID, stream, revision, and status. |
+| `POST /api/v1/conversations/{id}/finalize` | `events.write` | Send `{"expected_revision":n}`. Returns 202. Repeated finalization of the same revision is idempotent. |
+| `GET /api/v1/ingestions/{id}` | `events.write` + current Integration grant | Returns contiguous watermarks, generation, stage, and failure status for the same user, Workspace, and partition. |
+| `POST /api/v1/memory/search` | `memory.read` | Accepts `query`, `subject_actor_ids`, `date_from`, `date_to`, `top_n`, and other supported filters. Returns `records` and `trace`. |
+| `GET /api/v1/memory/records/{node_id}` | `memory.read` | Returns the application record for the node, its generation, and its revision. Hidden IDs return 404. |
+| `GET /api/v1/sources/{message_id}` | `sources.read` | Returns the content, subjects, and references for the current valid revision. Invalidated content is inaccessible. |
+| `POST /api/v1/memory/candidates` | `candidates.write` | Proposes a tool candidate without writing a fact directly. Specify `kind`, `content`, `subject_actor_ids`, and `source_refs`. |
+| `GET /api/v1/memory/candidates[/{id}]` | `candidates.write` | Returns candidates and processing outcomes. For lists, set `after` to the last ID on the previous page. Maximum 100 entries per page. |
+| `POST /api/v1/sources/retract` | `sources.retract` | Send `{"source_refs":[...]}`. Returns a trackable deletion operation. |
+| `POST /api/v1/memory/forget` | `memory.forget` | Specify `source_refs`, `node_ids`, `actor_id`, or `workspace` with `partition_id`. Blocks reads before asynchronous cleanup. |
+| `POST /api/v1/exports` | `memory.export` | Returns an export operation for the selected partition. Results expire after 24 hours. Downloading rechecks the sources. |
+| `GET /api/v1/operations/{id}` | Corresponding deletion, retraction, or export permission | Returns `read_blocked`, `online_cleaned`, `journal_persisted`, `backup_status`, failure details, expiration time, and the result. |
+| `GET /api/v1/usage` | `usage.read` | Lists direct, broker, and local extraction calls in the authorized Workspace and partition. Filter by stage, policy, model, status, or time. Set `after` to the last ID on the previous page. Maximum 100 entries per page. |
+| `GET /api/v1/usage/summary` | `usage.read` | Aggregates counts, duration, input, output, and cache details over the entire interval by call start time at the service. Costs come from upstream reports on call records. Missing prices remain unknown. See [memory processing and usage](../architecture/memory-processing.md). |
+| `POST /api/v1/usage/{id}/reconcile` | `usage.read` | Reconciles broker calls in the `unknown` state for this Workspace and the current partition. An unknown outcome cannot establish zero cost. |
 
-`workspace:true` 的 forget 指整个选定 partition，不隐式擦除不可见私有分区。删除所有分区需要逐分区显式管理操作。导出权限不自动包含原文读取：缺少 `sources.read` 时剔除原文 segment、证据正文和源 metadata，保留派生内容与 sourceRefs。普通 recall/inspect 同样遵守这个边界。
+A forget request with `workspace:true` covers the entire selected partition. Hidden private partitions remain untouched. Deleting every partition requires an explicit administrative action for each one. Export permission alone grants no access to original text. Without `sources.read`, exports omit original segments, evidence text, and source metadata while retaining derived content and `sourceRefs`. Ordinary recall and inspection follow the same boundary.
 
-能力键包括 `server_isolation`、`multi_workspace`、`private_audience`、`memory_search`、`independent_ingestion`、`actor_attribution`、`external_actor_mentions`、`batch_idempotency`、`source_retraction`、`forget`、`source_read`、`processing_watermarks`、`candidates`、`candidate_review`、`memory_inspect`、`recall_explanation`、`usage`、`broker`、`export`、`publishing`。隔离粒度为服务端 owner + Workspace + partition；发布和批准只对有管理权限的入口声明。存储或删除恢复不可用时全部关闭。直连模式不虚报 broker 用量能力。
+Capability keys include `server_isolation`, `multi_workspace`, `private_audience`, `memory_search`, `independent_ingestion`, `actor_attribution`, `external_actor_mentions`, `batch_idempotency`, `source_retraction`, `forget`, `source_read`, `processing_watermarks`, `candidates`, `candidate_review`, `memory_inspect`, `recall_explanation`, `usage`, `broker`, `export`, and `publishing`. The server isolates data by owner, Workspace, and partition. Only interfaces with administrative privileges advertise publishing and approval. All capabilities are disabled if storage or deletion recovery is unavailable. Direct mode never advertises broker usage support.
 
-## 事件、来源与窗口
+## Events, sources, and windows
 
-管理员先配置 Integration、外部空间绑定、观察 Agent 和允许的事件类型。每批事件显式指定已授权的工作区、集成和外部空间，同一批次共用来源流。当前外部观察入口只接受工作区受众，非空 `partition_id` 会被拒绝。获取窗口、封存窗口和读取回执都复核集成授权。同工作区的其他 Agent 不能仅凭窗口或回执 ID 读取处理状态。
+An administrator first configures the Integration, external space binding, observing Agent, and allowed event types. Each batch must specify the authorized Workspace, Integration, and external space. All events in the batch share a source stream. External observation currently accepts only a Workspace audience and rejects a nonempty `partition_id`. Fetching or finalizing a window and reading a receipt all recheck the Integration grant. Other Agents in the same Workspace cannot read processing status with only a window or receipt ID.
 
 ```json
 {
@@ -64,26 +64,26 @@ HTTP Header 同名多值和非法受众 JSON 均拒绝。gRPC 使用小写同名
     "type": "message.created",
     "source_message_id": "platform-message-501",
     "source_revision": 1,
-    "speaker": {"kind":"human","external_id":"member-42","display_name":"小林"},
+    "speaker": {"kind":"human","external_id":"member-42","display_name":"Lin"},
     "occurred_at": "2026-10-25T10:00:00Z",
-    "parts": [{"type":"text","text":"我最近开始学习摄影"}]
+    "parts": [{"type":"text","text":"I recently started learning photography."}]
   }]
 }
 ```
 
-`parts.type` 支持 `text`、`quote`、`mention` 和 `media`。引用和提及保留类型标记，提供的引用文字属于本条观察的输入。结构校验并不构成被引用人身份或引文真实性的证明。`reply_to` 和引用来源使用 SourceRef。带媒体的观察还要通过相应的类型和工作区检查。原文回放只在显式声明的文字或图片描述范围内计分。
+`parts.type` accepts `text`, `quote`, `mention`, and `media`. Quotes and mentions retain their type markers. Supplied quotation text forms part of the input for this observation. Structural validation proves neither the quoted person's identity nor the authenticity of the quotation. Both `reply_to` and quotation sources use SourceRef. Observations with media also require the corresponding type and Workspace checks. Original-source replay scores only the explicitly declared text or image descriptions.
 
-`/memory/records/{id}` 的 Node ID 是不透明字符串，客户端按单个路径段 URL 编码；服务端恰好解码一次，不以冒号、百分号或其他字符推断 ID 结构。访问仍按 Workspace/partition 授权。
+A node ID in `/memory/records/{id}` is an opaque string. URL-encode it as one path segment. The server decodes it exactly once and never infers structure from colons, percent signs, or other characters. Workspace and partition authorization still applies.
 
-SourceRef 是 `workspace_id/message_id/revision/part_index/span`。span 为单个内容块内 Unicode code point 的 `[start,end)`，不是 UTF-8 字节或 JavaScript UTF-16 索引。模型抽取使用有效原文片段，并验证 subject_actor_ids；原话、引用和 model_inference/human_attestation 通过 support_kind 区分。
+SourceRef consists of `workspace_id/message_id/revision/part_index/span`. A `span` is a half-open range `[start,end)` of Unicode code points within a single content block. UTF-8 byte offsets and JavaScript UTF-16 indices are invalid here. Model extraction uses valid original excerpts and validates `subject_actor_ids`. The `support_kind` field distinguishes direct statements, quotations, `model_inference`, and `human_attestation`.
 
-以集成和来源消息 ID 识别外部消息。使用稳定的 `Idempotency-Key` 重发同一批次可取回原回执。同键不同内容返回 409，整批拒绝。每批 1 至 100 个事件，每个事件至多 64 个内容块。单块文字最多 64 KiB，批次文字及媒体描述总计最多 1 MiB，HTTP 请求体最多 2 MiB。来源版本单调递增，先收到删除也会留下墓碑。
+The Integration and source message ID identify each external message. Resending the same batch with a stable `Idempotency-Key` returns the original receipt. Reusing the key with different content rejects the entire batch with 409. Each batch contains 1 to 100 events with up to 64 content blocks per event. Each text block is limited to 64 KiB. Text and media descriptions together are limited to 1 MiB per batch. The HTTP body limit is 2 MiB. Source revisions increase monotonically. A deletion that arrives first still creates a tombstone.
 
-`message.edited` 提供新的完整投影和 event_id。`message.deleted` 不带正文，事务直接失效源与派生记录；不依赖语义模型可用性。bot speaker 必须携带 `delivery_status:"confirmed"` 和 `delivery_receipt`；草稿、unknown 发送和内部计划不能作为 utterance。工具/人工观察通过 candidate 提议，不伪造群消息。
+Supply a new complete projection and `event_id` for `message.edited`. A `message.deleted` event carries no content. The transaction invalidates the source and derived records directly, independently of semantic model availability. Bot speakers require both `delivery_status:"confirmed"` and `delivery_receipt`. Drafts, sends with `unknown` status, and internal plans cannot count as utterances. Submit tool or human observations as candidates. Never fabricate group messages.
 
-同一事件换批次键重投时，重复项沿用首次分配的消息 ID 和序号，不推进水位。同一消息的同一版本不能使用不同事件 ID 重写。已删除消息不再接受正文覆盖。文档写入会复核显式来源的空间、分区、版本和内容块，来源失效后拒绝旧任务重新写入。索引水位不得超过已接收水位。
+If an event is resubmitted under a new batch key, duplicates retain the original message ID and sequence number without advancing the watermark. A different event ID cannot rewrite the same revision of the same message. Deleted messages reject replacement content. Document writes recheck the Workspace, partition, revision, and content block of explicit sources. Stale jobs cannot write records again after source invalidation. The indexed watermark must never exceed the accepted watermark.
 
-窗口空闲 5 分钟、达到 100 条消息或触发 `MEMSTATION_INGESTION_WINDOW_BUDGET` 时封存。预算按序列化后的 UTF-8 字节计算。也可以先获取窗口的当前版本，再用 `expected_revision` 显式封存。封存和 outbox 写入在同一事务中完成。编辑或撤回会隔离旧窗口，将仍有效的消息交给修复窗口。
+A window is finalized after five minutes of inactivity, at 100 messages, or when it reaches `MEMSTATION_INGESTION_WINDOW_BUDGET`. The budget counts serialized UTF-8 bytes. You can also fetch the current window revision and finalize explicitly with `expected_revision`. Finalization and the outbox write share one transaction. Edits and retractions isolate the old window and move messages that are still valid to a repair window.
 
 ```json
 {
@@ -94,43 +94,43 @@ SourceRef 是 `workspace_id/message_id/revision/part_index/span`。span 为单�
 }
 ```
 
-HTTP 202 表示事件已接收。按同一 `stream_id`、分区和 `generation_id` 检查 `status=complete`、`stage=indexed` 及 `indexed_sequence >= accepted_sequence`，再发起依赖这些记忆的检索。水位按连续前缀推进。后续窗口先完成时，早期失败仍会阻塞进度。检查 `retry_count`、`next_retry_at`、`failure_code` 和 `dead_letter` 定位失败。原文权限允许即时查询有效消息。
+HTTP 202 confirms acceptance. Before searching for memories that depend on those events, verify `status=complete`, `stage=indexed`, and `indexed_sequence >= accepted_sequence` for the same `stream_id`, partition, and `generation_id`. Watermarks advance only through a contiguous prefix of completed work. Earlier failures block progress even if later windows finish first. Inspect `retry_count`, `next_retry_at`, `failure_code`, and `dead_letter` to diagnose failures. Callers with permission to read originals can query valid messages immediately.
 
-切换到重建的索引前，服务复核所有仍有效的已封存观察窗口及其向量版本。切换后重新读取回执，使用新的代号。片段只绑定实际覆盖的消息范围。节点 ID、窗口 ID 和来源消息 ID 各有独立语义，不能从一类 ID 拼接另一类 ID。
+Before switching to a rebuilt index, the service rechecks all finalized observation windows that remain valid and their vector versions. After the switch, read the receipt again and use the new generation ID. Each fragment binds only to the range of messages it covers. Node IDs, window IDs, and source message IDs have separate meanings. Never construct one type of ID from another.
 
-## 记忆、检索与生命周期
+## Memory, retrieval, and lifecycle
 
-统一记录返回 `workspace_id/subject_actor_ids/kind/content/source_refs/visibility/valid_from/valid_to/revision/status`，保留原有 `type`、`node_id`、`generation_id`。kind 优先使用明确的候选业务类型，旧记录保留原有业务 type；不重新推断历史人的归属。visibility 为 workspace/private，具体受众政策通过管理接口读取。现有 summary/fact/impression/key_memory 和扩展条目继续使用同一 MemoryNode、版本替代链与向量引擎。
+The unified record includes `workspace_id/subject_actor_ids/kind/content/source_refs/visibility/valid_from/valid_to/revision/status` and retains `type`, `node_id`, and `generation_id`. The `kind` field gives precedence to the candidate's explicit business type. Existing records preserve their original `type`. Historical attribution to people is never inferred again. The `visibility` field is `workspace` or `private`. Read the specific audience policy through the administration API. Existing `summary`, `fact`, `impression`, and `key_memory` entries and extended record types share the same MemoryNode representation, revision history, supersession chain, and vector engine.
 
-检索支持 query_id、明确 query、subject_actor_ids 和时间过滤。trace 包含 query_id/provider_request_id/provider_calls/latency_ms/returned_count/eligible_count/watermarks/watermarks_partial/degraded/failure_code/score_definition。provider 分数保留其原始语义；相似度和精排分数不是事实可信度。injected_count、usedRefs 和回答效果由 Mimic 记录。失败允许宿主使用自己的短窗；不能扩大 scope 搜索。
+Retrieval accepts `query_id`, an explicit `query`, `subject_actor_ids`, and time filters. The trace includes `query_id/provider_request_id/provider_calls/latency_ms/returned_count/eligible_count/watermarks/watermarks_partial/degraded/failure_code/score_definition`. Provider scores retain their original meanings. Similarity and reranking scores do not measure factual confidence. Mimic records `injected_count`, `usedRefs`, and answer quality. On failure, the host may use its own short context window. It must never broaden the search scope.
 
-candidate 的 kind 为 fact/preference/event/relationship/group_habit/summary/inference。待确认 inference 需要管理员给 confirmed_kind 才能批准进入正式记录。批准/拒绝使用 expected_revision；修正候选同时携带 target_node_id/target_revision。相互冲突的 CAS 不覆盖用户草稿。
+Candidate `kind` values are `fact`, `preference`, `event`, `relationship`, `group_habit`, `summary`, and `inference`. An administrator must supply `confirmed_kind` before approving a pending inference as a formal record. Approval and rejection require `expected_revision`. Correction candidates also include `target_node_id` and `target_revision`. Conflicting CAS operations preserve the user's draft.
 
-候选必须处于 `pending` 且版本与审核请求一致。批准会在同一事务内写入文档、索引和审核结果。对已决定的候选再次审核会返回冲突。单次导出限定当前空间和分区，超过 1,000 条文档或 500 条 Key Memory 时明确失败。涉及来源、Actor 或工作区的异步清理在 Worker 完成前保留 `pending`，投递失败记作 `failed`。
+A candidate must be `pending` and its revision must match the review request. Approval writes the document, index, and review result in one transaction. A second review of a decided candidate returns a conflict. Each export covers the current Workspace and partition and fails explicitly above 1,000 documents or 500 Key Memory entries. Asynchronous cleanup involving a source, Actor, or Workspace stays `pending` until the worker finishes. Dispatch failures are recorded as `failed`.
 
-发布由管理员明确批准目标副本。目标不继承源原文/Actor 档案/图访问权；没有显式 actor_mapping 时主体为目标 Workspace。来源变化暂停副本，使用 replaces_publication_id 和 expected_publication_revision 重新批准。发布副本不能再次发布；撤回副本也有独立删除 operation 和恢复清单。
+Publishing requires explicit administrator approval of the destination copy. The destination inherits no access to the original source text, Actor profiles, or graph. Without an explicit `actor_mapping`, the destination Workspace is the subject. Source changes suspend the copy. Use `replaces_publication_id` and `expected_publication_revision` to approve it again. A published copy cannot be republished. Retracting a copy has its own deletion operation and recovery journal.
 
-forget/retract 首先阻断源、派生节点、发布副本和相关导出；后台清理向量、关系、别名、快照、附件和缓存。多来源记录先整体隔离，剩余来源重新抽取后才恢复。Actor 删除清除该范围贡献及不用的展示名/外部身份，保留其他空间或分区仍使用的身份。迟到 worker、索引重建和恢复都检查权威失效状态。
+Forget and retract operations first block access to sources, derived nodes, published copies, and related exports. Background jobs clean up vectors, relations, aliases, snapshots, attachments, and caches. Records with multiple sources are isolated in full until the remaining sources have been processed again. Deleting an Actor removes contributions within that scope and any unused display names or external identities. Identities still used in other workspaces or partitions remain intact. Late workers, index rebuilds, and recovery all check the authoritative invalidation state.
 
-## 管理与 transport
+## Administration and transport
 
-`GET /api/admin/config` 的只读字段 `semantic_episodes_enabled` 表示当前服务加载的语义事件策略。外部评测会将该字段与声明的策略核对。
+The read-only `semantic_episodes_enabled` field in `GET /api/admin/config` indicates the semantic episode policy loaded by the running service. External evaluations check this field against the declared policy.
 
-HTTP 管理根为 `/api/admin/workspaces/{workspace}/lifecycle`：records/sources/ingestions/candidates/review、publications/retract、forget、exports、operations、usage/reconcile、overview、jobs/{id}/replay、capabilities、generations/rebuild/activate/discard。Integration、partition 和 Agent/grant 在 `/api/admin/workspaces/{workspace}` 下。全部复用业务 service，管理登录采用服务端 session。
+The HTTP administration root is `/api/admin/workspaces/{workspace_id}/lifecycle`. It covers records, sources, ingestion receipts, candidate review, publishing and retraction, forget requests, exports, operations, usage reconciliation, the overview, job replay (`jobs/{id}/replay`), and capabilities. It also supports rebuilding, activating, and discarding index generations. Routes for Integrations, partitions, Agents, and grants live under `/api/admin/workspaces/{workspace_id}`. All routes share the application service layer. Administrative login uses a server-side session.
 
-管理 overview 使用独立集合位置编码的 `after`，返回 `next_cursor`，不会用某一列表的 ID 跳过另一列表。候选、发布和用量使用 `after=最后ID`。配置目录返回本空间的 Integration/partition 绑定，不列出他人空间。Manager 包含分区选择、接入配置、Actor/来源、水位/失败重放、候选/CAS、发布预览/撤回、删除/导出与 broker/generation。
+The administrative overview encodes each collection's position independently in `after` and returns `next_cursor`. An ID in one list cannot skip entries in another. Candidates, publications, and usage use `after=<last ID>`. The configuration directory returns only the current Workspace's Integration and partition bindings. Manager supports partition selection, integration setup, Actors and sources, watermarks and failed job replay, candidate review with CAS, publication preview and retraction, deletion and export, brokers, and index generations.
 
-gRPC 使用增量 `MemoryDataService` 与 `WorkspaceAdminService`；已有 `MemoryService.Search` 复用检索链。消息、receipt、revision、水位均用正式 protobuf 字段；SearchResponse 的 `recall_trace` 保留精确 int64，旧 `trace` Struct 仅作兼容展示，客户端不要从浮点 Struct 读取水位。管理 schema 为 `apps/server/schemas/graphql/memory_admin.graphqls`，Query/Mutation 复用相同服务；GraphQL Long 承载 revision/sequence。
+gRPC adds `MemoryDataService` and `WorkspaceAdminService`. The existing `MemoryService.Search` uses the shared retrieval pipeline. Messages, receipts, revisions, and watermarks have dedicated protobuf fields. The `recall_trace` field in `SearchResponse` preserves exact `int64` values. The older `trace` Struct exists only for compatibility displays. Never read watermarks from its floating-point fields. The administration schema is `apps/server/schemas/graphql/memory_admin.graphqls`. Query and Mutation use the same services. GraphQL `Long` carries revision and sequence values.
 
-| HTTP | gRPC | 稳定含义 |
+| HTTP | gRPC | Stable meaning |
 | --- | --- | --- |
-| 400 | InvalidArgument | 无效事件/字段/候选 |
-| 401 | Unauthenticated | 无效业务凭据 |
-| 403 | PermissionDenied | 无权限或不可用受众 |
-| 404 | NotFound | 不存在或当前不可见 |
+| 400 | InvalidArgument | Invalid event, field, or candidate |
+| 401 | Unauthenticated | Invalid application credential |
+| 403 | PermissionDenied | Missing permission or unavailable audience |
+| 404 | NotFound | Missing or invisible in the current scope |
 | 409 | AlreadyExists | idempotency_conflict |
 | 409 | Aborted | revision_conflict |
-| 429 | ResourceExhausted | 限流 |
+| 429 | ResourceExhausted | Rate limit exceeded |
 | 503 | Unavailable | memory_unavailable / memory_recovery_pending |
 
-GraphQL 使用对应 `extensions.code`，不以空列表掩盖权限或处理错误。旧 Personal Gateway 协议继续兼容；旧数据只归原 Personal 空间，不猜测群、Actor 或私有受众。新的来源读取与独立摄取必须显式授权。
+GraphQL reports the corresponding `extensions.code` and never masks authorization or processing errors with empty lists. The existing Personal Gateway protocol remains supported. Historical data belongs only to its original Personal Workspace. The service never guesses group, Actor, or private audience assignments. New source reads and independent ingestion require explicit authorization.

@@ -172,7 +172,7 @@ CI policy
 - GitHub CI does not run retrieval/ranking benchmark jobs and does not use Recall, nDCG, or benchmark latency as redlines.
 - Benchmark scripts still write artifacts for local, manual, or dedicated eval environments.
 - Hard benchmark enforcement is explicit opt-in via `MEMSTATION_ENFORCE_BENCHMARKS=true`; benchmark latency thresholds also require `MEMSTATION_PERF_P95_MS`.
-- Full repo-native and performance benchmark tests are opt-in and skipped during ordinary `cargo test --workspace`; opt into diagnostic execution with `MEMSTATION_RUN_BENCHMARKS=true` or via `memstation eval run`. Parser, metric, isolation, and runner contract tests remain blocking correctness tests.
+- Run retrieval and performance diagnostics from the repository root with `pnpm test:eval` and `pnpm test:perf`, or invoke `memstation eval run` directly. The parser, metric, isolation, and runner contract tests remain mandatory in `cargo test --workspace`. The runner tests include a deterministic check of the repository gold set with three performance iterations.
 
 Validation scope
 - Source replay, rebuild equivalence and activation/injection safety should be
@@ -193,22 +193,29 @@ Manual LOCOMO retrieval run (run from `apps/server`):
 
 ```sh
 cargo run --release -p memstation-cli --bin memstation -- eval run \
-  --suite locomo \
+  --format locomo \
   --dataset /absolute/private/locomo.json \
   --embedding-mode provider \
   --out /absolute/private/locomo-diagnosis
 ```
 
 Supply `EMBEDDING_MODEL`, `EMBEDDING_BASE_URL`, and `EMBEDDING_API_KEY` through
-the environment. `-sample-id` optionally selects a predefined development pilot.
-The runner compares raw queries, one fixed query instruction, and instruction plus
-marked captions using real provider vectors and the production MemoryEngine.
-It exports 40 candidates per query but computes headline case metrics on the
-first 10; `candidate_recall_at_40` is a separate diagnostic. `diagnosis.json` also
-contains category aggregates and coverage. Cached vectors are keyed by endpoint,
-model, declared revision and exact input, and must never be used for latency claims.
-Keep output/cache directories private and ignored by Git. These are diagnosis
-results on observed data, not blind holdout or answer-quality measurements.
+the environment. This command sends text to the configured embedding provider.
+By default it compares `full`, `full_no_relations`, `semantic_only`, and
+`semantic_importance` through `MemoryEngine`. Each LOCOMO case requests ten
+results, taking precedence over the fallback `--top-n` value.
+
+The default run skips category 5 and excludes image captions. To include
+category 5, pass `--locomo-skip-category-five false`. To evaluate marked
+machine-generated image captions, repeat the command with `--locomo-include-captions`
+and a fresh output directory. Report caption and text-only results separately.
+
+Inspect `coverage` in `summary.json` for the source, eligible, and scored question
+counts. The retrieval scorer needs at least one resolvable evidence reference.
+It counts questions with no evidence or only unresolved references separately
+and flags partially resolved cases. Keep outputs private and ignored by Git.
+These diagnostics measure retrieval on observed data. They cannot establish
+answer quality or generalization to a sealed holdout.
 
 
 ## Observed-history replay

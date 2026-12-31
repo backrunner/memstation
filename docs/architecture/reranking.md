@@ -202,9 +202,10 @@ can increase retrieval work without adding another retrieval request.
 
 For quantitative queries, the inverted index can also seek common English
 spellings, symbols and Chinese names for the same unit of distance, mass,
-volume or time. For example, a question in kilometers can find a recorded
-distance in km or 公里. A unit contributes at most half a query term's
-weight across its alternative spellings. The whole query adds at most
+volume or time. For example, a question in kilometers can find a distance
+recorded as km or with the Chinese word for kilometers. A unit contributes
+at most half a query term's weight across its alternative spellings.
+The whole query adds at most
 12 terms. Alternatives with no visible posting do not affect normalization.
 The in-memory and PostgreSQL indexes use the same vocabulary, weights and scope.
 

@@ -1,14 +1,14 @@
-# Manager 共享 UI 组件
+# Shared Manager UI components
 
-Manager 的筛选、记录元数据、身份详情、任务表单、聊天工具和调试信息统一使用 `apps/manager/src/lib/components/ui/CollapsibleSection.svelte`。不要在页面重新写原生 `details/summary` 或局部展开按钮样式。
+Use `apps/manager/src/lib/components/ui/CollapsibleSection.svelte` for filters, record metadata, identity details, task forms, chat tools, and debugging information. Avoid native `details/summary` elements and page-specific styles for toggle buttons.
 
-## 信息层级
+## Information hierarchy
 
-避免不必要的次级标签与说明，让布局本身表达结构和操作关系（Avoid unnecessary secondary labels and descriptions. Let the layout do the explaining）。页面、分区和折叠标题已经说明内容时，不再追加复述性介绍；通过分组、对齐、间距和就地操作建立层级。
+Use grouping, alignment, spacing, and inline actions to show how content and controls relate. Omit secondary labels and descriptions that repeat a page, section, or disclosure heading.
 
-字段标签、可访问名称、权限范围、历史事实语义、费用缺失和破坏性操作后果仍须明确。只有能帮助用户作出当前决定的说明才常驻显示；运行细节和原始数据按需展开。空状态给出缺少的内容及必要的下一步，避免重复标题或描述显而易见的操作。
+Keep field labels, accessible names, permission scopes, the meaning of historical facts, missing cost data, and the consequences of destructive actions explicit. Keep guidance visible only when it helps the user make the current decision. Show operational details and raw data on demand. Empty states should identify what is missing and any necessary next step without repeating headings or explaining obvious actions.
 
-## 用法
+## Usage
 
 ```svelte
 <CollapsibleSection title="Record details">
@@ -17,56 +17,56 @@ Manager 的筛选、记录元数据、身份详情、任务表单、聊天工具
 
 <CollapsibleSection title="Filters" count={activeCount || undefined} variant="toolbar">
   {#snippet icon()}<SlidersHorizontal size={16} />{/snippet}
-  <!-- 普通表单控件；收起后值仍参与原生表单提交 -->
+  <!-- Standard form controls still submit their values in native forms when collapsed. -->
 </CollapsibleSection>
 ```
 
-| 属性 | 用途 |
+| Prop | Purpose |
 | --- | --- |
-| `title` | 必填标题，同时作为按钮的可访问名称 |
-| `count` | 可选计数，统一排版为 `Title (2)`；不要在 title 中手工拼计数 |
-| `description` | 可选说明，关联到按钮的可访问描述 |
-| `icon` | 可选语义图标 snippet，图标不会重复读屏 |
-| `open` | 默认收起，可 `bind:open`；操作中的组件可绑定 `disabled` |
-| `variant` | `plain`：分隔线详情区；`panel`：独立面板；`toolbar`：紧凑筛选按钮 |
-| `contentClass` / `class` | 业务布局扩展，不覆盖共享的展开、焦点或尺寸规则 |
-| `header` | 把提供的 trigger snippet 放入组合工具栏；只渲染一次 |
+| `title` | Required heading that also provides the button's accessible name. |
+| `count` | Optional count displayed as `Title (2)`. Keep the count out of `title`. |
+| `description` | Optional text linked to the button as its accessible description. |
+| `icon` | Optional snippet for a meaningful icon. Screen readers skip the icon to avoid repeating the label. |
+| `open` | Collapsed by default. Supports `bind:open`. Bind `disabled` while an operation is in progress. |
+| `variant` | `plain` displays details with a divider, `panel` creates a standalone panel, and `toolbar` provides a compact filter button. |
+| `contentClass` / `class` | Extend the layout without overriding shared rules for expansion, focus, or sizing. |
+| `header` | Place the supplied trigger snippet in a combined toolbar. Render it exactly once. |
 
-`FilterToolbar` 已复用该组件。含搜索和主要操作的页面优先使用 `FilterToolbar`，独立折叠筛选可使用 `variant="toolbar"`。
+`FilterToolbar` already uses this component. Prefer `FilterToolbar` on pages with search and primary actions. Use `variant="toolbar"` for standalone collapsible filters.
 
-## 设计与行为
+## Design and behavior
 
-- 标题、计数、图标与展开箭头统一对齐；展开使用浅绿色表面和深绿色强调，悬停与键盘焦点各有明确状态。详情使用分隔线，独立面板才有完整外框。
-- 样式集中在组件中，移除 `app.css` 中的旧折叠定义和页面内 summary 样式。使用现有设计 token，无新增依赖。
-- 继续使用 Bits UI 的 button、`aria-expanded`、`aria-controls` 和内容可见性；Enter／Space 可操作，收起内容 inert，不能通过 Tab 进入。
-- 内容保留在 DOM，收起不重置表单或编辑器状态；原生 GET 表单仍提交隐藏区域的控件值。约束校验发现隐藏的无效控件时展开区域、聚焦控件并显示校验结果。
-- 展开／收起动画受区域裁切，避免过渡期间压到后续内容；遵循 `prefers-reduced-motion`。移动触控至少 44px。
+- Align headings, counts, icons, and disclosure arrows consistently. Use a light green background and dark green accents for expanded sections. Give hover and keyboard focus distinct states. Separate details with dividers and reserve full borders for standalone panels.
+- Keep styles in the component. Remove obsolete disclosure rules from `app.css` and page-specific styles for `summary`. Reuse existing design tokens without adding dependencies.
+- Let Bits UI manage the button, `aria-expanded`, `aria-controls`, and content visibility. Enter and Space toggle the section. Collapsed content is inert and outside the tab order.
+- Keep content in the DOM so collapsing a section preserves form and editor state. Native GET forms still submit values from hidden fields. When constraint validation identifies an invalid control in a collapsed section, expand the section, focus the control, and show the validation message.
+- Clip expand and collapse animations to the section to prevent overlap with subsequent content. Respect `prefers-reduced-motion`. Provide touch targets of at least 44px on mobile.
 
-## 回归检查
+## Regression checks
 
-浏览器回归应覆盖收起表单提交、SSR 恢复、键盘与焦点、无效字段自动展开、
-减少动态效果以及桌面和窄屏布局。fixture 验证不等同于真实后端或物理手机验收。
-截图、检查计数和每轮结果保存到本地忽略目录。
+Browser regression tests should cover submission with collapsed fields, hydration after server rendering, keyboard navigation and focus, automatic expansion for invalid fields,
+reduced motion, and both desktop and narrow layouts. Tests with fixtures cannot establish that the UI works with a live backend or on a physical phone.
+Store screenshots, check counts, and per-run results in a local directory ignored by Git.
 
-## 工作区选择与动线
+## Workspace selection and navigation
 
-`workspaces/WorkspacePicker.svelte` 用于服务器搜索和分页的工作区导航，基于 Bits UI Popover。普通表单下拉项继续用 `SelectField`。不要用普通按钮加字符箭头模拟 Select，也不要用居中大弹窗替代上下文切换。
+Use `workspaces/WorkspacePicker.svelte` for workspace navigation with server-side search and pagination. It uses Bits UI Popover. Keep `SelectField` for ordinary form dropdowns. Avoid simulating a select with a plain button and arrow character or opening a large centered dialog to switch workspaces.
 
-- 工作区名称使用固定控件高度、Lucide 箭头和省略显示；当前 Owner 在上下文栏单独呈现。
-- 面板贴近触发器，名称与 Owner 分行；当前项通过勾选和 `aria-current` 表达。选择当前项只关闭面板，保留详情、generation 和 URL。
-- 打开后聚焦搜索，Enter 提交，Escape／外部点击关闭，关闭后恢复触发器焦点。工作区导航使用真实链接；切换到其他空间保留适用栏目／筛选并回到列表，未保存草稿沿用离开确认。
-- 搜索、首屏／下一页、失败重试继续请求服务器，旧响应不能覆盖关闭后重新打开的面板。窄屏限制宽度，短屏滚动；不用遮罩阻断整个工作页面。
+- Display the workspace name in a fixed-height control with a Lucide arrow and truncate it with an ellipsis when needed. Show the current Owner separately in the context bar.
+- Position the panel near its trigger. Show the name and Owner on separate lines. Mark the current workspace with a checkmark and `aria-current`. Selecting it again closes the panel and preserves the detail view, generation, and URL.
+- Focus the search field on open. Enter submits. Escape or a click outside closes the panel and returns focus to the trigger. Use real links for workspace navigation. Switching workspaces returns to the list and retains the applicable section and filters. Keep the existing confirmation prompt for leaving with an unsaved draft.
+- Send search, first-page, next-page, and retry requests to the server. Prevent stale responses from updating a panel that has been closed and reopened. Limit the width on narrow screens and allow scrolling on short screens. Keep the page usable without a blocking overlay.
 
-## 元数据与控件对齐
+## Metadata and control alignment
 
-`MetadataRow.svelte` 接收 `items`，过滤空项，用可换行文本和留白组织并列信息。保留复制文本及可访问名称中的空格，不插入圆点、竖线或重复胶囊。
+`MetadataRow.svelte` accepts `items`, filters out empty values, and uses wrapping text and spacing to display related information side by side. Preserve spaces in copied text and accessible names. Avoid dot separators, vertical bars, and repeated pills.
 
 ```svelte
 <MetadataRow items={[`${record.message_count} messages`, `${record.total_tokens} tokens`, record.finalize_status]} />
 ```
 
-说明文字使用自然语句；不要把全部圆点替换成另一种装饰符。搜索框和提交按钮底部对齐；Key Memory 窄屏搜索框占满一行，Apply 与 New key memory 在下一行对齐。沿用共享表单、按钮、Select、Dialog 和折叠组件的焦点、尺寸与触屏规则。
+Write descriptions in natural sentences. Avoid replacing dot separators with other decorative characters. Align the bottoms of search fields and submit buttons. On narrow screens, give the Key Memory search field its own full row and align Apply and New key memory on the next row. Follow the shared focus, sizing, and touch rules for forms, buttons, Select, Dialog, and collapsible sections.
 
-## 组件目录
+## Component directories
 
-`ui/` 放表单控件、折叠和确认等基础交互；`layout/` 放页头、筛选栏和栏目导航；`content/` 放 Markdown、代码和 JSON；`charts/` 放图表。记忆、Agent、工作区、配置、Target 与聊天组件分别放入对应业务目录。统一使用 `#lib/components/<分类>/<组件>.svelte`，基础组件不得导入业务组件。
+Place basic interactions such as form controls, disclosures, and confirmations in `ui/`. Put page headers, filter bars, and section navigation in `layout/`, Markdown, code, and JSON views in `content/`, and charts in `charts/`. Keep components for memory, Agents, workspaces, configuration, Targets, and chat in their respective feature directories. Import components through `#lib/components/<category>/<component>.svelte`. Base components must never import feature components.

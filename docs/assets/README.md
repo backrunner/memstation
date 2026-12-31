@@ -7,7 +7,7 @@ Forest green and a sage accent connect it to Manager's light theme.
 
 - [Original source](memstation-source.png): 1024px generated PNG with transparency.
 - [512px PNG](../../apps/manager/static/brand/memstation.png): README and repository avatar.
-- [Dark-background variant](../../apps/manager/static/brand/memstation-dark.png): pale monochrome export selected by both READMEs in dark mode.
+- [Dark-background variant](../../apps/manager/static/brand/memstation-dark.png): pale monochrome export selected by the root README in dark mode.
 - [96px PNG](../../apps/manager/static/brand/memstation-96.png): shared Manager `BrandMark`, including high-density displays.
 - [32px favicon](../../apps/manager/static/favicon.png) and [16px favicon](../../apps/manager/static/favicon-16.png): pale rounded backing for light and dark browser tabs.
 - [Apple touch icon](../../apps/manager/static/apple-touch-icon.png): opaque 180px export on a pale background.

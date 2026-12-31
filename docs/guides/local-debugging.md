@@ -1,18 +1,18 @@
-# MemStation 本地调试指南
+# Debug MemStation locally
 
-这份指南只覆盖日常开发最常用的路径。所有命令都从仓库根目录执行。
+This guide covers common development workflows. Run all commands from the repository root.
 
-## 1. 选择启动方式
+## 1. Choose how to start the stack
 
-### Apple Silicon：Apple Container
+### Apple Container on Apple Silicon
 
-前置条件：Apple Container `1.0.0+`、Node.js `26.12.1+`、pnpm `12.15.0`。
+Install Apple Container `1.0.0+`, Node.js `26.12.1+`, and pnpm `12.15.0`. Then run the development stack.
 
 ```bash
 pnpm dev:apple
 ```
 
-它会启动 PostgreSQL、Redis、workspace container、可热重载的 server 和 Manager。
+This starts PostgreSQL, Redis, the workspace container, and the server and Manager with hot reload.
 
 ```text
 Manager       http://127.0.0.1:5173
@@ -22,72 +22,74 @@ PostgreSQL    127.0.0.1:5432
 Redis         127.0.0.1:6379
 ```
 
-停止或彻底重置：
+Choose whether to stop the stack or reset it completely.
 
 ```bash
-pnpm dev:apple:stop   # 保留数据库和 Redis 数据
-pnpm dev:apple:reset  # 删除容器、network 和开发数据
+pnpm dev:apple:stop   # Keep PostgreSQL and Redis data
+pnpm dev:apple:reset  # Delete containers, the network, and development data
 ```
 
-### Docker：devcontainer
+### Docker devcontainer
 
-前置条件：Docker、Node.js `26.12.1+`、pnpm `12.15.0`。
+Install Docker, Node.js `26.12.1+`, and pnpm `12.15.0`. Start the devcontainer with the following command.
 
 ```bash
 pnpm dev
 ```
 
-端口与 Apple Container 相同。希望使用稳定的本地 HTTPS 地址时运行：
+The ports match the Apple Container setup. For a stable local HTTPS address, run the portless variant.
 
 ```bash
 pnpm dev:container:portless
 ```
 
-Manager 地址为 `https://memstation-manager.localhost`。
+Manager is then available at `https://memstation-manager.localhost`.
 
-### 一次启动全部服务角色
+### Start all service roles together
 
-下面的命令会清空开发数据，重新执行 migration 和 seed，然后启动 server、worker、scheduler 与 Manager：
+Before resetting, supply `MEMSTATION_MEMORY_PROCESSING_TOKEN`, `MEMSTATION_MEMORY_PROCESSING_MODEL`, and `MEMSTATION_MEMORY_PROCESSING_REVISION` in the Compose environment. The [full stack setup](quickstart.md#2-run-the-full-local-stack) shows how to use the pinned development weights and generate a local extractor token.
+
+**This command deletes local development data.** It reruns migrations and seeding, then starts the extractor, server, worker, scheduler, and Manager.
 
 ```bash
 pnpm dev:reset
 ```
 
-此时 Manager 地址是 `http://127.0.0.1:4173`。这是验证完整异步记忆链路最省事的方式，但不适合保留本地数据。
+Open Manager at `http://127.0.0.1:4173`. This is the simplest way to check the full asynchronous memory pipeline when you can discard local data.
 
-## 2. 第一次打开 Manager
+## 2. Sign in to Manager for the first time
 
-访问 Manager 后使用本地 admin token 登录：
+Open Manager and sign in with the local admin token.
 
 ```text
 memstation-local-admin-token
 ```
 
-执行 `memstation seed` 创建 Bootstrap agent 和凭据，明文 Key 仅显示一次。也可以在 Manager 中先创建 Agent，再为它选择工作区并签发 Key。代理请求只接受已注册的凭据。
+If you reset the stack with Compose, sign in with the `MEMSTATION_ADMIN_TOKEN` in `.env.memstation-dev`. The reset script generates random local credentials when it creates that file and reuses the existing admin token on subsequent runs.
 
-然后在 Manager 的 Provider 和 Model 设置中配置可用的 Chat、Summary、Analysis 模型及部署级 Embedding 模型。语义记忆仅使用 LLM，Summary／Analysis 未配置或调用失败会使对应任务失败重试，不会生成规则兜底记忆。配置与本机 Ollama 测试边界见 [LLM 记忆生成](../architecture/llm-memory.md)。不要把真实密钥提交到仓库。
+Run `memstation seed` to create the Bootstrap agent and its credentials. The plaintext key appears only once. You can also create an Agent in Manager, select its workspace, and issue a key. Proxy requests require registered credentials.
 
-Compose reset 会把随机生成的本地密钥写入 `.env.memstation-dev`，此时应使用该文件中的 `MEMSTATION_ADMIN_TOKEN`，而不是上述默认值。
+In the Provider and Model settings, configure working Chat, Summary, and Analysis models and a deployment-wide Embedding model. Semantic memory generation uses only LLMs. If the Summary or Analysis model is missing or its call fails, the corresponding job fails and retries. The system never generates rule-based fallback memories. See [LLM memory generation](../architecture/llm-memory.md) for configuration and the scope of local Ollama testing. Never commit real secrets.
 
-## 3. 确认服务正常
+## 3. Check service health
 
 ```bash
 curl -fsS http://127.0.0.1:8080/health/live
 curl -fsS http://127.0.0.1:8080/health/ready
 ```
 
-推荐的人工冒烟流程：
+For a manual smoke test, follow these steps.
 
-1. 在 Playground Chat 发起一次对话。
-2. 在 Conversations 中确认消息、usage 和 provider metadata 已保存。
-3. 等待异步处理后，在 Memory 中检查 Summary、Fact、Entity 和 Key Memory。
-4. 在 Tasks / Queues 中检查任务状态，在 Audit 中检查人工修改记录。
+1. Start a conversation in Playground Chat.
+2. In Conversations, verify that messages, usage, and provider metadata were saved.
+3. Wait for asynchronous processing, then inspect Summary, Fact, Entity, and Key Memory in Memory.
+4. Check job status in Tasks / Queues and review manual changes in Audit.
 
-## 4. 调试异步记忆链路
+## 4. Debug the asynchronous memory pipeline
 
-`pnpm dev` 和 `pnpm dev:apple` 默认只运行热重载 server 与 Manager。要处理 outbox、embedding、analysis 和 Key Memory 任务，还需要同时运行 worker 与 scheduler。
+By default, `pnpm dev` and `pnpm dev:apple` run only the server and Manager with hot reload. Run the worker and scheduler alongside them to process outbox, embedding, analysis, and Key Memory jobs.
 
-Apple Container 启动后，另开两个终端：
+After Apple Container starts, run each command in a separate terminal.
 
 ```bash
 container exec --interactive --workdir /workspace/memstation/apps/server \
@@ -97,7 +99,7 @@ container exec --interactive --workdir /workspace/memstation/apps/server \
   memstation-dev-workspace cargo run -p memstation-cli --bin memstation -- scheduler
 ```
 
-Docker devcontainer 启动后，另开两个终端：
+For a running Docker devcontainer, run each of these commands in a separate terminal.
 
 ```bash
 pnpm dlx @devcontainers/cli@0.85.0 exec --workspace-folder . \
@@ -107,18 +109,18 @@ pnpm dlx @devcontainers/cli@0.85.0 exec --workspace-folder . \
   bash -lc 'cd /workspace/memstation/apps/server && cargo run -p memstation-cli --bin memstation -- scheduler'
 ```
 
-改动 Rust server 代码会触发 `serve` 自动重新编译并重启；worker 和 scheduler 改动后需要手动重启对应进程。Svelte 文件由 Vite 自动刷新。
+Changes to Rust server code automatically rebuild and restart `serve`. Restart the worker or scheduler manually after changing its code. Vite automatically reloads Svelte files.
 
-## 5. 常用测试
+## 5. Run common tests
 
-先安装锁定版本的依赖：
+Install the pinned dependencies first.
 
 ```bash
 npm install --global pnpm@12.15.0
 pnpm install --frozen-lockfile
 ```
 
-日常提交前：
+Run these routine checks before committing.
 
 ```bash
 bash ./scripts/ci/rust/format.sh --check
@@ -129,44 +131,42 @@ pnpm --filter @memstation/manager test
 pnpm --filter @memstation/manager build
 ```
 
-按需运行：
+Choose additional checks based on your changes.
 
-| 目标 | 命令 |
+| Check | Command |
 |---|---|
-| 协议契约 | `pnpm test:contract` |
-| Manager 浏览器 E2E | `pnpm test:e2e:manager` |
-| 记忆召回与排序 smoke | `pnpm test:eval` |
-| 性能 smoke | `pnpm test:perf` |
-| Worker 恢复 smoke | `pnpm test:recovery` |
-| 备份恢复 dry-run | `pnpm test:backup:dry-run` |
-| 常规全量门禁 | `pnpm test:all` |
+| Protocol contracts | `pnpm test:contract` |
+| Manager browser end-to-end tests | `pnpm test:e2e:manager` |
+| Memory recall and ranking smoke test | `pnpm test:eval` |
+| Performance smoke test | `pnpm test:perf` |
+| Worker recovery smoke test | `pnpm test:recovery` |
+| Backup and restore dry run | `pnpm test:backup:dry-run` |
+| All routine checks | `pnpm test:all` |
 
-Playwright 首次缺少浏览器时：
+If Playwright cannot find its browsers on the first run, install them.
 
 ```bash
 pnpm --filter @memstation/manager test:e2e:install
 ```
 
-LOCOMO 评测使用 `pnpm test:eval:locomo`，它需要外部网络且会使用受许可证约束的外部数据，不属于日常门禁。
+Run LOCOMO separately with `pnpm test:eval:locomo`. It requires external network access and uses external data subject to licensing terms, so it is excluded from routine checks.
 
-## 6. Schema 与版本化迁移
+## 6. Update schemas and versioned migrations
 
-修改 protobuf 定义（`apps/server/schemas/proto/memstation/v1/api.proto`）后，`tonic-prost-build` 会在 `cargo build` 时自动重新生成 gRPC Rust 代码；GraphQL schema 定义在 `apps/server/schemas/graphql/` 并由 `async-graphql` 对应实现。数据库结构必须通过 `apps/server/migrations/` 中的版本化 SQL migration 更新。
+After you change the protobuf definitions in `apps/server/schemas/proto/memstation/v1/api.proto`, `tonic-prost-build` regenerates the Rust gRPC code during `cargo build`. The GraphQL schema lives in `apps/server/schemas/graphql/` and is implemented with `async-graphql`. Make all database schema changes through versioned SQL migrations in `apps/server/migrations/`.
 
-需要从空库验证 migration 时：
+To verify migrations against an empty database, supply the [required Compose settings](#start-all-service-roles-together) and reset the development stack. **This deletes local development data.**
 
 ```bash
 pnpm dev:reset
 ```
 
-注意：该命令会删除本地开发数据。
+## 7. Troubleshooting
 
-## 7. 常见问题
-
-- Manager 返回 `502`：确认 `:8080` 的 server 已启动，或检查 `MEMSTATION_MANAGER_DEV_PROXY_TARGET`。
-- 对话已保存但没有生成记忆：确认 worker 和 scheduler 都在运行，并查看 Tasks / Queues。
-- Provider 请求失败：检查 Provider 密钥、base URL、模型映射和 server 终端日志。
-- `ready` 检查失败：先检查 PostgreSQL 和 Redis，再检查 migration 是否完成。
-- 端口被占用：Apple Container 可通过 `MEMSTATION_APPLE_HTTP_PORT`、`MEMSTATION_APPLE_GRPC_PORT`、`MEMSTATION_APPLE_MANAGER_PORT` 等变量覆盖端口。
-- pnpm 版本不一致：使用 `npm install --global pnpm@12.15.0`。旧 Corepack 会查找 pnpm 12 已移除的 `pnpm.cjs`，不再使用该启动方式。
-- 本地状态难以判断：先保留当前日志，再执行对应 runtime 的 stop/reset；reset 会删除开发数据。
+- If Manager returns `502`, verify that the server is running on `:8080` or check `MEMSTATION_MANAGER_DEV_PROXY_TARGET`.
+- If conversations are saved but no memories appear, confirm that both the worker and scheduler are running and inspect Tasks / Queues.
+- If provider requests fail, check the provider key, base URL, model mappings, and server terminal logs.
+- If the `ready` check fails, check PostgreSQL and Redis first, then verify that migrations completed.
+- If ports are busy, Apple Container supports port overrides such as `MEMSTATION_APPLE_HTTP_PORT`, `MEMSTATION_APPLE_GRPC_PORT`, and `MEMSTATION_APPLE_MANAGER_PORT`.
+- If the pnpm version is wrong, run `npm install --global pnpm@12.15.0`. Avoid launching pnpm through older Corepack versions because they look for `pnpm.cjs`, which pnpm 12 removed.
+- If you cannot determine the local state, save the current logs before stopping or resetting the relevant runtime. A reset deletes development data.

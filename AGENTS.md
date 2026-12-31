@@ -1,89 +1,89 @@
 # MemStation
 
-v1 面向个人自托管，单实例完整交付 AI 网关、记忆服务和管理面板。保留工作区和多 Agent 隔离，多租户、计费与集群化留待后续。本规范优先于历史计划。
+MemStation v1 targets personal self-hosting. A single instance provides the AI gateway, memory service, and management console. Preserve isolation across workspaces and agents. Multi-tenancy, billing, and clustering are deferred. These rules take precedence over earlier plans.
 
-## 通用规则
+## General rules
 
-- **只维护当前契约。** 允许破坏性变更，同步更新服务端、协议、Manager、SDK、脚本、夹具、测试与文档。拒绝旧输入，移除旧路径、兼容别名和双轨实现，禁止隐式补齐身份或静默回退。
-- **保护已有数据。** 清理代码不授权删除运行数据或评测证据。保留历史事实、来源、替代链和时间查询。对外协议适配、重试与故障降级遵循现行契约。
-- 依赖和镜像锁定明确版本，新增或升级时选最新稳定版，禁止 `latest`。同步清单、锁文件、兼容性说明和回归结果。运行时模型名配置化。
-- 本文件只写长期规则。里程碑、运行方式或门禁变化时同步相关规则、根 README 和正式指南。`docs/` 只放指南、契约与发布素材。
-- 计划、逐轮报告、生成的评测 JSON 和验证截图放 `.agents/archive/`，迁移时保留原文和来源清单。原始回复、外部数据集和凭据留在 `.artifacts/` 等私有目录。不得强制入库，公开文档不得链接本地归档。
+- **Maintain only the current contract.** Breaking changes are allowed. Update the server, protocols, Manager, SDKs, scripts, fixtures, tests, and documentation together. Reject legacy inputs and remove old paths, compatibility aliases, and parallel implementations. Never fill in missing identities implicitly or fall back silently.
+- **Protect existing data.** Code cleanup does not authorize deleting operational data or evaluation evidence. Preserve historical facts, sources, supersession chains, and time-based queries. Follow the current contracts for external protocol adapters, retries, and degraded operation during failures.
+- Pin dependencies and images to explicit versions. Choose the newest stable release when adding or upgrading them. Never use `latest`. Keep manifests, lockfiles, compatibility notes, and regression results in sync. Configure model names at runtime.
+- Keep only long-term rules in this file. When milestones, operating procedures, or gates change, update the applicable rules, root README, and official guides together. Reserve `docs/` for guides, contracts, and release materials.
+- Store plans, per-run reports, generated evaluation JSON, and verification screenshots in `.agents/archive/`. Preserve original text and source inventories during migration. Keep raw responses, external datasets, and credentials in private directories such as `.artifacts/`. Never force-add these files to Git or link to local archives from public documentation.
 
-## 目录与职责
+## Repository layout and responsibilities
 
-`apps/server/` 是唯一业务核心。以单个 `memstation` 二进制交付，各角色可独立运行。服务端和评测用 Rust，仓库不引入 Go 或 Python。按职责组织模块，测试跟随 crate，跨协议测试放 `memstation-transport`。
+`apps/server/` is the sole home of business logic. Ship a single `memstation` binary whose roles can run independently. Use Rust for the server and evaluations. Do not introduce Go or Python into the repository. Organize modules by responsibility, keep tests with their crates, and put cross-protocol tests in `memstation-transport`.
 
-| `apps/server/crates/` | 边界 |
+| `apps/server/crates/` | Responsibilities |
 | --- | --- |
-| `core/` | 领域、配置、服务编排。Service 不拼 SQL。 |
-| `storage/` | 缓存、事务、持久化。SQL 和向量访问经过 `memstation-store` trait 与 `VectorStore`。 |
-| `inference/` | 上游适配、抽取、本地推理。每个适配器须有契约测试。 |
-| `runtime/` | CLI、Worker、调度、协议。Handler 和 resolver 只做协议转换，跨层用显式 DTO。 |
+| `core/` | Domain logic, configuration, and service orchestration. Services must not construct SQL. |
+| `storage/` | Caching, transactions, and persistence. Route SQL and vector access through the `memstation-store` traits and `VectorStore`. |
+| `inference/` | Upstream adapters, extraction, and local inference. Every adapter requires contract tests. |
+| `runtime/` | CLI, worker, scheduling, and protocols. Limit handlers and resolvers to protocol translation. Use explicit DTOs between layers. |
 
-- [网关](docs/architecture/overview.md)统一处理 OpenAI Chat Completions、Responses 和 Anthropic Messages，上游支持 OpenAI、Anthropic、Gemini。流式与非流式均保留内容块、工具调用与结果、协议元信息和用量。
-- REST、gRPC 和 GraphQL（仅 Query、Mutation）共用服务层。[协议定义](apps/server/schemas/)与实现同步，生成代码不手改。数据库只用[版本化 SQL 迁移](apps/server/migrations/)，禁止运行时自动建表。
+- The [gateway](docs/architecture/overview.md) handles OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages through a common path. It supports OpenAI, Anthropic, and Gemini upstreams. Preserve content blocks, tool calls and results, protocol metadata, and usage in both streaming and non-streaming responses.
+- REST, gRPC, and GraphQL (Query and Mutation only) share a service layer. Keep [protocol definitions](apps/server/schemas/) in sync with their implementations. Never edit generated code by hand. Use only [versioned SQL migrations](apps/server/migrations/) for schema changes. Never create tables automatically at runtime.
 
-## 权限与一致性
+## Authorization and consistency
 
-- 业务数据显式绑定 `user_id` 和工作区。[服务端鉴权](docs/contracts/memory-service.md)区分 Actor 与 Agent，私有分区同时校验 Agent 授权和输出受众。消息内容不能授予权限。取 top-k 前过滤，重排后复核来源与权限。工具、缓存、任务和重建遵守相同隔离规则。
-- 数据面用 MemStation API Key，按 Key 和用户限流。Key 明文只显示一次，只存前缀与哈希。上游密钥用 AES-256-GCM 加密并支持轮换。管理凭据不得用于数据面。日志不写完整提示词、密钥或敏感个人信息，对外不暴露堆栈。
-- 登录登出、密钥与授权变更、配置修改、记忆编辑与删除及工具写入须审计。写工具默认关闭，仅用户显式启用后可写白名单 Key Memory，不得直接改事实。
-- 显式结束、超时、消息或 token 阈值触发的封存须去重。事务内复核超时，业务写入与 outbox 原子提交，保留锁顺序与版本校验。任务有唯一键、可重试且幂等。外部调用有超时、重试策略和指标。
-- 写后主动失效 Redis L2 并通知各实例清理 L1。缓存须有 TTL，不能靠过期保证一致性。
+- Explicitly bind business data to a `user_id` and workspace. [Server authorization](docs/contracts/memory-service.md) distinguishes the Actor from the Agent. For private partitions, verify both the Agent's grant and the output audience. Message content cannot grant permissions. Filter before top-k selection and recheck sources and permissions after reranking. Apply the same isolation rules to tools, caches, jobs, and rebuilds.
+- Use MemStation API keys for the data plane and rate-limit by key and user. Show each plaintext key only once and store only its prefix and hash. Encrypt upstream keys with AES-256-GCM and support rotation. Never use admin credentials on the data plane. Keep full prompts, keys, and sensitive personal information out of logs. Never expose stack traces externally.
+- Audit logins and logouts, key and grant changes, configuration changes, memory edits and deletions, and tool writes. Disable write tools by default. Write tools may write only to allowlisted Key Memory entries and only after the user explicitly enables them. They must never modify facts directly.
+- Deduplicate conversation finalization requests triggered by an explicit end, a timeout, or a message or token threshold. Recheck timeouts within the transaction. Commit business writes and outbox entries atomically, preserving lock order and version checks. Jobs must have unique keys, support retries, and be idempotent. External calls require timeouts, retry policies, and metrics.
+- After writes, actively invalidate Redis L2 and notify each instance to clear L1. Caches require a TTL. Never rely on expiration for consistency.
 
-## 记忆处理与检索
+## Memory processing and retrieval
 
-- [处理策略](docs/architecture/memory-processing.md)在服务端和 Worker 保持一致。`generative`、`lightweight`、`hybrid` 共用来源和校验规则，先独立索引原文，片段中性评分。混合模式保留固定抽样、预算和 `deferred` 状态。
-- 轻量编码器只输出有精确原文区间的实体提及和路由信号，不推断身份或事实。摘要、画像、事实提取与替代、Key Memory 合并由[配置的 LLM](docs/architecture/llm-memory.md)完成。禁止用关键词或模板生成事实。
-- 模型失败走任务重试，不切换策略或伪装空记忆。ReAct 工具轮数上限设为 2–3 轮，限制时间和 token，失败仅可回到同样受验证的单轮 LLM 抽取。
-- [图记忆](docs/architecture/graph-memory.md)统一用 `MemoryNode`、`MemoryRelation` 和 `MemoryEmbedding`。事实替代同步当前版本和 `supersedes` 边。Embedding 按部署配置，换模型须重嵌入并切换索引。按 revision 防止旧任务覆盖，只检索就绪向量。
-- [检索与排序](docs/architecture/reranking.md)复用 `MemoryEngine`，结合向量与词法候选、相关性、重要性及时间衰减。在线图查询限定用户、候选集和深度，默认 1–2 跳。存储后端不得另写业务排序。
+- Apply the same [processing strategies](docs/architecture/memory-processing.md) on the server and worker. `generative`, `lightweight`, and `hybrid` share source and validation rules. Index the original text independently first and give fragments neutral scores. Preserve fixed sampling, budgets, and the `deferred` state in hybrid mode.
+- Limit lightweight encoder output to routing signals and entity mentions with exact source spans. It must never infer identities or facts. Use the [configured LLM](docs/architecture/llm-memory.md) for summaries, profiles, fact extraction and supersession, and Key Memory merges. Never generate facts from keywords or templates.
+- On model failure, retry the job. Never switch strategies or present failure as empty memory. Cap ReAct at two or three tool rounds and enforce time and token limits. If ReAct fails, the only permitted fallback is single-round LLM extraction with the same validation.
+- Use `MemoryNode`, `MemoryRelation`, and `MemoryEmbedding` throughout [graph memory](docs/architecture/graph-memory.md). When superseding a fact, update the current version and the `supersedes` edge together. Configure embeddings per deployment. Changing models requires re-embedding and switching indexes. Use revision checks to prevent stale jobs from overwriting newer data. Retrieve only ready vectors.
+- Reuse `MemoryEngine` for [retrieval and ranking](docs/architecture/reranking.md). Combine vector and lexical candidates with relevance, importance, and time decay. Bound online graph queries by user, candidate set, and depth, with a default depth of one or two hops. Storage backends must not implement separate business ranking logic.
 
 ## Manager
 
-- `apps/manager/` 是独立 SvelteKit 应用。区分 Target、Workspace、账号和 Agent。通过 `+page.server.ts` 或同源 API 获取必要数据。[服务端会话](docs/manager/connections.md)的 Cookie 设置 HttpOnly、SameSite，生产启用 Secure。浏览器不得保存 admin token。
-- 通过 `#lib/` 复用 [Bits UI 共享组件](docs/manager/components.md)，基础组件不依赖业务页面。使用 `Button`、`TextInputField`、`TextareaField`、`SelectField`。工作区搜索用 `WorkspacePicker`，筛选与折叠用 `FilterToolbar`、`CollapsibleSection`，禁止页面自写 `details/summary`。
-- 默认浅色、紧凑，兼顾暗色。沿用全高侧栏、粘性工具栏和[共享布局变量](apps/manager/src/lib/styles/app.css)，页面不重复加边距。列表用 `.record-list`，优先从页头打开创建弹窗。并列信息用 `MetadataRow`，禁用圆点拼接、嵌套卡片、装饰徽章、渐变和悬浮位移。
-- 搜索、结果与主操作优先，次要筛选和原始 JSON 按需展开。去掉重复说明，保留标签、可访问名称、权限、风险和恢复提示。危险操作二次确认。
-- 切换上下文保留适用筛选、保护草稿、隔离迟到响应。收起后仍提交表单值，校验失败自动展开并聚焦。支持键盘、焦点管理和减少动态效果。移动触控至少 44px，文本输入至少 16px，短屏弹窗可滚动，保存栏不遮字段。
+- `apps/manager/` is a standalone SvelteKit app. Keep Target, Workspace, account, and Agent distinct. Fetch necessary data through `+page.server.ts` or a same-origin API. Set HttpOnly and SameSite on [server session](docs/manager/connections.md) cookies and enable Secure in production. Never store admin tokens in the browser.
+- Import [shared Bits UI components](docs/manager/components.md) through `#lib/`. Keep primitives independent of business pages. Use `Button`, `TextInputField`, `TextareaField`, and `SelectField`. Use `WorkspacePicker` for workspace search, `FilterToolbar` for filters, and `CollapsibleSection` for collapsible content. Do not implement page-specific `details/summary` controls.
+- Default to a compact light theme and support dark mode. Reuse the full-height sidebar, sticky toolbar, and [shared layout variables](apps/manager/src/lib/styles/app.css). Avoid duplicate page padding. Use `.record-list` for lists and prefer opening creation dialogs from the page header. Use `MetadataRow` for adjacent details. Do not use dot separators, nested cards, decorative badges, gradients, or movement on hover.
+- Prioritize search, results, and primary actions. Expand secondary filters and raw JSON on demand. Remove repetitive instructions while keeping labels, accessible names, and guidance on permissions, risks, and recovery. Require a second confirmation for dangerous actions.
+- When switching context, retain applicable filters, protect drafts, and isolate late responses. Submit form values even when their sections are collapsed. On validation failure, expand the relevant section and focus the invalid field. Support keyboard navigation, focus management, and reduced motion. On mobile, use touch targets of at least 44px and input text of at least 16px. Allow dialogs to scroll on short screens and keep the save bar clear of fields.
 
-## 记忆评测
+## Memory evaluation
 
-改记忆类型、排序、关系扩展、注入或时间规则前，先更新[评测夹具](apps/server/tests/eval/testdata/)、smoke 预期和回归测试。仓库黄金集、LOCOMO 和 LongMemEval 复用生产检索链路。[评测方法](apps/server/tests/eval/README.md)随代码维护，编排放 `scripts/eval/`。
+Before changing memory types, ranking, relation expansion, injection, or temporal rules, update the [evaluation fixtures](apps/server/tests/eval/testdata/), smoke test expectations, and regression tests. The repository gold set, LOCOMO, and LongMemEval must use the production retrieval path. Maintain the [evaluation methodology](apps/server/tests/eval/README.md) alongside the code and keep orchestration in `scripts/eval/`.
 
-1. **防泄漏。** 只摄取声明的原始来源。规划、检索、选证和回答只用当前问题与授权记忆，来源按请求映射为临时不透明 ID。标准答案仅给冻结评分器，标注证据只做事后诊断。类别、历史判分和样本 ID 不进模型、不决定路由。禁止按题目、人物或数据集写规则、派生查询、造记忆或缓存答案。
-2. **先冻结。** 离线失败集只定位问题。筛选默认按类别分层随机抽至少 200 题，冻结计划、基线与同代码复跑的哈希、候选指纹、单项与组合依赖、模态、模型、判分协议、调用和 token 预算。优先复用快照，不默认重跑全量。调优期间禁读封存保留集。
-3. **完整配对。** 先验证原文摄取完整且向量可召回。跑完冻结样本，失败和执行错误计入分母，禁止选择性重试、删题、改答案或择优重判。保留逐题翻转、分组、长尾、稳定题、分数分解和实际用量。预算变化另立计划。
-4. **控制变量。** 读者比较用 `frozen_reader_comparison` 固定两版提示词哈希，逐字保留上下文和来源映射。布局比较用 `same_selected_records` 核对完整记录、映射和最终输入，不得留空或扩窗。区分观察与解释，允许计算，禁止补造事实。
-5. **分开报告。** 区分检索与答题、纯文本与图片或图片描述、开发集与未见集。空记忆、全文和 oracle 仅作独立诊断。外部复评保留严格原分，另列协议与模型差异。
-6. **保留候选。** 验证通过的改进直接进入唯一正式路径，不加质量开关。用冻结代码和数据对照。未经用户明确要求，不因退步、无收益或未通过验收删除或回退候选。保留改动、快照和失败证据，分别报告单项与组合的收益、退步及待验证项。
+1. **Prevent leakage.** Ingest only the declared original sources. Planning, retrieval, evidence selection, and answering may use only the current question and authorized memories. Map sources to temporary opaque IDs per request. Only the frozen scorer may see reference answers. Use annotated evidence only for post-run diagnostics. Never feed categories, prior judgments, or sample IDs to models or use them for routing. Never write rules, derive queries, fabricate memories, or cache answers specific to a question, person, or dataset.
+2. **Freeze first.** Use offline failure sets only to diagnose problems. By default, screen a random sample of at least 200 questions stratified by category. Freeze the plan, hashes of the baseline and its same-code rerun, candidate fingerprints, dependencies for individual and combined changes, modalities, models, scoring protocol, and call and token budgets. Prefer reusing snapshots. Do not rerun the full suite by default. Never inspect the sealed holdout during tuning.
+3. **Keep every pair.** First verify complete ingestion of the original text and that vector retrieval can recall it. Run the entire frozen sample and count failures and execution errors in the denominator. Never retry selectively, drop questions, change answers, or selectively rejudge results. Preserve per-question flips, group results, long-tail results, stable questions, score breakdowns, and actual usage. Budget changes require a separate plan.
+4. **Control variables.** For reader comparisons, use `frozen_reader_comparison` to pin both prompt hashes and preserve the context and source mapping verbatim. For layout comparisons, use `same_selected_records` to verify the complete records, mappings, and final inputs. Leave nothing blank and do not expand the context window. Distinguish observations from interpretations. Calculations are allowed. Inventing facts is prohibited.
+5. **Report separately.** Distinguish retrieval from answering, text-only runs from runs with images or image descriptions, and development sets from unseen sets. Use empty memory, full text, and oracle inputs only as separate diagnostics. For external reassessments, retain the original strict scores and list protocol and model differences separately.
+6. **Preserve candidates.** Integrate validated improvements directly into the single production path without quality toggles. Compare against frozen code and data. Unless the user explicitly requests it, never delete or revert a candidate because it regresses, shows no gain, or fails acceptance. Preserve changes, snapshots, and failure evidence. Report gains, regressions, and outstanding checks separately for individual and combined changes.
 
-### 基线替换
+### Baseline replacement
 
-替换前必须执行 [LOCOMO 离线验收](scripts/eval/check-locomo-candidate.sh)。`REPORTS` 指向报告路径列表 JSON，使用绝对路径和全新输出目录。仅与代码、报告匹配且 `replacement_eligible=true` 的验收记录可用于替换。`screen` 和直接差分仅供诊断。
+Run the [offline LOCOMO acceptance check](scripts/eval/check-locomo-candidate.sh) before replacing a baseline. Set `REPORTS` to a JSON file listing report paths. Use absolute paths and a fresh output directory. Use an acceptance record for replacement only if it matches the code and reports and has `replacement_eligible=true`. Use `screen` and direct diffs only for diagnostics.
 
 ```sh
 MEMSTATION_ENFORCE_BENCHMARKS=true bash scripts/eval/check-locomo-candidate.sh \
   --plan "$PLAN" --plan-sha256 "$PLAN_SHA256" --candidate-reports "$REPORTS" --out "$NEW_DIR"
 ```
 
-- 两种替换均须至少 200 题、每类至少 15 题。已正确题退步率不得显著超过重复噪声，任一类别不得显著净退步。单题翻转仅作诊断。漏题、执行错误、摄取不完整、协议不符或超预算直接不通过。
-- `replacement` 要求精确双侧 McNemar `p < 0.05`，净增益超过重复基线净波动。`cost_reduction` 要求读者输入 token 减少，净损失不显著且不超过重复波动。
-- [LongMemEval](apps/server/tests/eval/EXTERNAL-MEMORY.md#check-paired-longmemeval-results) 用 `memstation eval longmemeval-guard` 核对完整标注、输入指纹、分组、长尾和稳定题，单列相同输入的翻转。
+- Both replacement modes require at least 200 questions and at least 15 per category. The regression rate among previously correct answers must not significantly exceed repeat-run noise. No category may show a significant net regression. Use individual question flips only for diagnostics. Missing questions, execution errors, incomplete ingestion, protocol mismatches, or budget overruns automatically fail acceptance.
+- `replacement` requires an exact two-sided McNemar test with `p < 0.05` and a net gain greater than the net variation between baseline runs. `cost_reduction` requires fewer reader input tokens. Any net loss must be statistically insignificant and no greater than the variation between baseline runs.
+- For [LongMemEval](apps/server/tests/eval/EXTERNAL-MEMORY.md#check-paired-longmemeval-results), use `memstation eval longmemeval-guard` to check complete annotations, input fingerprints, groups, the long tail, and stable questions. Report flips on identical inputs separately.
 
-## 验证与提交
+## Verification and commits
 
-按改动从仓库根目录选择检查。自动执行范围见 [CI 工作流](.github/workflows/ci.yml)，环境与手动回归见[验证指南](docs/guides/ci.md)。
+Run the checks relevant to your changes from the repository root. See the [CI workflow](.github/workflows/ci.yml) for automated coverage and the [verification guide](docs/guides/ci.md) for environment setup and manual regression tests.
 
-| 改动 | 检查 |
+| Change | Checks |
 | --- | --- |
-| Rust | `bash scripts/ci/rust/format.sh --check`、`bash scripts/ci/rust/lint.sh`、`(cd apps/server && cargo test --workspace --locked)` |
-| 协议与存储 | `pnpm test:contract`、`bash scripts/ops/check-atlas-migrations.sh`、`bash scripts/ci/integration/check-storage.sh` |
-| Manager | `pnpm lint`、`pnpm test`、`pnpm --dir apps/manager build`、`pnpm test:e2e:manager` |
-| 可靠性 | `pnpm test:recovery`、`pnpm test:backup:dry-run`。完整恢复演练见 `scripts/ops/`。 |
+| Rust | `bash scripts/ci/rust/format.sh --check`, `bash scripts/ci/rust/lint.sh`, `(cd apps/server && cargo test --workspace --locked)` |
+| Protocols and storage | `pnpm test:contract`, `bash scripts/ops/check-atlas-migrations.sh`, `bash scripts/ci/integration/check-storage.sh` |
+| Manager | `pnpm lint`, `pnpm test`, `pnpm --dir apps/manager build`, `pnpm test:e2e:manager` |
+| Reliability | `pnpm test:recovery`, `pnpm test:backup:dry-run`. See `scripts/ops/` for full recovery drills. |
 
-- Atlas 与存储测试各用独立空 PostgreSQL 库（含 pgvector），另备专用 Redis。禁止连接已有部署。新增 Manager 模块补 Vitest、覆盖率和 Playwright 桌面与移动端回归。
-- 不放宽正确性、生成一致性、覆盖率和恢复演练门禁。诊断上传可容错，短期保留。默认 CI 和 nightly 不跑 benchmark，评测只检查无模型契约。若恢复定时回归，仅同分支同提交上次成功时可跳过演练，保留手动强制运行。
-- 运维保留 OTel、OTLP、结构化日志、`/health/live` 和 `/health/ready`。P95 目标为非流式额外开销 `<150ms`，流式首包额外开销与检索各 `<250ms`，摘要 `<60s`，分析 `<120s`。积压在 15 分钟内恢复。
-- 按主题提交，沿用签名配置。标题用 `type: message`，小写英文前缀，冒号后一个空格。按[贡献指南](CONTRIBUTING.md)执行发布前检查，说明实际验证范围和未通过项。
+- Give Atlas and storage tests separate empty PostgreSQL databases with pgvector and provide a dedicated Redis instance. Never connect to an existing deployment. Add Vitest tests, coverage, and Playwright desktop and mobile regressions for new Manager modules.
+- Do not weaken gates for correctness, generated artifact consistency, coverage, or recovery drills. Diagnostic uploads may fail without blocking checks. Retain diagnostics only briefly. Default CI and nightly runs skip benchmarks and check only model-free evaluation contracts. If scheduled regressions resume, skip a drill only when the previous run succeeded on the same branch and commit. Keep the option to force a manual run.
+- Retain OTel, OTLP, structured logs, `/health/live`, and `/health/ready`. P95 targets are `<150ms` for non-streaming overhead, `<250ms` each for streaming first-byte overhead and retrieval, `<60s` for summarization, and `<120s` for analysis. Clear backlogs within 15 minutes.
+- Group commits by topic and keep the existing signing configuration. Format subjects as `type: message` with a lowercase English prefix and one space after the colon. Run the pre-release checks in the [contributing guide](CONTRIBUTING.md) and report the actual verification scope and any failed checks.

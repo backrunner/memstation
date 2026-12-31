@@ -84,7 +84,7 @@ Canonical entity identity includes an optional `entity_scope` from conversation 
 {
   "generation_id": "gen:current:USER_ID",
   "scope": "work",
-  "alias": "记忆站",
+  "alias": "Memory Station",
   "source_node_id": "OPTIONAL_SOURCE_ENTITY_NODE",
   "target_node_id": "TARGET_ENTITY_NODE",
   "status": "candidate",

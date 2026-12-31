@@ -52,4 +52,13 @@ The extractor may return `media_observations` for attachments it actually receiv
 
 ## Verification
 
-Default tests use local HTTP fixtures and spend no model credits. Opt-in `TestLiveNativeImageMemory` sends a generated solid-color image through the production memory client and Fact service, then checks the image-only color against the fixture. It uses no judge or benchmark calls and records actual generation usage. Run only with explicit `MEMSTATION_NATIVE_MEDIA_SMOKE=true`, endpoint/model configuration, and an ignored artifact path.
+Run the provider payload tests from the repository root.
+
+```sh
+cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-provider --lib multimodal
+```
+
+The OpenAI, Anthropic, and Gemini adapters build requests from local fixtures.
+These tests verify how each adapter encodes media alongside text and tools
+without calling a model or spending credits. They do not measure a live model's
+ability to interpret an image or extract facts from it.
