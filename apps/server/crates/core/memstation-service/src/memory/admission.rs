@@ -14,7 +14,7 @@ use super::evidence::{
 use super::timeline::source_key;
 use super::user_turns::{
     ClockPatch, MAX_SUPPLEMENT_BYTES, can_quote, cited_turn, complete_after_compaction,
-    refill_user_turns, supplement_injection,
+    join_dated_groups, refill_user_turns, supplement_injection,
 };
 
 fn limits(tokens: usize) -> EvidenceOptions {
@@ -26,10 +26,10 @@ fn limits(tokens: usize) -> EvidenceOptions {
 }
 
 #[derive(Default)]
-struct Primary {
+struct Primary<'a> {
     records: Vec<MemoryDocument>,
     prompt: String,
-    clocks: Option<ClockPatch>,
+    clocks: Option<ClockPatch<'a>>,
 }
 
 impl MemoryEngine {
@@ -81,11 +81,12 @@ impl MemoryEngine {
             let prefix_savings = reserved_bytes.saturating_sub(before_refill);
             let before_sharing = prompt.len();
             let mut shared_savings = 0;
+            let mut first = Default::default();
             if let Some(patch) = &clocks
                 && patch.apply(&mut prompt, prefix_savings)
             {
                 shared_savings = before_sharing - prompt.len();
-                complete_after_compaction(
+                first = complete_after_compaction(
                     input,
                     &candidates,
                     &mut records,
@@ -100,32 +101,42 @@ impl MemoryEngine {
             let user_tail = appended || prompt.len() > before_sharing - shared_savings;
             let before_labels = prompt.len();
             additional.apply(&mut prompt, shared_savings);
+            let mut initial = Default::default();
             if let Some(patch) = clocks {
                 patch.sessions.apply(&mut prompt, prefix_savings);
+                if linked.is_empty() {
+                    initial = patch.sessions;
+                }
             }
+            let mut last = Default::default();
             if prompt.len() < before_labels {
-                complete_after_compaction(
+                last = complete_after_compaction(
                     input,
                     &candidates,
                     &mut records,
                     &mut prompt,
                     &opts,
-                    linked,
+                    linked.clone(),
                     user_tail,
                 );
+            }
+            if let Some(joined) =
+                join_dated_groups(&mut prompt, &[initial, additional, first, last])
+            {
+                joined.complete(input, &candidates, &mut records, &mut prompt, &opts, linked);
             }
         }
         Ok((records, prompt))
     }
 
-    async fn pack_primary(
+    async fn pack_primary<'a>(
         &self,
         input: &SearchInput,
-        candidates: &[MemoryDocument],
+        candidates: &'a [MemoryDocument],
         head: Vec<MemoryDocument>,
         budget: usize,
         inject_context: bool,
-    ) -> DomainResult<Primary> {
+    ) -> DomainResult<Primary<'a>> {
         let has_derived = head
             .iter()
             .any(|d| !matches!(d.memory_type, MemoryType::KeyMemory | MemoryType::Segment));
@@ -225,14 +236,14 @@ impl MemoryEngine {
         Ok(wf)
     }
 
-    async fn pack_injection_window(
+    async fn pack_injection_window<'a>(
         &self,
         input: &SearchInput,
-        candidates: &[MemoryDocument],
+        candidates: &'a [MemoryDocument],
         mut head: Vec<MemoryDocument>,
         budget: usize,
         inject_context: bool,
-    ) -> DomainResult<Primary> {
+    ) -> DomainResult<Primary<'a>> {
         if inject_context {
             cap_complementary_derived(input, &mut head, candidates, budget);
         }

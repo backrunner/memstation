@@ -334,10 +334,27 @@ unchanged. Linked blocks can contain replies and keep their own headings.
 The renderer records the generated headings and their byte positions.
 It verifies the entire set of replacements in each section before
 shortening it. Earlier selections pay for full headings. After shortening
-them, the gateway makes at most one more pass over verified partial
-excerpts for directly matching user messages. It reserves each new group
-at full size and stops after rendering it. The shorter output cannot
-trigger another search or an unbounded series of additions.
+them, the gateway can add directly matching user messages from verified
+partial excerpts. It reserves each new group at full size.
+
+### Restoring order across excerpt groups
+
+Several passes can select different messages from one conversation.
+The gateway checks the exact text of the final run of dated user groups.
+Within that run it can combine groups at their first occurrence when
+their source scope, positive conversation revision, timestamp and UTC
+offset agree. Each position must be unique. The lines appear in original
+message order under one clock that lists the selected positions. An
+undated group or a linked block separates runs. No source record moves.
+
+If this layout saves space, the gateway checks the remaining direct
+matches once. Only a verified partial segment in a newly compacted group
+can contribute a message with the same timestamp and offset. The message
+must match a query term that the other visible quotes from that segment
+do not cover. The position in the shared clock and the full attributed
+line must fit in the bytes and words saved by grouping. The gateway checks
+both limits before updating the text and source links together. This step
+makes no storage or model request.
 
 ### Linked originals
 

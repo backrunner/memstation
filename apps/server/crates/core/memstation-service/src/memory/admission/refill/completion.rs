@@ -328,7 +328,14 @@ async fn shared_primary_clocks_preserve_literal_lines_and_exact_views() {
         assert!(!initial.prompt.contains(case["shared"].as_str().unwrap()));
         let stamp = format_group_stamp(&pool[0], 2);
         let (views, text) = engine
-            .pack_injection(&input, engine.now().date_naive(), pool, head, 2048, true)
+            .pack_injection(
+                &input,
+                engine.now().date_naive(),
+                pool.clone(),
+                head,
+                2048,
+                true,
+            )
             .await
             .unwrap();
         assert_eq!(views, initial.records);
@@ -354,7 +361,8 @@ async fn shared_primary_clocks_preserve_literal_lines_and_exact_views() {
 #[test]
 fn deferred_clock_never_replaces_an_unrelated_or_shifted_section() {
     let f = fixture();
-    let reserve = |doc: &MemoryDocument| {
+    fn reserve(doc: &MemoryDocument) -> (Vec<MemoryDocument>, String, Option<ClockPatch<'_>>) {
+        let f = fixture();
         let mut views = vec![source("lead", &[f["primary"].clone()])];
         let mut prompt = build_injection_system_prompt(&views);
         let clocks = supplement_injection(
@@ -366,9 +374,10 @@ fn deferred_clock_never_replaces_an_unrelated_or_shifted_section() {
             None,
         );
         (views, prompt, clocks)
-    };
+    }
     // This larger fixture includes a fourth, undated message in the primary section.
-    let (views, _, missing) = reserve(&original());
+    let undated = original();
+    let (views, _, missing) = reserve(&undated);
     assert_eq!(views[1].metadata["excerpt_sequences"], json!([1, 3, 4]));
     assert!(missing.is_none());
 
@@ -405,13 +414,19 @@ fn fully_timed_groups_recover_space_only_after_the_last_reservation() {
     use crate::memory::user_turns::complete_after_compaction;
     let f = fixture();
     let case = &f["dated_groups"];
+    // Both missing turns must cost the same so neither fits the shortfall.
+    assert_eq!(
+        case["first_update"].as_str().unwrap().len(),
+        case["later_update"].as_str().unwrap().len()
+    );
     let mut doc = source(
         "schedule",
         &[
             case["literal"].clone(),
             f["reply"].clone(),
             f["additional"].clone(),
-            case["extra"].clone(),
+            case["first_update"].clone(),
+            case["later_update"].clone(),
         ],
     );
     doc.revision = 1;
@@ -419,7 +434,7 @@ fn fully_timed_groups_recover_space_only_after_the_last_reservation() {
         .insert("session_started_at".into(), case["session"].clone());
     doc.metadata.insert(
         "message_times".into(),
-        json!({"1":case["message"],"3":case["message"],"4":case["message"]}),
+        json!({"1":case["message"],"3":case["message"],"4":case["message"],"5":case["message"]}),
     );
     let input = query(&doc);
     let pool = std::slice::from_ref(&doc);
@@ -462,9 +477,95 @@ fn fully_timed_groups_recover_space_only_after_the_last_reservation() {
     assert_eq!(prompt, shorter);
     let (views, text) = run(&prompt, exact.clone());
     assert_eq!(views[1].metadata["excerpt_sequences"], case["complete"]);
-    assert_eq!(text.matches(case["extra"].as_str().unwrap()).count(), 1);
-    assert_eq!(text.matches(case["heading"].as_str().unwrap()).count(), 2);
+    assert_eq!(
+        text.matches(case["first_update"].as_str().unwrap()).count(),
+        1
+    );
+    let heading = case["heading"].as_str().unwrap();
+    assert_eq!(json!(text.matches(heading).count()), case["split_headers"]);
     assert!(text.contains(case["literal"].as_str().unwrap()));
+    let mut joined = prompt.clone();
+    let mut final_views = records.clone();
+    let last = complete_after_compaction(
+        &input,
+        pool,
+        &mut final_views,
+        &mut joined,
+        &exact,
+        2..2,
+        true,
+    );
+    assert_eq!(joined, text);
+    let sections = [patch.sessions, last];
+    let mut edited = joined.replace(case["first_update"].as_str().unwrap(), "changed");
+    let original = edited.clone();
+    assert!(crate::memory::user_turns::join_dated_groups(&mut edited, &sections).is_none());
+    assert_eq!(edited, original);
+    let slots = crate::memory::user_turns::join_dated_groups(&mut joined, &sections).unwrap();
+    assert_eq!(views, final_views);
+    assert_eq!(
+        json!(joined.matches(heading).count()),
+        case["joined_headers"]
+    );
+    let shared = case["joined_clock"].as_str().unwrap();
+    assert!(joined.contains(shared));
+    assert!(joined.len() < text.len());
+    let restored = joined
+        .replacen(shared, "#1,#3=2024-02-16 Fri 13:42:00+02:00", 1)
+        .replacen(
+            "#4 user: ",
+            &format!("{heading}#4 2024-02-16 Fri 13:42:00+02:00 user: "),
+            1,
+        );
+    assert_eq!(restored, text);
+    let complete = joined
+        .replacen(shared, case["expanded_clock"].as_str().unwrap(), 1)
+        .replacen(
+            &format!("\n{MEMORY_READING_GUIDANCE}"),
+            &format!(
+                "#5 user: {}\n\n{MEMORY_READING_GUIDANCE}",
+                case["later_update"].as_str().unwrap()
+            ),
+            1,
+        );
+    let mut room = limits(2048);
+    room.max_bytes = complete.len();
+    room.max_estimated_tokens = estimate_evidence_tokens(&complete);
+    assert!(complete.len() <= text.len());
+    assert!(room.max_estimated_tokens <= estimate_evidence_tokens(&text));
+    let mut query = input.clone();
+    query.query = case["expanded_query"].as_str().unwrap().into();
+    let mut redundant = text.clone();
+    let mut preserved = views.clone();
+    let prior = crate::memory::user_turns::join_dated_groups(&mut redundant, &sections).unwrap();
+    prior.complete(&input, pool, &mut preserved, &mut redundant, &room, 2..2);
+    assert_eq!((redundant, preserved), (joined.clone(), views.clone()));
+    let mut altered = joined.replace(case["first_update"].as_str().unwrap(), "changed");
+    let mut unchanged = views.clone();
+    let saved = altered.clone();
+    slots.complete(&query, pool, &mut unchanged, &mut altered, &room, 2..2);
+    assert_eq!((altered, unchanged), (saved, views.clone()));
+    for (bytes, tokens, historical) in [(1, 0, false), (0, 1, false), (0, 0, true)] {
+        let mut bound = room.clone();
+        bound.max_bytes -= bytes;
+        bound.max_estimated_tokens -= tokens;
+        let mut guarded = query.clone();
+        if historical {
+            guarded.as_of = Some(chrono::Utc::now());
+        }
+        let (mut copy, mut shown) = (text.clone(), views.clone());
+        let planned = crate::memory::user_turns::join_dated_groups(&mut copy, &sections).unwrap();
+        planned.complete(&guarded, pool, &mut shown, &mut copy, &bound, 2..2);
+        assert_eq!((copy, shown), (joined.clone(), views.clone()));
+    }
+    let mut joined = text.clone();
+    let planned = crate::memory::user_turns::join_dated_groups(&mut joined, &sections).unwrap();
+    planned.complete(&query, pool, &mut final_views, &mut joined, &room, 2..2);
+    assert_eq!(joined, complete);
+    assert_eq!(
+        final_views[1].metadata["excerpt_sequences"],
+        case["expanded"]
+    );
     for bound in [
         EvidenceOptions {
             max_bytes: exact.max_bytes - 1,
@@ -476,6 +577,94 @@ fn fully_timed_groups_recover_space_only_after_the_last_reservation() {
         },
     ] {
         assert_eq!(run(&prompt, bound), (records.clone(), prompt.clone()));
+    }
+}
+
+#[test]
+fn joining_late_turns_respects_positions_source_boundaries_and_exact_times() {
+    use crate::memory::user_turns::{complete_after_compaction, join_dated_groups};
+    let f = fixture();
+    let case = &f["completion"];
+    for variant in [
+        "time",
+        "same_instant",
+        "fraction",
+        "missing",
+        "other_revision",
+    ] {
+        // The earlier line must exceed the first allowance even when undated.
+        let earlier = json!(case["earlier"].as_str().unwrap().repeat(2));
+        let mut doc = source(
+            "schedule",
+            &[earlier, f["reply"].clone(), case["later"].clone()],
+        );
+        doc.revision = 2;
+        doc.metadata.insert(
+            "message_times".into(),
+            json!({"1":case[if variant == "other_revision" { "time" } else { variant }],"3":case["time"]}),
+        );
+        doc.metadata
+            .insert("message_speakers".into(), json!({"1":1,"3":2}));
+        let input = query(&doc);
+        let pool = std::slice::from_ref(&doc);
+        let mut views = vec![source("lead", &[f["primary"].clone()])];
+        let mut prompt = build_injection_system_prompt(&views);
+        let mut opts = limits(2048);
+        opts.max_bytes = prompt.len()
+            + 1
+            + MEMORY_READING_GUIDANCE.len()
+            + "\n\nUser excerpts (conversation, date, position, replies omitted)\n".len()
+            + format_group_stamp(&doc, 2).len()
+            + format_excerpt_line(&doc, 3, quote(&doc, 3).1, 2).len();
+        let patch =
+            supplement_injection(&input, pool, &mut views, &mut prompt, &opts, None).unwrap();
+        assert_eq!(views[1].metadata["excerpt_sequences"], json!([3]));
+        assert!(patch.sessions.apply(&mut prompt, 0));
+        let boundary = prompt.find(MEMORY_READING_GUIDANCE).unwrap() - 1;
+        let mut later_doc = doc.clone();
+        if variant == "other_revision" {
+            later_doc.metadata.insert(
+                "source_conversation_revision".into(),
+                json!(
+                    doc.metadata["source_conversation_revision"]
+                        .as_i64()
+                        .unwrap()
+                        + 1
+                ),
+            );
+            views[1] = excerpt_view(&later_doc, vec![quote(&later_doc, 3)]);
+        }
+        let late = complete_after_compaction(
+            &input,
+            std::slice::from_ref(&later_doc),
+            &mut views,
+            &mut prompt,
+            &limits(2048),
+            2..2,
+            true,
+        );
+        assert_eq!(views[1].metadata["excerpt_sequences"], case["positions"]);
+        let before = prompt.clone();
+        let sections = [patch.sessions, late];
+        let mut linked = prompt.clone();
+        linked.insert_str(
+            boundary,
+            "\n\nRelated source excerpts (intervening turns omitted)\nassistant: preserved\n",
+        );
+        let keep = linked.clone();
+        assert!(join_dated_groups(&mut linked, &sections).is_none());
+        assert_eq!(linked, keep);
+        assert_eq!(
+            join_dated_groups(&mut prompt, &sections).is_some(),
+            variant == "time"
+        );
+        if variant == "time" {
+            assert!(prompt.contains(case["shared"].as_str().unwrap()));
+            assert!(prompt.find("#1 C2-P1").unwrap() < prompt.find("#3 C2-P2").unwrap());
+        } else {
+            assert_eq!(prompt, before);
+        }
+        assert!(prompt.contains(case["earlier"].as_str().unwrap()));
     }
 }
 
@@ -613,7 +802,14 @@ async fn session_fallback_is_local_to_the_generated_user_group() {
             .unwrap();
         let stamp = format_group_stamp(&pool[0], 2);
         let (views, text) = engine
-            .pack_injection(&input, engine.now().date_naive(), pool, head, 2048, true)
+            .pack_injection(
+                &input,
+                engine.now().date_naive(),
+                pool.clone(),
+                head,
+                2048,
+                true,
+            )
             .await
             .unwrap();
         assert_eq!(views, original.records);

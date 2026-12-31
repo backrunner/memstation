@@ -93,14 +93,14 @@ fn exchange<'a>(
     })
 }
 
-pub(super) fn rebalance(
+pub(super) fn rebalance<'a>(
     input: &SearchInput,
-    candidates: &[MemoryDocument],
+    candidates: &'a [MemoryDocument],
     (whole, excerpts): (&[MemoryDocument], &[MemoryDocument]),
     prompt: &str,
     guided: bool,
     render: Renderer,
-) -> Option<(Vec<MemoryDocument>, String, Option<ClockPatch>)> {
+) -> Option<(Vec<MemoryDocument>, String, Option<ClockPatch<'a>>)> {
     let first = whole
         .iter()
         .position(|d| d.memory_type == MemoryType::Segment)?;

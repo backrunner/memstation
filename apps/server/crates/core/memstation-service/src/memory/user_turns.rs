@@ -18,7 +18,9 @@ use super::timeline::{
 use crate::conversation::MessageSpan;
 
 mod exchanges;
+mod layout;
 mod refill;
+pub(super) use layout::{SessionLabels, join_dated_groups};
 pub(super) use refill::{complete_after_compaction, refill_user_turns};
 
 type RequiredTurns<'a> = HashSet<(SourceKey<'a>, &'a str, i32)>;
@@ -29,14 +31,14 @@ const HEADER: &str = "\n\nUser excerpts (conversation, date, position, replies o
 
 /// First establish the affordable whole-record window and its spare excerpts.
 /// An exchange may only yield space if its original user turns fit as well.
-pub(super) fn supplement_injection(
+pub(super) fn supplement_injection<'a>(
     input: &SearchInput,
-    candidates: &[MemoryDocument],
+    candidates: &'a [MemoryDocument],
     selected: &mut Vec<MemoryDocument>,
     prompt: &mut String,
     opts: &EvidenceOptions,
     under_pressure: Option<Renderer>,
-) -> Option<ClockPatch> {
+) -> Option<ClockPatch<'a>> {
     let body = prompt.strip_suffix(MEMORY_FOOTER)?;
     let offset = body.len();
     let mut space = Space::remaining(prompt, opts);
@@ -146,14 +148,14 @@ fn pack_turns<'a>(
 
 /// A replacement for one generated section. Earlier selections pay the full
 /// reservation, including links, even when a shorter rendering is possible.
-pub(super) struct ClockPatch {
+pub(super) struct ClockPatch<'a> {
     offset: usize,
     reserved: String,
     compact: String,
-    pub(super) sessions: SessionLabels,
+    pub(super) sessions: SessionLabels<'a>,
 }
 
-impl ClockPatch {
+impl ClockPatch<'_> {
     pub(super) fn apply(&self, prompt: &mut String, prefix_savings: usize) -> bool {
         let Some(start) = self.offset.checked_sub(prefix_savings) else {
             return false;
@@ -169,64 +171,12 @@ impl ClockPatch {
     }
 }
 
-/// Final layout edits. Only a renderer can register a group header. A
-/// quotation may itself contain any number of identical-looking labels.
-#[derive(Default)]
-pub(super) struct SessionLabels(Vec<(usize, String, usize)>);
-
-impl SessionLabels {
-    fn record(&mut self, groups: &[ConversationTurns<'_>], mut offset: usize) {
-        for group in groups {
-            if group
-                .turns
-                .iter()
-                .all(|(t, _)| message_time(t.doc, t.sequence).is_some())
-                && let Some((stamp, _)) = group.stamp.split_once("]\n")
-            {
-                let number = group.turns[0].0.conversation_number;
-                self.0.push((offset, format!("{stamp}]\n"), number));
-            }
-            offset += group.stamp.len()
-                + group
-                    .turns
-                    .iter()
-                    .map(|(_, line)| line.len())
-                    .sum::<usize>();
-        }
-    }
-
-    /// Rebuild the suffix in one pass. Commit only if every generated
-    /// stamp is still at its expected position after earlier compaction.
-    pub(super) fn apply(&self, prompt: &mut String, prefix_savings: usize) -> bool {
-        let Some(first) = self.0.first().and_then(|v| v.0.checked_sub(prefix_savings)) else {
-            return false;
-        };
-        let mut cursor = first;
-        let mut suffix = String::with_capacity(prompt.len().saturating_sub(first));
-        for (offset, stamp, number) in &self.0 {
-            let start = offset - prefix_savings;
-            let Some(text) = prompt.get(cursor..start) else {
-                return false;
-            };
-            cursor = start + stamp.len();
-            if prompt.get(start..cursor) != Some(stamp.as_str()) {
-                return false;
-            }
-            suffix.push_str(text);
-            let _ = writeln!(suffix, "\n[C{number}]");
-        }
-        suffix.push_str(&prompt[cursor..]);
-        prompt.replace_range(first.., &suffix);
-        true
-    }
-}
-
-fn append_reserved(
+fn append_reserved<'a>(
     candidates: &[MemoryDocument],
-    mut groups: Vec<ConversationTurns<'_>>,
+    mut groups: Vec<ConversationTurns<'a>>,
     prompt: &mut String,
     offset: usize,
-) -> (Vec<MemoryDocument>, Option<ClockPatch>) {
+) -> (Vec<MemoryDocument>, Option<ClockPatch<'a>>) {
     // Retain the exact typed lines before compacting. Never infer a section
     // boundary from a speaker label or timestamp in an original quotation.
     let mut reserved = String::new();
@@ -244,7 +194,7 @@ fn append_reserved(
     let mut sessions = SessionLabels::default();
     sessions.record(&groups, offset + HEADER.len());
     let (compact, views) = render_turns(candidates, groups, HEADER);
-    let clocks = ((compact.len() < reserved.len() || !sessions.0.is_empty())
+    let clocks = ((compact.len() < reserved.len() || sessions.has_dated_groups())
         && word_count(&compact) <= word_count(&reserved))
     .then_some(ClockPatch {
         offset,

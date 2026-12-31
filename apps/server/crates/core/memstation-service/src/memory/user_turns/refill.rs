@@ -1,18 +1,18 @@
 use super::*;
 use crate::memory::timeline::whole_records;
 
-mod completion;
+pub(super) mod completion;
 
 /// The first pass protects space for linked originals. Spend any remaining
 /// room on direct matches without displacing a previously admitted turn.
-pub(in crate::memory) fn refill_user_turns(
+pub(in crate::memory) fn refill_user_turns<'a>(
     input: &SearchInput,
-    candidates: &[MemoryDocument],
+    candidates: &'a [MemoryDocument],
     selected: &mut Vec<MemoryDocument>,
     prompt: &mut String,
     opts: &EvidenceOptions,
     linked_count: usize,
-) -> SessionLabels {
+) -> SessionLabels<'a> {
     let mut labels = SessionLabels::default();
     let Some(start) = selected.len().checked_sub(linked_count) else {
         return labels;
@@ -77,7 +77,7 @@ pub(in crate::memory) fn refill_user_turns(
     labels
 }
 
-fn insertion_offset(
+pub(super) fn insertion_offset(
     input: &SearchInput,
     candidates: &[MemoryDocument],
     selected: &[MemoryDocument],
@@ -109,17 +109,18 @@ fn insertion_offset(
 
 /// An initial excerpt may now have room for another original statement.
 /// Keep the linked range from before the first refill appended any views.
-pub(in crate::memory) fn complete_after_compaction(
+pub(in crate::memory) fn complete_after_compaction<'a>(
     input: &SearchInput,
-    candidates: &[MemoryDocument],
+    candidates: &'a [MemoryDocument],
     selected: &mut [MemoryDocument],
     prompt: &mut String,
     opts: &EvidenceOptions,
     linked: std::ops::Range<usize>,
     appended: bool,
-) {
+) -> SessionLabels<'a> {
+    let mut labels = SessionLabels::default();
     let Some(offset) = insertion_offset(input, candidates, selected, prompt, &linked) else {
-        return;
+        return labels;
     };
     let heading = if !linked.is_empty() && !appended {
         HEADER
@@ -128,9 +129,8 @@ pub(in crate::memory) fn complete_after_compaction(
     };
     let space = Space::remaining(prompt, opts).after(heading);
     if !space.can_fit_line("user: x".len(), true) {
-        return;
+        return labels;
     }
-    let mut labels = SessionLabels::default();
     let extra = completion::extend(
         input,
         candidates,
@@ -144,6 +144,7 @@ pub(in crate::memory) fn complete_after_compaction(
         prompt.insert_str(offset, &extra);
         labels.apply(prompt, 0);
     }
+    labels
 }
 
 fn eligible_source(doc: &MemoryDocument) -> bool {
@@ -155,21 +156,28 @@ fn eligible_source(doc: &MemoryDocument) -> bool {
         && doc.source_refs.iter().all(|r| r.span.is_none())
 }
 
+pub(super) fn same_clock(time: chrono::DateTime<chrono::FixedOffset>, turn: Turn<'_>) -> bool {
+    message_time(turn.doc, turn.sequence)
+        .is_some_and(|other| other == time && other.offset() == time.offset())
+}
+
 /// The reservation used individual timestamps. Only after selection can
 /// a group share one clock. List sparse positions without implying a range.
-pub(super) fn share_excerpt_clock(group: &mut ConversationTurns<'_>) {
+pub(super) fn share_excerpt_clock(group: &mut ConversationTurns<'_>) -> bool {
     if group.turns.len() < 2 {
-        return;
+        return false;
     }
     let first = group.turns[0].0;
     let Some(time) = message_time(first.doc, first.sequence) else {
-        return;
+        return false;
     };
-    if !group.turns.iter().skip(1).all(|(t, _)| {
-        message_time(t.doc, t.sequence)
-            .is_some_and(|other| other == time && other.offset() == time.offset())
-    }) {
-        return;
+    if !group
+        .turns
+        .iter()
+        .skip(1)
+        .all(|(t, _)| same_clock(time, *t))
+    {
+        return false;
     }
     for (i, (t, line)) in group.turns.iter_mut().enumerate() {
         if i > 0 {
@@ -185,6 +193,7 @@ pub(super) fn share_excerpt_clock(group: &mut ConversationTurns<'_>) {
         );
     }
     let _ = writeln!(group.stamp, "={}", time.format("%Y-%m-%d %a %H:%M:%S%:z"));
+    true
 }
 
 /// Match the verified sequence to its message, including multipart sources.

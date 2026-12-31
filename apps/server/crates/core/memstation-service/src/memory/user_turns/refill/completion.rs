@@ -3,15 +3,35 @@
 use super::*;
 use std::ops::Range;
 
-pub(super) fn extend(
+pub(super) fn extend<'a>(
     input: &SearchInput,
-    candidates: &[MemoryDocument],
+    candidates: &'a [MemoryDocument],
     selected: &mut [MemoryDocument],
     linked: Range<usize>,
     space: Space,
     heading: &str,
-    (labels, offset): (&mut SessionLabels, usize),
+    (labels, offset): (&mut SessionLabels<'a>, usize),
 ) -> String {
+    let remaining = matches(input, candidates, selected, linked, space.bytes);
+    let groups = select_turns(&remaining.turns, space, 0);
+    labels.record(&groups, offset + heading.len());
+    let (text, additions) = render_groups(groups, heading);
+    remaining.commit(candidates, selected, additions);
+    text
+}
+
+pub(in crate::memory::user_turns) struct Matches<'a> {
+    pub(in crate::memory::user_turns) turns: Vec<Turn<'a>>,
+    views: HashMap<&'a str, (usize, usize, ExcerptParts<'a>)>,
+}
+
+pub(in crate::memory::user_turns) fn matches<'a>(
+    input: &SearchInput,
+    candidates: &'a [MemoryDocument],
+    selected: &[MemoryDocument],
+    linked: Range<usize>,
+    bytes: usize,
+) -> Matches<'a> {
     let whole = whole_records(selected);
     let mut verified = HashMap::new();
     for (index, view) in selected.iter().enumerate().skip(whole.len()) {
@@ -35,12 +55,15 @@ pub(super) fn extend(
         }
     }
     if verified.is_empty() {
-        return String::new();
+        return Matches {
+            turns: Vec::new(),
+            views: verified,
+        };
     }
 
     // Keep the original rank and conversation numbers, even for documents
     // that supplied no lines. The same exclusions apply across every section.
-    let mut turns = collect_turns(input, candidates, whole, space.bytes, |doc| {
+    let mut turns = collect_turns(input, candidates, whole, bytes, |doc| {
         verified.contains_key(doc.node_id.as_str())
     });
     retain_new_matches(&mut turns, selected, &input.query);
@@ -51,18 +74,33 @@ pub(super) fn extend(
         weigh_direct_matches(&mut turns, &input.query);
         turns.sort_by(|a, b| b.priority.total_cmp(&a.priority));
     }
-    let groups = select_turns(&turns, space, 0);
-    labels.record(&groups, offset + heading.len());
-    let (text, mut additions) = render_groups(groups, heading);
-    for (rank, index, mut parts) in verified.into_values() {
-        let Some(extra) = additions.remove(&rank) else {
-            continue;
-        };
-        parts.extend(extra);
-        parts.sort_unstable_by_key(|&(seq, _)| seq);
-        selected[index] = excerpt_view(&candidates[rank], parts);
+    Matches {
+        turns,
+        views: verified,
     }
-    text
+}
+
+impl<'a> Matches<'a> {
+    pub(in crate::memory::user_turns) fn shown(&self, turn: Turn<'a>) -> &[(i32, &'a str)] {
+        // Only verified partial views supply candidates to this collection.
+        &self.views[turn.doc.node_id.as_str()].2
+    }
+
+    pub(in crate::memory::user_turns) fn commit(
+        self,
+        candidates: &[MemoryDocument],
+        selected: &mut [MemoryDocument],
+        mut additions: HashMap<usize, ExcerptParts<'a>>,
+    ) {
+        for (rank, index, mut parts) in self.views.into_values() {
+            let Some(extra) = additions.remove(&rank) else {
+                continue;
+            };
+            parts.extend(extra);
+            parts.sort_unstable_by_key(|&(seq, _)| seq);
+            selected[index] = excerpt_view(&candidates[rank], parts);
+        }
+    }
 }
 
 fn unique_match<'a>(

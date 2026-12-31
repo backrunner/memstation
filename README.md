@@ -136,7 +136,9 @@ Each injection resolves one generation and shares the query embedding and
 entity lookup across its searches. Each search still applies its own type
 filters and limits. Conversation expansion and fact revision lookup run in
 batches. Fact scores follow verified revisions of the same key, subject and
-applicability.
+applicability. When several passes select dated user messages from the same
+conversation, the gateway can [restore their original order](docs/architecture/memory-processing.md#restoring-order-across-excerpt-groups)
+and use the space saved by a shared timestamp for additional verified quotes.
 The [evaluation guide](apps/server/tests/eval/README.md#observed-history-replay)
 describes how to measure evidence gained, replies omitted and reader cost.
 

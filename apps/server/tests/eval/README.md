@@ -793,6 +793,23 @@ session labels and compare the entire prompt and ordered records.
 Keep linked blocks intact. Assess further additions independently with
 one-unit byte and token shortfalls and the same 24 retrieval smoke cases.
 
+For the final layout, compare the same selected records and source mappings
+before and after joining dated groups. In the smoke fixture, positions 1,
+3 and 4 share a single clock and one heading. Restore both original headings
+and require byte-for-byte recovery of all lines, including literal labels.
+Check out-of-order additions, duplicate positions, other source revisions,
+UTC offsets, fractional seconds, undated turns and an intervening linked
+reply. Only the trailing user section can change. Measure any further
+selection separately and require every earlier position to remain visible.
+In the combined fixture the next verified quote extends that same clock
+to position 5. Charge the full attributed line and the extra position in
+the clock label. A one-byte or one-token shortfall, a historical filter
+or an altered section must leave both the text and the references intact.
+The added line must cover a new query term for this segment. Compare
+the original query with the expanded query and verify that the original
+byte count and word count never increase, even when the request allows
+more context. Check both against the version with unrestricted additions.
+
 Compare budget changes separately from changes to selection. For every
 window size, report complete evidence sets, newly visible and lost
 positions, gains and regressions by group and required set size, and the
