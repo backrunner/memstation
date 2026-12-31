@@ -775,6 +775,9 @@ text, stale revisions, scope and one-unit shortfalls under each limit.
 With space for only one additional quote, test that a distinctive term
 can outweigh a shared term and that ties keep the original source order.
 Report these choices separately from changes to the initial retrieval.
+Include a fully quoted source before a partial one. The complete view must
+keep its original alias and references. Verify the alias and message parts
+of the next source and reject stale or malformed spans on a second pass.
 
 Check the initial user section after all earlier selections have finished.
 It must be possible to expand its shared timestamps to reproduce every

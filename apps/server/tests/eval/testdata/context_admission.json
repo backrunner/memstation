@@ -33,6 +33,7 @@
       "mixed_labels": 1
     },
     "completion": {
+      "after_complete": "C3-P1 user:",
       "common": "Orchard crews checked the gate.",
       "specific": "The orchard delivery included saffron for the farm stand.",
       "specific_query": "orchard saffron",

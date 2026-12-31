@@ -117,7 +117,9 @@ fn pack_turns<'a>(
         return Vec::new();
     }
 
-    let mut turns = collect_turns(input, candidates, primary, bytes, |_| true);
+    let mut turns = collect_turns(candidates, primary, bytes, |_, doc| {
+        quotable_spans(input, doc)
+    });
     // A first turn must pay for a conversation stamp. Only skip the whole
     // ranking pass: even an unaffordable turn can influence a neighbour's score.
     if !turns.iter().any(|turn| space.can_start(turn.quote)) {
@@ -627,11 +629,10 @@ fn select_turns<'a>(
 }
 
 fn collect_turns<'a>(
-    input: &SearchInput,
     candidates: &'a [MemoryDocument],
     primary: &[MemoryDocument],
     bytes: usize,
-    eligible: impl Fn(&MemoryDocument) -> bool,
+    mut verified: impl FnMut(usize, &MemoryDocument) -> Vec<MessageSpan>,
 ) -> Vec<Turn<'a>> {
     // Resolve the full source key once per document. Request-local numbers
     // preserve revision and scope boundaries in every per-turn lookup.
@@ -665,14 +666,13 @@ fn collect_turns<'a>(
         // turns will be omitted, so speaker labels agree with the primary text.
         let next = aliases.len() + 1;
         let number = *aliases.entry(source_key(doc)).or_insert(next);
-        if !eligible(doc)
-            || primary
-                .iter()
-                .any(|m| !m.node_id.is_empty() && m.node_id == doc.node_id)
+        if primary
+            .iter()
+            .any(|m| !m.node_id.is_empty() && m.node_id == doc.node_id)
         {
             continue;
         }
-        for span in quotable_spans(input, doc) {
+        for span in verified(rank, doc) {
             if span.end - span.start > bytes || !seen.insert((number, span.sequence)) {
                 continue;
             }

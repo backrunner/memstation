@@ -829,3 +829,66 @@ async fn session_fallback_is_local_to_the_generated_user_group() {
         assert_eq!(restored, original.prompt);
     }
 }
+
+#[test]
+fn complete_views_keep_their_place_before_a_partial_source() {
+    let f = fixture();
+    let mut full = source("complete", &[f["additional"].clone()]);
+    full.revision = 1;
+    let doc = original();
+    let input = query(&doc);
+    let (mut records, mut text) = prior(&doc);
+    let whole = excerpt_view(&full, vec![quote(&full, 1)]);
+    let previous = format!(
+        "{}{}",
+        format_group_stamp(&doc, 2),
+        format_excerpt_line(&doc, 3, quote(&doc, 3).1, 2)
+    );
+    let current = format!(
+        "{}{}{}{}",
+        format_group_stamp(&full, 2),
+        format_excerpt_line(&full, 1, quote(&full, 1).1, 2),
+        format_group_stamp(&doc, 3),
+        format_excerpt_line(&doc, 3, quote(&doc, 3).1, 3)
+    );
+    text = text.replace(&previous, &current);
+    records.insert(1, whole.clone());
+    for invalid in [true, false] {
+        let mut partial = doc.clone();
+        if invalid {
+            partial.metadata.get_mut("user_turn_spans").unwrap()[0]["end"] = json!(0);
+        }
+        let mut selected = records.clone();
+        let mut prompt = text.clone();
+        let candidates = [full.clone(), partial];
+        refill_user_turns(
+            &input,
+            &candidates,
+            &mut selected,
+            &mut prompt,
+            &limits(2048),
+            0,
+        );
+        if invalid {
+            assert_eq!(selected, records);
+            assert_eq!(prompt, text);
+            continue;
+        }
+        assert_eq!(selected[1], whole);
+        assert_eq!(
+            selected[2],
+            excerpt_view(&doc, vec![quote(&doc, 1), quote(&doc, 3)])
+        );
+        assert!(prompt.contains(f["completion"]["after_complete"].as_str().unwrap()));
+        let completed = (selected.clone(), prompt.clone());
+        refill_user_turns(
+            &input,
+            &candidates,
+            &mut selected,
+            &mut prompt,
+            &limits(2048),
+            0,
+        );
+        assert_eq!((selected, prompt), completed);
+    }
+}

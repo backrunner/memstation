@@ -22,7 +22,13 @@ pub(super) fn extend<'a>(
 
 pub(in crate::memory::user_turns) struct Matches<'a> {
     pub(in crate::memory::user_turns) turns: Vec<Turn<'a>>,
-    views: HashMap<&'a str, (usize, usize, ExcerptParts<'a>)>,
+    views: HashMap<usize, PartialView<'a>>,
+}
+
+struct PartialView<'a> {
+    index: usize,
+    parts: ExcerptParts<'a>,
+    spans: Vec<MessageSpan>,
 }
 
 pub(in crate::memory::user_turns) fn matches<'a>(
@@ -50,8 +56,8 @@ pub(in crate::memory::user_turns) fn matches<'a>(
         {
             continue;
         }
-        if let Some(parts) = verified_parts(input, doc, view) {
-            verified.insert(doc.node_id.as_str(), (rank, index, parts));
+        if let Some(partial) = verified_parts(input, doc, view, index) {
+            verified.insert(rank, partial);
         }
     }
     if verified.is_empty() {
@@ -63,10 +69,17 @@ pub(in crate::memory::user_turns) fn matches<'a>(
 
     // Keep the original rank and conversation numbers, even for documents
     // that supplied no lines. The same exclusions apply across every section.
-    let mut turns = collect_turns(input, candidates, whole, bytes, |doc| {
-        verified.contains_key(doc.node_id.as_str())
+    // Both passes walk the same immutable candidates. Consume the exact
+    // spans that proved each view, including the already quoted positions.
+    let mut turns = collect_turns(candidates, whole, bytes, |rank, _| {
+        verified
+            .get_mut(&rank)
+            .map(|view| std::mem::take(&mut view.spans))
+            .unwrap_or_default()
     });
-    retain_new_matches(&mut turns, selected, &input.query);
+    if !turns.is_empty() {
+        retain_new_matches(&mut turns, selected, &input.query);
+    }
     // A high-ranked segment may already have supplied its strongest quote.
     // Compare the remaining turns directly. Stable ties retain source rank
     // and position, including queries with only ubiquitous terms.
@@ -83,7 +96,7 @@ pub(in crate::memory::user_turns) fn matches<'a>(
 impl<'a> Matches<'a> {
     pub(in crate::memory::user_turns) fn shown(&self, turn: Turn<'a>) -> &[(i32, &'a str)] {
         // Only verified partial views supply candidates to this collection.
-        &self.views[turn.doc.node_id.as_str()].2
+        &self.views[&turn.rank].parts
     }
 
     pub(in crate::memory::user_turns) fn commit(
@@ -92,13 +105,14 @@ impl<'a> Matches<'a> {
         selected: &mut [MemoryDocument],
         mut additions: HashMap<usize, ExcerptParts<'a>>,
     ) {
-        for (rank, index, mut parts) in self.views.into_values() {
+        for (rank, view) in self.views {
             let Some(extra) = additions.remove(&rank) else {
                 continue;
             };
+            let mut parts = view.parts;
             parts.extend(extra);
             parts.sort_unstable_by_key(|&(seq, _)| seq);
-            selected[index] = excerpt_view(&candidates[rank], parts);
+            selected[view.index] = excerpt_view(&candidates[rank], parts);
         }
     }
 }
@@ -120,22 +134,29 @@ fn verified_parts<'a>(
     input: &SearchInput,
     doc: &'a MemoryDocument,
     view: &MemoryDocument,
-) -> Option<ExcerptParts<'a>> {
+    index: usize,
+) -> Option<PartialView<'a>> {
     let shown = view.metadata.get("excerpt_sequences")?.as_array()?;
-    let spans = quotable_spans(input, doc);
-    if shown.is_empty() || shown.len() >= spans.len() {
+    // Verification accepts the entire array or rejects it. Its raw length
+    // can rule out an extension, but can never authorize a quote.
+    if shown.is_empty() || shown.len() >= doc.metadata.get("user_turn_spans")?.as_array()?.len() {
         return None;
     }
+    let spans = quotable_spans(input, doc);
     // Walk source spans monotonically. Quoted text can itself contain
     // delimiters, speaker labels or other copies of the same message.
-    let mut spans = spans.into_iter();
+    let mut remaining = spans.iter();
     let mut parts = Vec::with_capacity(shown.len());
     for value in shown {
         let sequence = i32::try_from(value.as_i64()?).ok()?;
-        let span = spans.find(|s| s.sequence == sequence)?;
+        let span = remaining.find(|s| s.sequence == sequence)?;
         parts.push((sequence, &doc.content[span.start..span.end]));
     }
     // Exact reconstruction also checks source scope, both revisions,
     // all message parts and the visible clock and speaker metadata.
-    (excerpt_view(doc, parts.clone()) == *view).then_some(parts)
+    (excerpt_view(doc, parts.clone()) == *view).then_some(PartialView {
+        index,
+        parts,
+        spans,
+    })
 }

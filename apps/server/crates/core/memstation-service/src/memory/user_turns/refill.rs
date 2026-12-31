@@ -36,11 +36,16 @@ pub(in crate::memory) fn refill_user_turns<'a>(
         return labels;
     }
 
-    let mut turns = collect_turns(input, candidates, whole, space.bytes, |doc| {
-        eligible_source(doc)
+    let mut turns = collect_turns(candidates, whole, space.bytes, |_, doc| {
+        if eligible_source(doc)
             && !selected
                 .iter()
                 .any(|s| s.id == doc.id || s.node_id == doc.node_id)
+        {
+            quotable_spans(input, doc)
+        } else {
+            Vec::new()
+        }
     });
     if !turns.is_empty() {
         retain_new_matches(&mut turns, selected, &input.query);
