@@ -317,11 +317,27 @@ offsets agree within a group. It replaces only the exact section it rendered,
 adjusting its position for any shortening of the whole-record prefix.
 Text that looks like a label inside a quote has no effect on this step.
 
-When that replacement frees space, one final pass can append missing
+When that replacement frees space, the gateway can append missing
 user statements from verified excerpts. It reuses the same eligibility
 checks, ranking and limits. The original linked positions stay protected
 even if new records have since been appended. When linked replies still
 end the section, the next user statement must also pay for a new heading.
+
+In the final gateway prompt, a user excerpt group uses a short heading
+such as `[C2]` when every quoted message has a valid timestamp. The
+individual or shared message times remain visible. A single missing or
+invalid time keeps the session date or its unavailable label for that
+group. This matters when a historical conversation was imported later.
+The stored session time, ordering, speaker aliases and source links stay
+unchanged. Linked blocks can contain replies and keep their own headings.
+
+The renderer records the generated headings and their byte positions.
+It verifies the entire set of replacements in each section before
+shortening it. Earlier selections pay for full headings. After shortening
+them, the gateway makes at most one more pass over verified partial
+excerpts for directly matching user messages. It reserves each new group
+at full size and stops after rendering it. The shorter output cannot
+trigger another search or an unbounded series of additions.
 
 ### Linked originals
 

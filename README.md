@@ -99,6 +99,9 @@ flowchart LR
    Both sections use the same conversation labels. When several quotes
    share a timestamp, the gateway can use the saved space for missing
    user statements from the same source without dropping earlier evidence.
+   User excerpts show a session date only when a message in the group
+   lacks its own timestamp. This keeps the dates of imported conversations
+   separate from the dates of the original statements.
    The [storage checks](docs/guides/ci.md#storage-contracts)
    cover both source visibility and follow-up reads. Manager exposes the source,
    history and editing controls.

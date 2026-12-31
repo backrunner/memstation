@@ -326,6 +326,7 @@ async fn shared_primary_clocks_preserve_literal_lines_and_exact_views() {
             case["positions"]
         );
         assert!(!initial.prompt.contains(case["shared"].as_str().unwrap()));
+        let stamp = format_group_stamp(&pool[0], 2);
         let (views, text) = engine
             .pack_injection(&input, engine.now().date_naive(), pool, head, 2048, true)
             .await
@@ -340,8 +341,12 @@ async fn shared_primary_clocks_preserve_literal_lines_and_exact_views() {
             );
             assert!(text.len() < initial.prompt.len());
             assert!(estimate_evidence_tokens(&text) <= estimate_evidence_tokens(&initial.prompt));
-        } else {
+        } else if variant == "missing" {
             assert_eq!(text, initial.prompt);
+        } else {
+            let short = f["dated_groups"]["heading"].as_str().unwrap();
+            assert_eq!(text, initial.prompt.replacen(&stamp, short, 1));
+            assert!(!text.contains(case["shared"].as_str().unwrap()));
         }
     }
 }
@@ -396,6 +401,85 @@ fn deferred_clock_never_replaces_an_unrelated_or_shifted_section() {
 }
 
 #[test]
+fn fully_timed_groups_recover_space_only_after_the_last_reservation() {
+    use crate::memory::user_turns::complete_after_compaction;
+    let f = fixture();
+    let case = &f["dated_groups"];
+    let mut doc = source(
+        "schedule",
+        &[
+            case["literal"].clone(),
+            f["reply"].clone(),
+            f["additional"].clone(),
+            case["extra"].clone(),
+        ],
+    );
+    doc.revision = 1;
+    doc.metadata
+        .insert("session_started_at".into(), case["session"].clone());
+    doc.metadata.insert(
+        "message_times".into(),
+        json!({"1":case["message"],"3":case["message"],"4":case["message"]}),
+    );
+    let input = query(&doc);
+    let pool = std::slice::from_ref(&doc);
+    let mut records = vec![source("lead", &[f["primary"].clone()])];
+    let mut prompt = build_injection_system_prompt(&records);
+    // Reserve exactly the first two lines. The third is affordable only
+    // after the group no longer needs the session fallback.
+    let group = format_group_stamp(&doc, 2);
+    let line = |n| format_excerpt_line(&doc, n, quote(&doc, n).1, 2);
+    let mut opts = limits(2048);
+    opts.max_bytes = prompt.len()
+        + 1
+        + MEMORY_READING_GUIDANCE.len()
+        + "\n\nUser excerpts (conversation, date, position, replies omitted)\n".len()
+        + group.len()
+        + line(1).len()
+        + line(3).len();
+    let patch = supplement_injection(&input, pool, &mut records, &mut prompt, &opts, None).unwrap();
+    assert_eq!(records[1].metadata["excerpt_sequences"], case["shown"]);
+    assert!(patch.apply(&mut prompt, 0));
+    let mut changed = format!("!{prompt}");
+    let unchanged = changed.clone();
+    assert!(!patch.sessions.apply(&mut changed, 0));
+    assert_eq!(changed, unchanged);
+    let mut exact = limits(2048);
+    let shorter = prompt.replacen(&group, case["heading"].as_str().unwrap(), 1);
+    let reservation = format!("{shorter}{group}{}", line(4));
+    exact.max_bytes = reservation.len();
+    exact.max_estimated_tokens = estimate_evidence_tokens(&reservation);
+    let run = |text: &str, limits: EvidenceOptions| {
+        let (mut views, mut text) = (records.clone(), text.to_owned());
+        complete_after_compaction(&input, pool, &mut views, &mut text, &limits, 2..2, true);
+        (views, text)
+    };
+    assert_eq!(
+        run(&prompt, exact.clone()),
+        (records.clone(), prompt.clone())
+    );
+    assert!(patch.sessions.apply(&mut prompt, 0));
+    assert_eq!(prompt, shorter);
+    let (views, text) = run(&prompt, exact.clone());
+    assert_eq!(views[1].metadata["excerpt_sequences"], case["complete"]);
+    assert_eq!(text.matches(case["extra"].as_str().unwrap()).count(), 1);
+    assert_eq!(text.matches(case["heading"].as_str().unwrap()).count(), 2);
+    assert!(text.contains(case["literal"].as_str().unwrap()));
+    for bound in [
+        EvidenceOptions {
+            max_bytes: exact.max_bytes - 1,
+            ..exact.clone()
+        },
+        EvidenceOptions {
+            max_estimated_tokens: exact.max_estimated_tokens - 1,
+            ..exact.clone()
+        },
+    ] {
+        assert_eq!(run(&prompt, bound), (records.clone(), prompt.clone()));
+    }
+}
+
+#[test]
 fn recovered_room_keeps_the_original_linked_range_and_rejects_time_filters() {
     use crate::memory::user_turns::complete_after_compaction;
     let f = fixture();
@@ -434,4 +518,118 @@ fn recovered_room_keeps_the_original_linked_range_and_rejects_time_filters() {
     let mut exact = limits(2048);
     exact.max_estimated_tokens = estimate_evidence_tokens(&prompt) - 1;
     assert_eq!(run(&input, exact), saved);
+}
+
+#[tokio::test]
+async fn dated_refill_offsets_follow_both_earlier_clock_replacements() {
+    let f = fixture();
+    let case = &f["dated_groups"];
+    let budget = f["window"].as_u64().unwrap() as usize;
+    let count = f["sources"].as_u64().unwrap() as usize;
+    // Even one turn per source must exceed the primary excerpt ceiling.
+    let padding = "x".repeat(f["first_pass_bytes"].as_u64().unwrap() as usize);
+    assert!(count * padding.len() > MAX_SUPPLEMENT_BYTES);
+    let mut head = source("lead", &[f["primary"].clone(), f["reply"].clone()]);
+    head.metadata.insert(
+        "message_times".into(),
+        json!({"1":case["message"],"2":case["message"]}),
+    );
+    let input = query(&head);
+    let pool: Vec<_> = (0..count)
+        .map(|i| {
+            let mut doc = source(
+                &format!("schedule-{i}"),
+                &[
+                    json!(format!("{} {padding}", case["literal"].as_str().unwrap())),
+                    f["reply"].clone(),
+                    json!(format!("{} {padding}", case["extra"].as_str().unwrap())),
+                ],
+            );
+            doc.revision = 1;
+            doc.metadata
+                .insert("session_started_at".into(), case["session"].clone());
+            doc.metadata.insert(
+                "message_times".into(),
+                json!({"1":case["message"],"3":case["message"]}),
+            );
+            doc
+        })
+        .collect();
+    let engine = MemoryEngine::new(Arc::new(InMemoryStore::new()), None, None);
+    let first = engine
+        .pack_primary(&input, &pool, vec![head.clone()], budget, true)
+        .await
+        .unwrap();
+    assert!(first.records.len() > 1 && first.records.len() < count + 1);
+    let (views, prompt) = engine
+        .pack_injection(
+            &input,
+            engine.now().date_naive(),
+            pool,
+            vec![head],
+            budget as i32,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(views.len(), count + 1);
+    assert!(prompt.contains("C1 #1-2=2024-02-16"));
+    assert!(prompt.contains("#1,#3=2024-02-16"));
+    assert_eq!(
+        prompt.matches(case["literal"].as_str().unwrap()).count(),
+        count
+    );
+    assert_eq!(prompt.matches(" session ").count(), count);
+    assert!(
+        views[1..]
+            .iter()
+            .all(|d| d.metadata["excerpt_sequences"] == case["shown"])
+    );
+    assert!(estimate_evidence_tokens(&prompt) <= budget && prompt.len() <= budget * 4);
+}
+
+#[tokio::test]
+async fn session_fallback_is_local_to_the_generated_user_group() {
+    let f = fixture();
+    let case = &f["dated_groups"];
+    let engine = MemoryEngine::new(Arc::new(InMemoryStore::new()), None, None);
+    for mixed in [false, true] {
+        let mut lines = vec![case["literal"].clone()];
+        if mixed {
+            lines.extend([f["reply"].clone(), case["extra"].clone()]);
+        }
+        let mut doc = source("calendar", &lines);
+        doc.revision = 1;
+        doc.metadata
+            .insert("session_started_at".into(), case["session"].clone());
+        doc.metadata
+            .insert("message_times".into(), json!({"1":case["message"]}));
+        let input = query(&doc);
+        let head = vec![source("lead", &[f["primary"].clone()])];
+        let pool = vec![doc];
+        let original = engine
+            .pack_primary(&input, &pool, head.clone(), 2048, true)
+            .await
+            .unwrap();
+        let stamp = format_group_stamp(&pool[0], 2);
+        let (views, text) = engine
+            .pack_injection(&input, engine.now().date_naive(), pool, head, 2048, true)
+            .await
+            .unwrap();
+        assert_eq!(views, original.records);
+        assert!(text.contains(case["literal"].as_str().unwrap()));
+        assert!(text.contains("2024-02-16 Fri 13:42:00+02:00"));
+        // One extra copy belongs to the literal body.
+        let count = text.matches(&stamp).count() - 1;
+        assert_eq!(
+            json!(count),
+            case[if mixed {
+                "mixed_labels"
+            } else {
+                "fallback_labels"
+            }]
+        );
+        let restored = text.replacen(case["heading"].as_str().unwrap(), &stamp, 1);
+        assert_eq!(restored, original.prompt);
+    }
 }

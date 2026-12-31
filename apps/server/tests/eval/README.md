@@ -784,6 +784,15 @@ additional excerpts. The range reserved for linked evidence stays fixed.
 Verify that a second completion uses only available space after compression
 and still rejects historical and filtered searches.
 
+For `refill.dated_groups`, record all prior selections before omitting
+fallback session dates. Check the exact user group offsets, including a
+single timed line, sparse positions, a literal header inside a quote,
+different UTC offsets and missing timestamps. A fully dated group has
+zero fallback labels. A mixed group keeps one. Restore the original
+session labels and compare the entire prompt and ordered records.
+Keep linked blocks intact. Assess further additions independently with
+one-unit byte and token shortfalls and the same 24 retrieval smoke cases.
+
 Compare budget changes separately from changes to selection. For every
 window size, report complete evidence sets, newly visible and lost
 positions, gains and regressions by group and required set size, and the

@@ -64,20 +64,46 @@ impl MemoryEngine {
             let before_refill = prompt.len();
             let linked = primary_count..records.len();
             let opts = limits(budget);
-            if prompt.len() < reserved_bytes || opts.max_bytes > MAX_SUPPLEMENT_BYTES {
-                refill_user_turns(
+            let additional =
+                if prompt.len() < reserved_bytes || opts.max_bytes > MAX_SUPPLEMENT_BYTES {
+                    refill_user_turns(
+                        input,
+                        &candidates,
+                        &mut records,
+                        &mut prompt,
+                        &opts,
+                        linked.len(),
+                    )
+                } else {
+                    Default::default()
+                };
+            let appended = prompt.len() > before_refill;
+            let prefix_savings = reserved_bytes.saturating_sub(before_refill);
+            let before_sharing = prompt.len();
+            let mut shared_savings = 0;
+            if let Some(patch) = &clocks
+                && patch.apply(&mut prompt, prefix_savings)
+            {
+                shared_savings = before_sharing - prompt.len();
+                complete_after_compaction(
                     input,
                     &candidates,
                     &mut records,
                     &mut prompt,
                     &opts,
-                    linked.len(),
+                    linked.clone(),
+                    appended,
                 );
             }
-            let appended = prompt.len() > before_refill;
-            if let Some(patch) = clocks
-                && patch.apply(&mut prompt, reserved_bytes.saturating_sub(before_refill))
-            {
+            // Session stamps are fallbacks. Keep paying for them through all
+            // preceding decisions, then shorten only fully dated groups.
+            let user_tail = appended || prompt.len() > before_sharing - shared_savings;
+            let before_labels = prompt.len();
+            additional.apply(&mut prompt, shared_savings);
+            if let Some(patch) = clocks {
+                patch.sessions.apply(&mut prompt, prefix_savings);
+            }
+            if prompt.len() < before_labels {
                 complete_after_compaction(
                     input,
                     &candidates,
@@ -85,7 +111,7 @@ impl MemoryEngine {
                     &mut prompt,
                     &opts,
                     linked,
-                    appended,
+                    user_tail,
                 );
             }
         }

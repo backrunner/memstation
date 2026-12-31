@@ -10,6 +10,7 @@ pub(super) fn extend(
     linked: Range<usize>,
     space: Space,
     heading: &str,
+    (labels, offset): (&mut SessionLabels, usize),
 ) -> String {
     let whole = whole_records(selected);
     let mut verified = HashMap::new();
@@ -50,7 +51,9 @@ pub(super) fn extend(
         weigh_direct_matches(&mut turns, &input.query);
         turns.sort_by(|a, b| b.priority.total_cmp(&a.priority));
     }
-    let (text, mut additions) = render_groups(select_turns(&turns, space, 0), heading);
+    let groups = select_turns(&turns, space, 0);
+    labels.record(&groups, offset + heading.len());
+    let (text, mut additions) = render_groups(groups, heading);
     for (rank, index, mut parts) in verified.into_values() {
         let Some(extra) = additions.remove(&rank) else {
             continue;

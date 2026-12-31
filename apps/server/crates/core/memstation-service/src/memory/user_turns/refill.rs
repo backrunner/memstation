@@ -12,13 +12,14 @@ pub(in crate::memory) fn refill_user_turns(
     prompt: &mut String,
     opts: &EvidenceOptions,
     linked_count: usize,
-) {
+) -> SessionLabels {
+    let mut labels = SessionLabels::default();
     let Some(start) = selected.len().checked_sub(linked_count) else {
-        return;
+        return labels;
     };
     let linked = start..selected.len();
     let Some(offset) = insertion_offset(input, candidates, selected, prompt, &linked) else {
-        return;
+        return labels;
     };
 
     // Linked blocks may include replies. Never put user-only quotes
@@ -32,7 +33,7 @@ pub(in crate::memory) fn refill_user_turns(
     let available = Space::remaining(prompt, opts);
     let space = available.after(heading);
     if !space.can_fit_line("user: x".len(), true) {
-        return;
+        return labels;
     }
 
     let mut turns = collect_turns(input, candidates, whole, space.bytes, |doc| {
@@ -48,6 +49,7 @@ pub(in crate::memory) fn refill_user_turns(
     for group in &mut groups {
         share_excerpt_clock(group);
     }
+    labels.record(&groups, offset + heading.len());
     let (mut extra, views) = render_turns(candidates, groups, heading);
     selected.extend(views);
 
@@ -60,12 +62,19 @@ pub(in crate::memory) fn refill_user_turns(
     };
     if remaining.can_fit_line("user: x".len(), true) {
         extra.push_str(&completion::extend(
-            input, candidates, selected, linked, remaining, label,
+            input,
+            candidates,
+            selected,
+            linked,
+            remaining,
+            label,
+            (&mut labels, offset + extra.len()),
         ));
     }
     if !extra.is_empty() {
         prompt.insert_str(offset, &extra);
     }
+    labels
 }
 
 fn insertion_offset(
@@ -121,9 +130,19 @@ pub(in crate::memory) fn complete_after_compaction(
     if !space.can_fit_line("user: x".len(), true) {
         return;
     }
-    let extra = completion::extend(input, candidates, selected, linked, space, heading);
+    let mut labels = SessionLabels::default();
+    let extra = completion::extend(
+        input,
+        candidates,
+        selected,
+        linked,
+        space,
+        heading,
+        (&mut labels, offset),
+    );
     if !extra.is_empty() {
         prompt.insert_str(offset, &extra);
+        labels.apply(prompt, 0);
     }
 }
 
