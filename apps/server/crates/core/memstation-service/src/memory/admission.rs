@@ -13,7 +13,8 @@ use super::evidence::{
 };
 use super::timeline::source_key;
 use super::user_turns::{
-    MAX_SUPPLEMENT_BYTES, can_quote, cited_turn, refill_user_turns, supplement_injection,
+    ClockPatch, MAX_SUPPLEMENT_BYTES, can_quote, cited_turn, complete_after_compaction,
+    refill_user_turns, supplement_injection,
 };
 
 fn limits(tokens: usize) -> EvidenceOptions {
@@ -22,6 +23,13 @@ fn limits(tokens: usize) -> EvidenceOptions {
         max_estimated_tokens: tokens,
         ..Default::default()
     }
+}
+
+#[derive(Default)]
+struct Primary {
+    records: Vec<MemoryDocument>,
+    prompt: String,
+    clocks: Option<ClockPatch>,
 }
 
 impl MemoryEngine {
@@ -40,7 +48,11 @@ impl MemoryEngine {
         } else {
             default
         };
-        let (mut records, mut prompt) = self
+        let Primary {
+            mut records,
+            mut prompt,
+            clocks,
+        } = self
             .pack_primary(input, &candidates, head, budget, inject_context)
             .await?;
         if inject_context && input.include_segments {
@@ -49,16 +61,31 @@ impl MemoryEngine {
                 .await?;
             let reserved_bytes = prompt.len();
             super::evidence::compact_clocks(&records, &mut prompt, self.evidence_config().enabled);
+            let before_refill = prompt.len();
+            let linked = primary_count..records.len();
             let opts = limits(budget);
             if prompt.len() < reserved_bytes || opts.max_bytes > MAX_SUPPLEMENT_BYTES {
-                let linked_count = records.len() - primary_count;
                 refill_user_turns(
                     input,
                     &candidates,
                     &mut records,
                     &mut prompt,
                     &opts,
-                    linked_count,
+                    linked.len(),
+                );
+            }
+            let appended = prompt.len() > before_refill;
+            if let Some(patch) = clocks
+                && patch.apply(&mut prompt, reserved_bytes.saturating_sub(before_refill))
+            {
+                complete_after_compaction(
+                    input,
+                    &candidates,
+                    &mut records,
+                    &mut prompt,
+                    &opts,
+                    linked,
+                    appended,
                 );
             }
         }
@@ -72,7 +99,7 @@ impl MemoryEngine {
         head: Vec<MemoryDocument>,
         budget: usize,
         inject_context: bool,
-    ) -> DomainResult<(Vec<MemoryDocument>, String)> {
+    ) -> DomainResult<Primary> {
         let has_derived = head
             .iter()
             .any(|d| !matches!(d.memory_type, MemoryType::KeyMemory | MemoryType::Segment));
@@ -101,28 +128,28 @@ impl MemoryEngine {
         // to observe which primary conversations and quotes fit verbatim.
         let mut verbatim_head = keys.clone();
         verbatim_head.extend(segments.clone());
-        let (w1_records, w1_text) = self
+        let w1 = self
             .pack_injection_window(input, candidates, verbatim_head, budget, inject_context)
             .await?;
 
         let mut novel = Vec::new();
         let mut covered = Vec::new();
         for (ord, doc) in derived.into_iter().enumerate() {
-            if is_covered_by_verbatim_window(&doc, &w1_records, candidates) {
+            if is_covered_by_verbatim_window(&doc, &w1.records, candidates) {
                 covered.push((ord, doc));
             } else {
                 novel.push((ord, doc));
             }
         }
         if novel.is_empty() {
-            return Ok((w1_records, w1_text));
+            return Ok(w1);
         }
 
         let ordered_novel = prioritize_distinct_conversations(novel);
 
         // Fast spare-first fit: admit uncovered derived records strictly inside
         // Pass 1's unused token slack so zero verbatim turns are evicted.
-        let w1_tokens = estimate_evidence_tokens(&w1_text);
+        let w1_tokens = estimate_evidence_tokens(&w1.prompt);
         let spare_budget = budget.saturating_sub(w1_tokens).min((budget / 5).max(96));
         if spare_budget >= 28 {
             let spare_items = take_within_derived_allowance(&keys, &ordered_novel, spare_budget, 4);
@@ -130,12 +157,12 @@ impl MemoryEngine {
                 let mut spare_head = keys.clone();
                 spare_head.extend(spare_items);
                 spare_head.extend(segments.clone());
-                let (ws_records, ws_text) = self
+                let ws = self
                     .pack_injection_window(input, candidates, spare_head, budget, inject_context)
                     .await?;
                 // A different excerpt of the same segment is a material change.
-                if w1_records.iter().all(|record| ws_records.contains(record)) {
-                    return Ok((ws_records, ws_text));
+                if w1.records.iter().all(|record| ws.records.contains(record)) {
+                    return Ok(ws);
                 }
             }
         }
@@ -144,16 +171,16 @@ impl MemoryEngine {
         let mut hybrid_head = keys.clone();
         hybrid_head.extend(ordered_novel.iter().map(|(_, d)| d.clone()));
         hybrid_head.extend(segments.clone());
-        let (w2_records, w2_text) = self
+        let w2 = self
             .pack_injection_window(input, candidates, hybrid_head, budget, inject_context)
             .await?;
 
         let newly_uncovered: Vec<(usize, MemoryDocument)> = covered
             .into_iter()
-            .filter(|(_, d)| !is_covered_by_verbatim_window(d, &w2_records, candidates))
+            .filter(|(_, d)| !is_covered_by_verbatim_window(d, &w2.records, candidates))
             .collect();
-        let (wf_records, wf_text) = if newly_uncovered.is_empty() {
-            (w2_records, w2_text)
+        let wf = if newly_uncovered.is_empty() {
+            w2
         } else {
             let mut merged = ordered_novel;
             merged.extend(newly_uncovered);
@@ -166,10 +193,10 @@ impl MemoryEngine {
                 .await?
         };
 
-        if !supports_source_trade(&w1_records, &wf_records, candidates) {
-            return Ok((w1_records, w1_text));
+        if !supports_source_trade(&w1.records, &wf.records, candidates) {
+            return Ok(w1);
         }
-        Ok((wf_records, wf_text))
+        Ok(wf)
     }
 
     async fn pack_injection_window(
@@ -179,7 +206,7 @@ impl MemoryEngine {
         mut head: Vec<MemoryDocument>,
         budget: usize,
         inject_context: bool,
-    ) -> DomainResult<(Vec<MemoryDocument>, String)> {
+    ) -> DomainResult<Primary> {
         if inject_context {
             cap_complementary_derived(input, &mut head, candidates, budget);
         }
@@ -210,7 +237,11 @@ impl MemoryEngine {
         };
 
         if !inject_context {
-            return Ok((records, prompt));
+            return Ok(Primary {
+                records,
+                prompt,
+                clocks: None,
+            });
         }
 
         if prompt.is_empty() {
@@ -229,7 +260,7 @@ impl MemoryEngine {
         } else {
             build_injection_system_prompt
         };
-        supplement_injection(
+        let clocks = supplement_injection(
             input,
             candidates,
             &mut records,
@@ -238,9 +269,13 @@ impl MemoryEngine {
             under_pressure.then_some(render),
         );
         if records.is_empty() {
-            return Ok((Vec::new(), String::new()));
+            return Ok(Primary::default());
         }
-        Ok((records, prompt))
+        Ok(Primary {
+            records,
+            prompt,
+            clocks,
+        })
     }
 }
 

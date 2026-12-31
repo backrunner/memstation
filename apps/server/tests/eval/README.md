@@ -776,6 +776,14 @@ With space for only one additional quote, test that a distinctive term
 can outweigh a shared term and that ties keep the original source order.
 Report these choices separately from changes to the initial retrieval.
 
+Check the initial user section after all earlier selections have finished.
+It must be possible to expand its shared timestamps to reproduce every
+original line. Check literal labels inside multiline quotations, a shorter
+whole-record prefix, a changed section and a linked reply followed by
+additional excerpts. The range reserved for linked evidence stays fixed.
+Verify that a second completion uses only available space after compression
+and still rejects historical and filtered searches.
+
 Compare budget changes separately from changes to selection. For every
 window size, report complete evidence sets, newly visible and lost
 positions, gains and regressions by group and required set size, and the

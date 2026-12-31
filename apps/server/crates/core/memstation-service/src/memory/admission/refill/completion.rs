@@ -291,3 +291,124 @@ fn scarce_space_prefers_distinctive_hits_and_preserves_ties() {
         }
     }
 }
+
+#[tokio::test]
+async fn shared_primary_clocks_preserve_literal_lines_and_exact_views() {
+    let engine = MemoryEngine::new(Arc::new(InMemoryStore::new()), None, None);
+    let f = fixture();
+    let case = &f["completion"];
+    for variant in ["time", "fraction", "same_instant", "missing"] {
+        let mut doc = source(
+            "archived",
+            &[
+                case["literal"].clone(),
+                f["reply"].clone(),
+                case["later"].clone(),
+            ],
+        );
+        doc.revision = 2;
+        doc.metadata.insert(
+            "message_times".into(),
+            json!({"1":case["time"], "3":case[variant]}),
+        );
+        doc.metadata
+            .insert("message_speakers".into(), json!({"1":1,"3":2}));
+        let input = query(&doc);
+        let pool = vec![doc.clone()];
+        let head = vec![source("lead", &[f["primary"].clone()])];
+        let initial = engine
+            .pack_primary(&input, &pool, head.clone(), 2048, true)
+            .await
+            .unwrap();
+        assert_eq!(initial.records.len(), 2);
+        assert_eq!(
+            initial.records[1].metadata["excerpt_sequences"],
+            case["positions"]
+        );
+        assert!(!initial.prompt.contains(case["shared"].as_str().unwrap()));
+        let (views, text) = engine
+            .pack_injection(&input, engine.now().date_naive(), pool, head, 2048, true)
+            .await
+            .unwrap();
+        assert_eq!(views, initial.records);
+        assert!(text.contains(case["literal"].as_str().unwrap()));
+        assert!(text.contains("C2-P1 user:") && text.contains("C2-P2 user:"));
+        if variant == "time" {
+            assert_eq!(
+                text.matches(case["shared"].as_str().unwrap()).count(),
+                case["compact_occurrences"].as_u64().unwrap() as usize
+            );
+            assert!(text.len() < initial.prompt.len());
+            assert!(estimate_evidence_tokens(&text) <= estimate_evidence_tokens(&initial.prompt));
+        } else {
+            assert_eq!(text, initial.prompt);
+        }
+    }
+}
+
+#[test]
+fn deferred_clock_never_replaces_an_unrelated_or_shifted_section() {
+    let f = fixture();
+    let doc = original();
+    let mut views = vec![source("lead", &[f["primary"].clone()])];
+    let mut prompt = build_injection_system_prompt(&views);
+    let clocks = supplement_injection(
+        &query(&doc),
+        std::slice::from_ref(&doc),
+        &mut views,
+        &mut prompt,
+        &limits(2048),
+        None,
+    )
+    .unwrap();
+    let mut changed = format!("unrelated {prompt}");
+    let unchanged = changed.clone();
+    assert!(!clocks.apply(&mut changed, 0));
+    assert_eq!(changed, unchanged);
+    assert!(!clocks.apply(&mut prompt, usize::MAX));
+    let mut shifted = prompt[1..].to_owned();
+    assert!(clocks.apply(&mut shifted, 1));
+    assert!(shifted.contains(f["completion"]["shared"].as_str().unwrap()));
+    assert!(!clocks.apply(&mut shifted, 1));
+}
+
+#[test]
+fn recovered_room_keeps_the_original_linked_range_and_rejects_time_filters() {
+    use crate::memory::user_turns::complete_after_compaction;
+    let f = fixture();
+    let doc = original();
+    let mut other = original();
+    other.node_id.push_str("-other");
+    other.id.push_str("-other");
+    other.conversation_id.push_str("-other");
+    for r in &mut other.source_refs {
+        r.message_id.push_str("-other");
+    }
+    let mut input = query(&doc);
+    let (mut views, text) = prior(&doc);
+    let linked = excerpt_view(&other, vec![quote(&other, 3)]);
+    views.push(linked.clone());
+    let pool = [doc, other];
+    let saved = (views.clone(), text.clone());
+    let run = |input: &SearchInput, opts: EvidenceOptions| {
+        let (mut views, mut prompt) = saved.clone();
+        complete_after_compaction(input, &pool, &mut views, &mut prompt, &opts, 2..3, false);
+        (views, prompt)
+    };
+    input.as_of = Some(chrono::Utc::now());
+    assert_eq!(run(&input, limits(2048)), saved);
+    input.as_of = None;
+    let (result, prompt) = run(&input, limits(2048));
+    assert_eq!(result[2], linked);
+    assert_eq!(
+        result[1].metadata["excerpt_sequences"],
+        f["completion"]["positions"]
+    );
+    assert_eq!(prompt.matches("\n\nUser excerpts (").count(), 2);
+    let mut exact = limits(2048);
+    exact.max_bytes = prompt.len() - 1;
+    assert_eq!(run(&input, exact), saved);
+    let mut exact = limits(2048);
+    exact.max_estimated_tokens = estimate_evidence_tokens(&prompt) - 1;
+    assert_eq!(run(&input, exact), saved);
+}

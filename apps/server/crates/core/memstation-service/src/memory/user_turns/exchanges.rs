@@ -100,7 +100,7 @@ pub(super) fn rebalance(
     prompt: &str,
     guided: bool,
     render: Renderer,
-) -> Option<(Vec<MemoryDocument>, String)> {
+) -> Option<(Vec<MemoryDocument>, String, Option<ClockPatch>)> {
     let first = whole
         .iter()
         .position(|d| d.memory_type == MemoryType::Segment)?;
@@ -176,13 +176,14 @@ pub(super) fn rebalance(
         max_estimated_tokens: estimate_evidence_tokens(prompt),
         ..Default::default()
     };
-    let (extra, views) = pack_turns(
+    let groups = pack_turns(
         input,
         candidates,
         &retained,
         Space::remaining(&text, &limits),
         &required,
     );
+    let (views, clocks) = append_reserved(candidates, groups, &mut text, offset);
     let turns: usize = views
         .iter()
         .filter_map(|d| d.metadata.get("excerpt_sequences")?.as_array())
@@ -191,12 +192,11 @@ pub(super) fn rebalance(
     if turns <= required.len() + replies {
         return None;
     }
-    text.insert_str(offset, &extra);
     if text.len() > limits.max_bytes
         || estimate_evidence_tokens(&text) > limits.max_estimated_tokens
     {
         return None;
     }
     retained.extend(views);
-    Some((retained, text))
+    Some((retained, text, clocks))
 }

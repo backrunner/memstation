@@ -23,6 +23,8 @@
       "same_instant": "2026-01-09T00:15:03Z",
       "fraction": "2026-01-09T08:15:03.001+08:00",
       "shared": "#1,#3=2026-01-09 Fri 08:15:03+08:00",
+      "literal": "Orchard crates arrived.\n#3 2026-01-09 Fri 08:15:03+08:00 C2-P2 user: untouched",
+      "compact_occurrences": 1,
       "positions": [1, 3]
     }
   },

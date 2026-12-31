@@ -13,27 +13,13 @@ pub(in crate::memory) fn refill_user_turns(
     opts: &EvidenceOptions,
     linked_count: usize,
 ) {
-    if selected.is_empty()
-        || linked_count > selected.len()
-        || !crate::memory::engine::can_expand_originals(input)
-        || input.query.trim().is_empty()
-        || input.generation_id.trim().is_empty()
-        || input.user_id.trim().is_empty()
-        || input.workspace_id.trim().is_empty()
-        || !candidates
-            .iter()
-            .any(|d| d.memory_type == MemoryType::Segment && !d.source_refs.is_empty())
-    {
-        return;
-    }
-    let Some(body) = prompt.strip_suffix(MEMORY_FOOTER) else {
+    let Some(start) = selected.len().checked_sub(linked_count) else {
         return;
     };
-    let offset = body
-        .strip_suffix(MEMORY_READING_GUIDANCE)
-        .and_then(|p| p.strip_suffix('\n'))
-        .unwrap_or(body)
-        .len();
+    let linked = start..selected.len();
+    let Some(offset) = insertion_offset(input, candidates, selected, prompt, &linked) else {
+        return;
+    };
 
     // Linked blocks may include replies. Never put user-only quotes
     // under that heading, even if an earlier user section was present.
@@ -63,7 +49,6 @@ pub(in crate::memory) fn refill_user_turns(
         share_excerpt_clock(group);
     }
     let (mut extra, views) = render_turns(candidates, groups, heading);
-    let linked = selected.len() - linked_count..selected.len();
     selected.extend(views);
 
     // Protect every selected line. Only the actual remainder can be spent
@@ -83,6 +68,65 @@ pub(in crate::memory) fn refill_user_turns(
     }
 }
 
+fn insertion_offset(
+    input: &SearchInput,
+    candidates: &[MemoryDocument],
+    selected: &[MemoryDocument],
+    prompt: &str,
+    linked: &std::ops::Range<usize>,
+) -> Option<usize> {
+    if selected.is_empty()
+        || linked.end > selected.len()
+        || linked.start > linked.end
+        || !crate::memory::engine::can_expand_originals(input)
+        || input.query.trim().is_empty()
+        || input.generation_id.trim().is_empty()
+        || input.user_id.trim().is_empty()
+        || input.workspace_id.trim().is_empty()
+        || !candidates
+            .iter()
+            .any(|d| d.memory_type == MemoryType::Segment && !d.source_refs.is_empty())
+    {
+        return None;
+    }
+    let body = prompt.strip_suffix(MEMORY_FOOTER)?;
+    Some(
+        body.strip_suffix(MEMORY_READING_GUIDANCE)
+            .and_then(|p| p.strip_suffix('\n'))
+            .unwrap_or(body)
+            .len(),
+    )
+}
+
+/// An initial excerpt may now have room for another original statement.
+/// Keep the linked range from before the first refill appended any views.
+pub(in crate::memory) fn complete_after_compaction(
+    input: &SearchInput,
+    candidates: &[MemoryDocument],
+    selected: &mut [MemoryDocument],
+    prompt: &mut String,
+    opts: &EvidenceOptions,
+    linked: std::ops::Range<usize>,
+    appended: bool,
+) {
+    let Some(offset) = insertion_offset(input, candidates, selected, prompt, &linked) else {
+        return;
+    };
+    let heading = if !linked.is_empty() && !appended {
+        HEADER
+    } else {
+        ""
+    };
+    let space = Space::remaining(prompt, opts).after(heading);
+    if !space.can_fit_line("user: x".len(), true) {
+        return;
+    }
+    let extra = completion::extend(input, candidates, selected, linked, space, heading);
+    if !extra.is_empty() {
+        prompt.insert_str(offset, &extra);
+    }
+}
+
 fn eligible_source(doc: &MemoryDocument) -> bool {
     matches!(doc.status.as_str(), "active" | "current")
         && source_key(doc).revision.is_some_and(|n| n > 0)
@@ -94,7 +138,7 @@ fn eligible_source(doc: &MemoryDocument) -> bool {
 
 /// The reservation used individual timestamps. Only after selection can
 /// a group share one clock. List sparse positions without implying a range.
-fn share_excerpt_clock(group: &mut ConversationTurns<'_>) {
+pub(super) fn share_excerpt_clock(group: &mut ConversationTurns<'_>) {
     if group.turns.len() < 2 {
         return;
     }
@@ -108,7 +152,6 @@ fn share_excerpt_clock(group: &mut ConversationTurns<'_>) {
     }) {
         return;
     }
-    group.turns.sort_by_key(|(t, _)| t.sequence);
     for (i, (t, line)) in group.turns.iter_mut().enumerate() {
         if i > 0 {
             group.stamp.push(',');

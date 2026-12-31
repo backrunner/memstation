@@ -54,7 +54,11 @@ async fn full_first_pass_keeps_its_sources_and_uses_the_larger_window() {
         .map(|n| source(&format!("record-{n}"), std::slice::from_ref(&text)))
         .collect();
     let engine = MemoryEngine::new(Arc::new(InMemoryStore::new()), None, None);
-    let (first, before) = engine
+    let Primary {
+        records: first,
+        prompt: before,
+        ..
+    } = engine
         .pack_primary(&input, &pool, vec![head.clone()], budget, true)
         .await
         .unwrap();

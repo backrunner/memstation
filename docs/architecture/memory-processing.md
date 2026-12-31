@@ -310,6 +310,19 @@ No additional search is needed. Both the byte and estimated token limits
 apply to the complete formatted prompt, including every heading, timestamp
 and speaker label. Request and gateway context limits still take precedence.
 
+The initial user section reserves the full cost of individual time labels
+until the linked originals and all earlier additions are fixed. The gateway
+keeps a shorter rendering of the same selected turns when timestamps and
+offsets agree within a group. It replaces only the exact section it rendered,
+adjusting its position for any shortening of the whole-record prefix.
+Text that looks like a label inside a quote has no effect on this step.
+
+When that replacement frees space, one final pass can append missing
+user statements from verified excerpts. It reuses the same eligibility
+checks, ranking and limits. The original linked positions stay protected
+even if new records have since been appended. When linked replies still
+end the section, the next user statement must also pay for a new heading.
+
 ### Linked originals
 
 Both evidence passes retain the caller's resolved generation and source

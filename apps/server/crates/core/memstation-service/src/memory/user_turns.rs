@@ -19,7 +19,7 @@ use crate::conversation::MessageSpan;
 
 mod exchanges;
 mod refill;
-pub(super) use refill::refill_user_turns;
+pub(super) use refill::{complete_after_compaction, refill_user_turns};
 
 type RequiredTurns<'a> = HashSet<(SourceKey<'a>, &'a str, i32)>;
 type Renderer = fn(&[MemoryDocument]) -> String;
@@ -36,10 +36,8 @@ pub(super) fn supplement_injection(
     prompt: &mut String,
     opts: &EvidenceOptions,
     under_pressure: Option<Renderer>,
-) {
-    let Some(body) = prompt.strip_suffix(MEMORY_FOOTER) else {
-        return;
-    };
+) -> Option<ClockPatch> {
+    let body = prompt.strip_suffix(MEMORY_FOOTER)?;
     let offset = body.len();
     let mut space = Space::remaining(prompt, opts);
     let has_guidance = opts.max_estimated_tokens > 0 && space.reserve_guidance();
@@ -47,13 +45,11 @@ pub(super) fn supplement_injection(
         prompt.insert_str(offset, &format!("\n{MEMORY_READING_GUIDANCE}"));
     }
     let whole_count = selected.len();
-    let (extra, excerpts) = pack_turns(input, candidates, selected, space, &RequiredTurns::new());
-    if !extra.is_empty() {
-        prompt.insert_str(offset, &extra);
-        selected.extend(excerpts);
-    }
+    let groups = pack_turns(input, candidates, selected, space, &RequiredTurns::new());
+    let (excerpts, clocks) = append_reserved(candidates, groups, prompt, offset);
+    selected.extend(excerpts);
     if let Some(render) = under_pressure
-        && let Some((records, text)) = exchanges::rebalance(
+        && let Some((records, text, revised)) = exchanges::rebalance(
             input,
             candidates,
             selected.split_at(whole_count),
@@ -64,7 +60,9 @@ pub(super) fn supplement_injection(
     {
         *selected = records;
         *prompt = text;
+        return revised;
     }
+    clocks
 }
 
 /// Returns only the additional prompt text and its source views. The caller must
@@ -77,24 +75,23 @@ pub fn pack_supplemental_turns(
     base: &str,
     opts: &EvidenceOptions,
 ) -> (String, Vec<MemoryDocument>) {
-    pack_turns(
+    let groups = pack_turns(
         input,
         candidates,
         primary,
         Space::remaining(base, opts),
         &RequiredTurns::new(),
-    )
+    );
+    render_turns(candidates, groups, HEADER)
 }
 
-fn pack_turns(
+fn pack_turns<'a>(
     input: &SearchInput,
-    candidates: &[MemoryDocument],
+    candidates: &'a [MemoryDocument],
     primary: &[MemoryDocument],
     space: Space,
     required: &RequiredTurns<'_>,
-) -> (String, Vec<MemoryDocument>) {
-    let text = String::new();
-    let sources = Vec::new();
+) -> Vec<ConversationTurns<'a>> {
     let Space { mut bytes, words } = space;
     if bytes <= HEADER.len()
         || !input.include_segments
@@ -103,26 +100,26 @@ fn pack_turns(
         || input.user_id.trim().is_empty()
         || input.workspace_id.trim().is_empty()
     {
-        return (text, sources);
+        return Vec::new();
     }
     if !primary.is_empty() {
         bytes = bytes.min(MAX_SUPPLEMENT_BYTES);
     }
     bytes -= HEADER.len();
     let Some(words) = words.checked_sub(word_count(HEADER)) else {
-        return (text, sources);
+        return Vec::new();
     };
 
     let space = Space { bytes, words };
     if !space.can_fit_line("user: ".len() + 1, true) {
-        return (text, sources);
+        return Vec::new();
     }
 
     let mut turns = collect_turns(input, candidates, primary, bytes, |_| true);
     // A first turn must pay for a conversation stamp. Only skip the whole
     // ranking pass: even an unaffordable turn can influence a neighbour's score.
     if !turns.iter().any(|turn| space.can_start(turn.quote)) {
-        return (text, sources);
+        return Vec::new();
     }
     prioritize(&mut turns, &input.query);
 
@@ -131,7 +128,7 @@ fn pack_turns(
             |t: &Turn<'_>| required.contains(&(source_key(t.doc), t.doc.id.as_str(), t.sequence));
         turns.sort_by_key(|t| !pinned(t));
         if turns.iter().take_while(|t| pinned(t)).count() != required.len() {
-            return (text, sources);
+            return Vec::new();
         }
     }
     let groups = select_turns(&turns, space, required.len());
@@ -142,9 +139,73 @@ fn pack_turns(
             t.direct && !required.contains(&(source_key(t.doc), t.doc.id.as_str(), t.sequence))
         })
     {
-        return (text, sources);
+        return Vec::new();
     }
-    render_turns(candidates, groups, HEADER)
+    groups
+}
+
+/// A replacement for one generated section. Earlier selections pay the full
+/// reservation, including links, even when a shorter rendering is possible.
+pub(super) struct ClockPatch {
+    offset: usize,
+    reserved: String,
+    compact: String,
+}
+
+impl ClockPatch {
+    pub(super) fn apply(&self, prompt: &mut String, prefix_savings: usize) -> bool {
+        let Some(start) = self.offset.checked_sub(prefix_savings) else {
+            return false;
+        };
+        let range = start..start + self.reserved.len();
+        if prompt.get(range.clone()) != Some(self.reserved.as_str()) {
+            return false;
+        }
+        prompt.replace_range(range, &self.compact);
+        true
+    }
+}
+
+fn append_reserved(
+    candidates: &[MemoryDocument],
+    mut groups: Vec<ConversationTurns<'_>>,
+    prompt: &mut String,
+    offset: usize,
+) -> (Vec<MemoryDocument>, Option<ClockPatch>) {
+    // Retain the exact typed lines before compacting. Never infer a section
+    // boundary from a speaker label or timestamp in an original quotation.
+    if !groups.iter().any(|group| group.turns.len() > 1) {
+        let (text, views) = render_turns(candidates, groups, HEADER);
+        prompt.insert_str(offset, &text);
+        return (views, None);
+    }
+    let mut reserved = String::new();
+    for group in &mut groups {
+        if reserved.is_empty() {
+            reserved.push_str(HEADER);
+        }
+        reserved.push_str(&group.stamp);
+        for (_, line) in &group.turns {
+            reserved.push_str(line);
+        }
+        refill::share_excerpt_clock(group);
+    }
+    prompt.insert_str(offset, &reserved);
+    let (compact, views) = render_turns(candidates, groups, HEADER);
+    let clocks = (compact.len() < reserved.len() && word_count(&compact) <= word_count(&reserved))
+        .then_some(ClockPatch {
+            offset,
+            reserved,
+            compact,
+        });
+    (views, clocks)
+}
+
+fn order_groups(groups: &mut [ConversationTurns<'_>]) {
+    groups.sort_by_key(|group| (session_time(group.turns[0].0.doc), group.first_rank));
+    for group in groups {
+        group.turns.sort_by_key(|(turn, _)| turn.sequence);
+    }
 }
 
 fn render_turns(
@@ -165,19 +226,16 @@ fn render_turns(
 type ExcerptParts<'a> = Vec<(i32, &'a str)>;
 
 fn render_groups<'a>(
-    mut groups: Vec<ConversationTurns<'a>>,
+    groups: Vec<ConversationTurns<'a>>,
     heading: &str,
 ) -> (String, HashMap<usize, ExcerptParts<'a>>) {
     let mut text = String::new();
-    groups.sort_by_key(|group| (session_time(group.turns[0].0.doc), group.first_rank));
-
     let mut excerpts = HashMap::<usize, ExcerptParts<'_>>::new();
-    for mut group in groups {
+    for group in groups {
         if text.is_empty() {
             text.push_str(heading);
         }
         text.push_str(&group.stamp);
-        group.turns.sort_by_key(|(turn, _)| turn.sequence);
         for (turn, line) in group.turns {
             text.push_str(&line);
             excerpts
@@ -559,7 +617,9 @@ fn select_turns<'a>(
             admit(turn, &mut available);
         }
     }
-    groups.into_values().collect()
+    let mut groups: Vec<_> = groups.into_values().collect();
+    order_groups(&mut groups);
+    groups
 }
 
 fn collect_turns<'a>(
