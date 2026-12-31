@@ -43,6 +43,16 @@ pub(super) fn source_key(doc: &MemoryDocument) -> SourceKey<'_> {
     }
 }
 
+/// Whole records precede both kinds of excerpts. Only this prefix seeds
+/// aliases because the excerpt pass also numbers candidates it skips.
+pub(super) fn whole_records(records: &[MemoryDocument]) -> &[MemoryDocument] {
+    let end = records
+        .iter()
+        .position(|doc| doc.metadata.contains_key("excerpt_sequences"))
+        .unwrap_or(records.len());
+    &records[..end]
+}
+
 /// Aliases belong to this rendering only. Storage identifiers must not become
 /// model inputs, including when two sessions have the same timestamp.
 pub(super) fn conversation_numbers(memories: &[MemoryDocument]) -> HashMap<SourceKey<'_>, usize> {

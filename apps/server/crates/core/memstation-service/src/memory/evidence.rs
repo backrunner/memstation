@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::reranking::is_source_mention;
-use super::timeline::{ClockLayout, SegmentRenderer, segment_time, source_key};
+use super::timeline::{ClockLayout, SegmentRenderer, segment_time, source_key, whole_records};
 
 #[cfg(test)]
 mod budget_tests;
@@ -424,11 +424,7 @@ fn render_window(memories: &[MemoryDocument], layout: Layout, clocks: ClockLayou
 /// Keep the entire reservation until supplemental and linked evidence is fixed.
 /// Rebuild only the typed primary window. Never search for labels inside text.
 pub(super) fn compact_clocks(records: &[MemoryDocument], prompt: &mut String, evidence: bool) {
-    let n = records
-        .iter()
-        .position(|doc| doc.metadata.contains_key("excerpt_sequences"))
-        .unwrap_or(records.len());
-    let whole = &records[..n];
+    let whole = whole_records(records);
     if !whole.iter().any(|doc| {
         doc.memory_type == MemoryType::Segment
             && doc

@@ -261,16 +261,22 @@ retrieval scores and the standalone evidence packet are unchanged.
 After checking linked originals and compacting time labels, the gateway
 can add directly matching user turns from the authorized ranked pool.
 This pass runs when labels shrank or the requested byte allowance exceeds
-the first pass's 12 KiB ceiling. It skips windows where the gateway already
-added linked originals, which have their own conversation labels. It makes
-no new storage, embedding or model request.
+the first pass's 12 KiB ceiling. It makes no new storage, embedding or
+model request.
+
+Linked originals keep the conversation label of the summary or fact that
+cited them. The gateway assigns labels to the whole records first, then to
+ranked candidates in order, including those that do not fit. Both excerpt
+passes use that same order. If a linked block ends the selection, the
+gateway starts a new user section so readers can tell where replies stop.
 
 Each addition needs a complete original user turn, a current source revision
 and valid message links. The gateway skips records already in the prompt,
-ambiguous message IDs and conflicting revisions. An overlap can leave other
-positions in the same segment eligible. Identical text at independent
-positions retains its own attribution. Historical or filtered reads that
-cannot expand originals skip this pass.
+ambiguous message IDs and conflicting revisions. A different message ID
+cannot reopen an excerpt position already shown in that source revision.
+Other positions in an overlapping segment can still qualify. Identical text
+at independent positions retains its own attribution. Historical or filtered
+reads that cannot expand originals skip this pass.
 
 The gateway preserves the selected records and their order. It appends
 excerpts before the reading guidance and footer, charging the full cost

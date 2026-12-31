@@ -95,7 +95,8 @@ flowchart LR
    timestamp covers the entire visible segment, its label also gives the
    segment range. Each message keeps its original source. The gateway can
    use [remaining space](docs/architecture/memory-processing.md#additional-user-excerpts)
-   for more matching user statements without displacing earlier evidence.
+   for more matching user statements, even after adding linked originals.
+   Both sections use the same conversation labels and preserve earlier evidence.
    The [storage checks](docs/guides/ci.md#storage-contracts)
    cover both source visibility and follow-up reads. Manager exposes the source,
    history and editing controls.

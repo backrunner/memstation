@@ -49,14 +49,17 @@ impl MemoryEngine {
                 .await?;
             let reserved_bytes = prompt.len();
             super::evidence::compact_clocks(&records, &mut prompt, self.evidence_config().enabled);
-            // Linked groups own their own alias allocation. Keep that suffix
-            // intact. Otherwise new space can come from either clock compaction
-            // or a window wider than the first excerpt pass.
             let opts = limits(budget);
-            if records.len() == primary_count
-                && (prompt.len() < reserved_bytes || opts.max_bytes > MAX_SUPPLEMENT_BYTES)
-            {
-                refill_user_turns(input, &candidates, &mut records, &mut prompt, &opts);
+            if prompt.len() < reserved_bytes || opts.max_bytes > MAX_SUPPLEMENT_BYTES {
+                let has_linked = records.len() > primary_count;
+                refill_user_turns(
+                    input,
+                    &candidates,
+                    &mut records,
+                    &mut prompt,
+                    &opts,
+                    has_linked,
+                );
             }
         }
         Ok((records, prompt))

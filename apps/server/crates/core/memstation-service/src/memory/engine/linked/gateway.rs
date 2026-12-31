@@ -3,7 +3,7 @@
 
 use super::{MAX_RANKED_POOL, MemoryEngine, can_expand_originals, projection::Window};
 use crate::memory::evidence::{MEMORY_FOOTER, MEMORY_READING_GUIDANCE, estimate_evidence_tokens};
-use crate::memory::timeline::{conversation_numbers, source_key};
+use crate::memory::timeline::{conversation_numbers, source_key, whole_records};
 use crate::memory::user_turns::{
     MAX_SUPPLEMENT_BYTES, excerpt_view, format_excerpt_line, format_group_stamp,
 };
@@ -203,14 +203,17 @@ impl MemoryEngine {
             .iter()
             .filter(|doc| windows.contains_key(&doc.conversation_id));
         let ranked = Self::matching_statements(input, anchors, &windows)?;
-        let numbers = conversation_numbers(selected);
+        let numbers = conversation_numbers(whole_records(selected));
         let mut text = HEADING.to_owned();
         let mut words = HEADING.split_whitespace().count();
         let mut parts = Vec::<(&MemoryDocument, Vec<(i32, &str)>)>::new();
         let mut previous = None;
         'statements: for (source, turns) in ranked {
             let docs = &originals[source.conversation];
-            let number = numbers[&source];
+            // Every linked group must reuse its whole derived anchor's alias.
+            let Some(&number) = numbers.get(&source) else {
+                continue;
+            };
             let mut block = String::new();
             for turn in &turns {
                 // Both arrays derive from the same complete, ordered window.

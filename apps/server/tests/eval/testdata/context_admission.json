@@ -7,7 +7,12 @@
     "reply": "I will bring the tools.",
     "window": 8192,
     "sources": 16,
-    "padding": 900
+    "padding": 900,
+    "linked": "The orchard team marked the west gate.",
+    "summary": "The crew shared a field update. ",
+    "first_pass_bytes": 800,
+    "expected_aliases": ["C3", "C1", "C2"],
+    "user_sections": 2
   },
   "shared_clock": {
     "session": "2025-01-01T00:00:00Z",

@@ -736,6 +736,14 @@ overlapping messages, a missing or conflicting revision, duplicate message
 IDs, scope changes and filtered reads. Only matching user messages can
 enter the additional excerpts.
 
+Exercise a skipped candidate between a whole record and a shorter user
+excerpt. Append a verified linked statement from the whole record and
+check that all three conversation labels survive when the skipped turn
+fits later. Charge the new user heading against both limits. A repeated
+message ID or an occupied position in the same source revision must stay
+out, while a later independent turn remains eligible. Keep the original
+24 retrieval smoke cases and their thresholds.
+
 Compare budget changes separately from changes to selection. For every
 window size, report complete evidence sets, newly visible and lost
 positions, gains and regressions by group and required set size, and the

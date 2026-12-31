@@ -104,7 +104,7 @@ fn refill_preserves_layout_sources_and_checks_each_limit() {
         let run = |opts: EvidenceOptions| {
             let mut records = vec![head.clone()];
             let mut text = original.clone();
-            refill_user_turns(&input, &pool, &mut records, &mut text, &opts);
+            refill_user_turns(&input, &pool, &mut records, &mut text, &opts, false);
             (records, text)
         };
         let (records, text) = run(limits(2048));
@@ -183,7 +183,14 @@ fn refill_rejects_stale_unauthorized_and_already_visible_sources() {
         }
         let mut records = vec![head.clone()];
         let mut text = original.clone();
-        refill_user_turns(&input, &[candidate], &mut records, &mut text, &limits(2048));
+        refill_user_turns(
+            &input,
+            &[candidate],
+            &mut records,
+            &mut text,
+            &limits(2048),
+            false,
+        );
         assert_eq!(records.as_slice(), std::slice::from_ref(&head), "{case}");
         assert_eq!(text, original, "{case}");
     }
@@ -214,6 +221,7 @@ fn refill_rejects_ambiguous_message_ids_and_conflicting_revisions() {
         &mut records,
         &mut text,
         &limits(2048),
+        false,
     );
     assert_eq!(records, [head]);
     assert_eq!(text, before);
@@ -242,6 +250,7 @@ fn refill_keeps_unseen_positions_of_an_overlapping_segment() {
         &mut records,
         &mut text,
         &limits(2048),
+        false,
     );
     assert_eq!(records.len(), 2);
     assert_eq!(records[1].source_refs, full.source_refs[2..]);
@@ -250,4 +259,123 @@ fn refill_keeps_unseen_positions_of_an_overlapping_segment() {
     assert_eq!(text.matches(f["additional"].as_str().unwrap()).count(), 1);
     assert!(!text.contains(f["reply"].as_str().unwrap()));
     assert!(text.contains("[C1 session"));
+}
+
+#[test]
+fn linked_and_user_excerpts_share_aliases_without_reopening_the_selection() {
+    let f = fixture();
+    let mut original = source("linked", &[f["linked"].clone()]);
+    original.revision = 1;
+    original
+        .metadata
+        .insert("message_speakers".into(), json!({"1": 2}));
+    let mut summary = original.clone();
+    summary.memory_type = MemoryType::Summary;
+    summary.id = "summary".into();
+    summary.node_id = "summary-node".into();
+    summary.content = f["summary"].as_str().unwrap().repeat(40);
+    summary
+        .metadata
+        .retain(|k, _| k == "source_conversation_revision");
+    let input = query(&summary);
+    let long = json!(format!(
+        "{} {}",
+        f["additional"].as_str().unwrap(),
+        "x".repeat(f["padding"].as_u64().unwrap() as usize)
+    ));
+    let mut skipped = source("long", &[long]);
+    skipped
+        .metadata
+        .insert("message_speakers".into(), json!({"1": 2}));
+    let prior = source("short", &[f["primary"].clone()]);
+    let pool = [skipped, prior];
+    let mut records = vec![summary];
+    let mut prompt = build_injection_system_prompt(&records);
+    let mut first = limits(2048);
+    first.max_bytes = prompt.len() + f["first_pass_bytes"].as_u64().unwrap() as usize;
+    supplement_injection(&input, &pool, &mut records, &mut prompt, &first, None);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1].source_refs, pool[1].source_refs);
+    MemoryEngine::append_linked_segments(
+        &input,
+        &mut records,
+        &mut prompt,
+        2048,
+        std::slice::from_ref(&original),
+    )
+    .unwrap();
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[2].source_refs, original.source_refs);
+
+    let run = |opts: EvidenceOptions| {
+        let mut selected = records.clone();
+        let mut text = prompt.clone();
+        refill_user_turns(&input, &pool, &mut selected, &mut text, &opts, true);
+        (selected, text)
+    };
+    let (selected, text) = run(limits(2048));
+    assert!(selected.starts_with(&records));
+    assert_eq!(selected.len(), 4);
+    assert_eq!(selected[3].source_refs, pool[0].source_refs);
+    let suffix = format!("\n{MEMORY_READING_GUIDANCE}{MEMORY_FOOTER}");
+    let extra = text
+        .strip_prefix(prompt.strip_suffix(&suffix).unwrap())
+        .unwrap();
+    assert!(extra.starts_with("\n\nUser excerpts (") && extra.ends_with(&suffix));
+    assert_eq!(
+        json!(text.matches("\n\nUser excerpts (").count()),
+        f["user_sections"]
+    );
+    let aliases: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix('[')?.split_once(" session ").map(|p| p.0))
+        .collect();
+    assert_eq!(json!(aliases), f["expected_aliases"]);
+    assert!(text.contains("C1-P2") && extra.contains("C2-P2"));
+    let exact = EvidenceOptions {
+        max_bytes: text.len(),
+        max_estimated_tokens: estimate_evidence_tokens(&text),
+        ..Default::default()
+    };
+    assert_eq!(run(exact.clone()), (selected, text));
+    for opts in [
+        EvidenceOptions {
+            max_bytes: exact.max_bytes - 1,
+            ..exact.clone()
+        },
+        EvidenceOptions {
+            max_estimated_tokens: exact.max_estimated_tokens - 1,
+            ..exact.clone()
+        },
+    ] {
+        assert_eq!(run(opts), (records.clone(), prompt.clone()));
+    }
+}
+
+#[test]
+fn refill_rejects_both_repeated_ids_and_occupied_excerpt_positions() {
+    use crate::memory::user_turns::excerpt_view;
+    let f = fixture();
+    let head = source("head", &[f["primary"].clone()]);
+    let input = query(&head);
+    let shown = source("shown", &[f["linked"].clone()]);
+    let view = excerpt_view(&shown, vec![(1, &shown.content)]);
+    let mut same_id = source("duplicate", &[f["additional"].clone()]);
+    same_id.source_refs.clone_from(&shown.source_refs);
+    let mut overlap = source(
+        "overlap",
+        &[
+            f["linked"].clone(),
+            f["reply"].clone(),
+            f["additional"].clone(),
+        ],
+    );
+    overlap.conversation_id.clone_from(&shown.conversation_id);
+    let mut records = vec![head, view];
+    let mut text = build_injection_system_prompt(&records);
+    let pool = [same_id, overlap];
+    refill_user_turns(&input, &pool, &mut records, &mut text, &limits(2048), false);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[2].source_refs, pool[1].source_refs[2..]);
+    assert_eq!(records[2].metadata["excerpt_sequences"], json!([3]));
 }

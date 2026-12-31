@@ -1,4 +1,5 @@
 use super::*;
+use crate::memory::timeline::whole_records;
 
 /// The first pass protects space for linked originals. Spend any remaining
 /// room on direct matches without reopening an already admitted selection.
@@ -8,6 +9,7 @@ pub(in crate::memory) fn refill_user_turns(
     selected: &mut Vec<MemoryDocument>,
     prompt: &mut String,
     opts: &EvidenceOptions,
+    has_linked: bool,
 ) {
     if selected.is_empty()
         || !crate::memory::engine::can_expand_originals(input)
@@ -30,13 +32,14 @@ pub(in crate::memory) fn refill_user_turns(
         .unwrap_or(body)
         .len();
 
-    // The first pass numbers every candidate, including skipped ones. Start
-    // from the identical whole-record prefix so its aliases cannot drift.
-    let whole = selected
-        .iter()
-        .take_while(|doc| !doc.metadata.contains_key("excerpt_sequences"))
-        .count();
-    let heading = if whole == selected.len() { HEADER } else { "" };
+    // Linked blocks may include replies. Never put user-only quotes
+    // under that heading, even if an earlier user section was present.
+    let whole = whole_records(selected);
+    let heading = if has_linked || whole.len() == selected.len() {
+        HEADER
+    } else {
+        ""
+    };
     let mut space = Space::remaining(prompt, opts);
     space.bytes = space.bytes.saturating_sub(heading.len());
     space.words = space.words.saturating_sub(word_count(heading));
@@ -44,7 +47,7 @@ pub(in crate::memory) fn refill_user_turns(
         return;
     }
 
-    let mut turns = collect_turns(input, candidates, &selected[..whole], space.bytes, |doc| {
+    let mut turns = collect_turns(input, candidates, whole, space.bytes, |doc| {
         matches!(doc.status.as_str(), "active" | "current")
             && source_key(doc).revision.is_some_and(|n| n > 0)
             && !doc.id.is_empty()
@@ -71,8 +74,19 @@ pub(in crate::memory) fn refill_user_turns(
 fn retain_new_matches(turns: &mut Vec<Turn<'_>>, selected: &[MemoryDocument], query: &str) {
     let mut versions = HashMap::new();
     let mut messages = HashMap::new();
+    let mut occupied = HashSet::new();
     for doc in selected {
         if doc.memory_type == MemoryType::Segment {
+            // An overlapping node may give a different ID for a position
+            // already quoted by the first pass or a linked statement.
+            if let Some(sequences) = doc
+                .metadata
+                .get("excerpt_sequences")
+                .and_then(Value::as_array)
+            {
+                let key = source_key(doc);
+                occupied.extend(sequences.iter().filter_map(Value::as_i64).map(|n| (key, n)));
+            }
             messages.extend(
                 doc.source_refs
                     .iter()
@@ -117,6 +131,7 @@ fn retain_new_matches(turns: &mut Vec<Turn<'_>>, selected: &[MemoryDocument], qu
     turns.retain(|t| {
         versions[t.doc.conversation_id.as_str()].is_some()
             && unique.contains(&(t.rank, t.sequence))
+            && !occupied.contains(&(source_key(t.doc), i64::from(t.sequence)))
             && !matcher.matches(&t.quote["user: ".len()..]).is_empty()
     });
 }
