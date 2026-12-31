@@ -112,7 +112,11 @@ impl<'a> SegmentRenderer<'a> {
         Self { numbers, previous }
     }
 
-    pub fn render(&mut self, doc: &'a MemoryDocument) -> (String, &'a str) {
+    pub fn render_with(
+        &mut self,
+        doc: &'a MemoryDocument,
+        layout: ClockLayout,
+    ) -> (String, &'a str) {
         let number = self.numbers.get(&source_key(doc)).copied();
         let mut overlap = None;
         if let Some(last) = number.and_then(|n| self.previous.get_mut(n - 1)) {
@@ -128,7 +132,7 @@ impl<'a> SegmentRenderer<'a> {
                 doc.content.as_str(),
             ),
         };
-        (segment_header(doc, number, start), text.trim())
+        (layout.header(doc, number, start), text.trim())
     }
 }
 
@@ -226,60 +230,96 @@ pub(super) fn segment_header(
     number: Option<usize>,
     start: Option<i64>,
 ) -> String {
-    let mut label = String::new();
-    if let Some(number) = number {
-        let _ = write!(label, "C{number} ");
-    }
-    let end = doc.metadata.get("end_sequence").and_then(Value::as_i64);
-    if let (Some(start), Some(end)) = (start, end)
-        && start > 0
-        && end >= start
-    {
-        let _ = write!(label, "#{start}");
-        if end > start {
-            let _ = write!(label, "-{end}");
+    ClockLayout::Reservation.header(doc, number, start)
+}
+
+/// Reserve exact individual timestamps throughout selection. Only the
+/// final, immutable window can share a clock across consecutive messages.
+#[derive(Clone, Copy)]
+pub(super) enum ClockLayout {
+    Reservation,
+    Final,
+}
+impl ClockLayout {
+    fn header(self, doc: &MemoryDocument, number: Option<usize>, start: Option<i64>) -> String {
+        let mut label = String::new();
+        if let Some(number) = number {
+            let _ = write!(label, "C{number} ");
         }
-        label.push(' ');
-    }
-    // Iterate the recorded keys, never a potentially untrusted numeric range.
-    let mut positions = ["message_times", "message_speakers"]
-        .into_iter()
-        .filter_map(|key| doc.metadata.get(key)?.as_object())
-        .flat_map(|m| m.keys())
-        .filter_map(|k| k.parse::<i32>().ok())
-        .filter(|&seq| {
-            seq > 0
-                && start.is_some_and(|v| v <= i64::from(seq))
-                && end.is_some_and(|v| v >= i64::from(seq))
-        })
-        .collect::<Vec<_>>();
-    positions.sort_unstable();
-    positions.dedup();
-    let mut details = String::new();
-    let mut timed = 0;
-    for seq in positions {
-        if let Some(t) = message_time(doc, seq) {
-            timed += 1_i64;
-            let _ = write!(details, "#{seq}={} ", t.format("%Y-%m-%d %a %H:%M:%S%:z"));
+        let end = doc.metadata.get("end_sequence").and_then(Value::as_i64);
+        if let (Some(start), Some(end)) = (start, end)
+            && start > 0
+            && end >= start
+        {
+            let _ = write!(label, "#{start}");
+            if end > start {
+                let _ = write!(label, "-{end}");
+            }
+            label.push(' ');
         }
-        if let (Some(c), Some(person)) = (number, speaker_number(doc, seq)) {
-            let _ = write!(details, "#{seq} speaker C{c}-P{person} ");
+        // Iterate the recorded keys, never a potentially untrusted numeric range.
+        let mut positions = ["message_times", "message_speakers"]
+            .into_iter()
+            .filter_map(|key| doc.metadata.get(key)?.as_object())
+            .flat_map(|m| m.keys())
+            .filter_map(|k| k.parse::<i32>().ok())
+            .filter(|&seq| {
+                seq > 0
+                    && start.is_some_and(|v| v <= i64::from(seq))
+                    && end.is_some_and(|v| v >= i64::from(seq))
+            })
+            .collect::<Vec<_>>();
+        positions.sort_unstable();
+        positions.dedup();
+        let mut details = String::new();
+        let mut timed = 0;
+        let mut positions = positions.into_iter().peekable();
+        while let Some(seq) = positions.next() {
+            let mut last = seq;
+            if let Some(time) = message_time(doc, seq) {
+                if matches!(self, Self::Final) {
+                    while let Some(&next) = positions.peek() {
+                        if last.checked_add(1) != Some(next)
+                            || !message_time(doc, next)
+                                .is_some_and(|t| t == time && t.offset() == time.offset())
+                        {
+                            break;
+                        }
+                        last = next;
+                        positions.next();
+                    }
+                }
+                timed += i64::from(last - seq) + 1;
+                let _ = write!(details, "#{seq}");
+                if last != seq {
+                    let _ = write!(details, "-{last}");
+                }
+                let _ = write!(details, "={} ", time.format("%Y-%m-%d %a %H:%M:%S%:z"));
+            }
+            // This interval only includes keys actually consumed above.
+            if let Some(c) = number {
+                for position in seq..=last {
+                    if let Some(person) = speaker_number(doc, position) {
+                        let _ = write!(details, "#{position} speaker C{c}-P{person} ");
+                    }
+                }
+            }
         }
-    }
-    if timed == 0
-        || start
-            .zip(end)
-            .is_some_and(|(a, b)| b.saturating_sub(a) >= timed)
-    {
-        let session = session_time(doc);
-        if session.timestamp() == 0 {
-            label.push_str("session date and time unavailable");
-        } else {
-            let _ = write!(label, "session {}", session.format("%Y-%m-%d %a %H:%M%:z"));
+        if timed == 0
+            || start
+                .zip(end)
+                .is_some_and(|(a, b)| b.saturating_sub(a) >= timed)
+        {
+            let session = session_time(doc);
+            if session.timestamp() == 0 {
+                label.push_str("session date and time unavailable");
+            } else {
+                let _ = write!(label, "session {}", session.format("%Y-%m-%d %a %H:%M%:z"));
+            }
+            label.push(' ');
         }
-        label.push(' ');
+        label.push_str(&details);
+        label.truncate(label.trim_end().len());
+        label
     }
-    label.push_str(&details);
-    label.truncate(label.trim_end().len());
-    label
 }

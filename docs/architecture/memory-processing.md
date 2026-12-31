@@ -221,6 +221,21 @@ turns than the number of replies omitted. It must fit within both the original
 rendered byte count and token estimate, including guidance and attribution.
 Neither layout changes retrieval ranking, queries or model calls.
 
+### Shared time labels
+
+Gateway injection reserves a separate timestamp for every dated message
+during selection. After packing and source expansion, consecutive positions
+within the same visible segment can share one time label. For example,
+`#3-5=2025-01-04 Sat 08:12:13+08:00` applies to positions 3, 4 and 5 inclusive.
+Speaker labels remain attached to individual positions. A gap, invalid time,
+different UTC offset or different instant starts a new run. Equality is checked
+before formatting to seconds, including fractional seconds.
+
+This step uses recorded position metadata and verifies the full original
+prefix. It leaves the selected records, references, user text, guidance and
+supplemental excerpts intact. Saved space stays unused. Historical storage,
+retrieval scores and the standalone evidence packet are unchanged.
+
 ### Linked originals
 
 Both evidence passes retain the caller's resolved generation and source

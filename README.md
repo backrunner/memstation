@@ -90,7 +90,9 @@ flowchart LR
 4. Later requests retrieve memories within their authorized scope. A leading
    summary can help rank a [corroborated fact](docs/architecture/graph-memory.md#summary-support).
    The gateway can keep verified replies, follow-up choices and dated reports
-   with their original context within the prompt budget. The [storage checks](docs/guides/ci.md#storage-contracts)
+   with their original context within the prompt budget. Consecutive messages
+   with the same timestamp can share a [time label](docs/architecture/memory-processing.md#shared-time-labels)
+   while keeping individual speaker and source positions. The [storage checks](docs/guides/ci.md#storage-contracts)
    cover both source visibility and follow-up reads. Manager exposes the source,
    history and editing controls.
 

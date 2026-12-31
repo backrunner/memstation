@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::reranking::is_source_mention;
-use super::timeline::{SegmentRenderer, segment_time, source_key};
+use super::timeline::{ClockLayout, SegmentRenderer, segment_time, source_key};
 
 #[cfg(test)]
 mod budget_tests;
@@ -357,66 +357,108 @@ fn format_evidence_content(doc: &MemoryDocument, content: &str) -> String {
     }
 }
 
+fn format_injection_document(doc: &MemoryDocument) -> String {
+    let text = doc.content.trim();
+    if matches!(
+        doc.memory_type,
+        MemoryType::Fact | MemoryType::Episode | MemoryType::Event | MemoryType::Task
+    ) {
+        let mut labels = Vec::new();
+        let recorded = metadata_string(&doc.metadata, "source_session_time");
+        if !recorded.is_empty() && !text.contains(&recorded) {
+            labels.push(format!("recorded {recorded}"));
+        }
+        if let Some(start) = doc.valid_from {
+            labels.push(format!("valid from {}", start.to_rfc3339()));
+        }
+        if let Some(end) = doc.valid_to {
+            labels.push(format!("until {}", end.to_rfc3339()));
+        }
+        let anchor = metadata_string(&doc.metadata, "time_anchor");
+        if !anchor.is_empty() {
+            labels.push(format!("event time {anchor}"));
+        }
+        let scope = metadata_string(&doc.metadata, "subject_scope");
+        if !scope.is_empty() {
+            labels.push(format!("scope: {scope}"));
+        }
+        let status = metadata_string(&doc.metadata, "status");
+        if !status.is_empty() && !matches!(status.as_str(), "current" | "active" | "auto") {
+            labels.push(format!("status: {status}"));
+        }
+        if metadata_string(&doc.metadata, "support_kind") == "model_inference" {
+            labels.push("inferred".to_string());
+        }
+        if !labels.is_empty() {
+            return format!("[{}] {text}", labels.join(", "));
+        }
+    }
+    text.to_owned()
+}
+
 /// Include recording dates for source segments, and distinguish validity
 /// intervals on facts from the time their records were written.
 pub fn build_injection_system_prompt(memories: &[MemoryDocument]) -> String {
-    let mut segments = SegmentRenderer::new(memories);
-    build_memory_prompt(memories, |doc| {
-        if doc.memory_type == MemoryType::Segment {
-            return Layout::Injection.segment(doc, segments.render(doc));
-        }
-        let text = doc.content.trim();
-        if matches!(
-            doc.memory_type,
-            MemoryType::Fact | MemoryType::Episode | MemoryType::Event | MemoryType::Task
-        ) {
-            let mut labels = Vec::new();
-            let recorded = metadata_string(&doc.metadata, "source_session_time");
-            if !recorded.is_empty() && !text.contains(&recorded) {
-                labels.push(format!("recorded {recorded}"));
-            }
-            if let Some(start) = doc.valid_from {
-                labels.push(format!("valid from {}", start.to_rfc3339()));
-            }
-            if let Some(end) = doc.valid_to {
-                labels.push(format!("until {}", end.to_rfc3339()));
-            }
-            let anchor = metadata_string(&doc.metadata, "time_anchor");
-            if !anchor.is_empty() {
-                labels.push(format!("event time {anchor}"));
-            }
-            let scope = metadata_string(&doc.metadata, "subject_scope");
-            if !scope.is_empty() {
-                labels.push(format!("scope: {scope}"));
-            }
-            let status = metadata_string(&doc.metadata, "status");
-            if !status.is_empty() && !matches!(status.as_str(), "current" | "active" | "auto") {
-                labels.push(format!("status: {status}"));
-            }
-            if metadata_string(&doc.metadata, "support_kind") == "model_inference" {
-                labels.push("inferred".to_string());
-            }
-            if !labels.is_empty() {
-                return format!("[{}] {text}", labels.join(", "));
-            }
-        }
-        text.to_owned()
-    })
+    render_window(memories, Layout::Injection, ClockLayout::Reservation)
 }
 
 /// Builds the `[Memory Context]` system prompt with provenance-annotated evidence lines
 /// and opaque per-request conversation identifiers.
 pub fn build_evidence_system_prompt(memories: &[MemoryDocument]) -> String {
+    render_window(memories, Layout::Evidence, ClockLayout::Reservation)
+}
+
+fn render_window(memories: &[MemoryDocument], layout: Layout, clocks: ClockLayout) -> String {
     let mut segments = SegmentRenderer::new(memories);
     build_memory_prompt(memories, |doc| {
         if doc.memory_type == MemoryType::Segment {
-            return Layout::Evidence.segment(doc, segments.render(doc));
+            return layout.segment(doc, segments.render_with(doc, clocks));
         }
-        format_evidence_document(doc)
+        match layout {
+            Layout::Evidence => format_evidence_document(doc),
+            Layout::Injection => format_injection_document(doc),
+        }
     })
 }
 
-/// Renders grouped memory sections in deterministic order for prompt KV-cache prefix stability.
+/// Keep the entire reservation until supplemental and linked evidence is fixed.
+/// Rebuild only the typed primary window. Never search for labels inside text.
+pub(super) fn compact_clocks(records: &[MemoryDocument], prompt: &mut String, evidence: bool) {
+    let n = records
+        .iter()
+        .position(|doc| doc.metadata.contains_key("excerpt_sequences"))
+        .unwrap_or(records.len());
+    let whole = &records[..n];
+    if !whole.iter().any(|doc| {
+        doc.memory_type == MemoryType::Segment
+            && doc
+                .metadata
+                .get("message_times")
+                .and_then(Value::as_object)
+                .is_some_and(|times| times.len() > 1)
+    }) {
+        return;
+    }
+    let layout = if evidence {
+        Layout::Evidence
+    } else {
+        Layout::Injection
+    };
+    let initial = render_window(whole, layout, ClockLayout::Reservation);
+    let Some(prefix) = initial.strip_suffix(MEMORY_FOOTER) else {
+        return;
+    };
+    if !prompt.starts_with(prefix) {
+        return;
+    }
+    let next = render_window(whole, layout, ClockLayout::Final);
+    if let Some(shorter) = next.strip_suffix(MEMORY_FOOTER)
+        && shorter.len() < prefix.len()
+    {
+        prompt.replace_range(..prefix.len(), shorter);
+    }
+}
+
 pub fn build_memory_prompt<'a, F>(memories: &'a [MemoryDocument], mut render: F) -> String
 where
     F: FnMut(&'a MemoryDocument) -> String,

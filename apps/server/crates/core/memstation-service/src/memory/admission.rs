@@ -44,6 +44,7 @@ impl MemoryEngine {
         if inject_context && input.include_segments {
             self.extend_linked_injection(input, &mut records, &mut prompt, budget, &candidates)
                 .await?;
+            super::evidence::compact_clocks(&records, &mut prompt, self.evidence_config().enabled);
         }
         Ok((records, prompt))
     }
@@ -630,3 +631,6 @@ mod tests {
 
 #[cfg(test)]
 mod anchors;
+
+#[cfg(test)]
+mod clock;

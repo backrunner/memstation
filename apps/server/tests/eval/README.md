@@ -703,6 +703,16 @@ invalidating a source between selection and injection prevents its use
 even when the ranked pool still contains its earlier text. Preserve the
 smoke suite and compare both the bytes and the source mapping.
 
+The `shared_clock` case in [context admission](testdata/context_admission.json)
+checks final gateway labels in both layouts. Verify that expanding a range
+restores the exact reserved input, including speakers, literal label syntax
+inside user text and the supplemental suffix. Gaps, invalid times, unequal
+offsets and subsecond differences must break the range.
+
+```sh
+cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-service --lib admission::clock
+```
+
 The `linked_injection` case in [context admission](testdata/context_admission.json)
 checks the gateway after primary packing. Preserve all prior evidence and
 fit attributable excerpts into the remaining budget. Test the original
