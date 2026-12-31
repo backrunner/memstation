@@ -184,7 +184,7 @@ fn refill_rejects_stale_unauthorized_and_already_visible_sources() {
         let mut records = vec![head.clone()];
         let mut text = original.clone();
         refill_user_turns(&input, &[candidate], &mut records, &mut text, &limits(2048));
-        assert_eq!(records, [head.clone()], "{case}");
+        assert_eq!(records.as_slice(), std::slice::from_ref(&head), "{case}");
         assert_eq!(text, original, "{case}");
     }
 }
