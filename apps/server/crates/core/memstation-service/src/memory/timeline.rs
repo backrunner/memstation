@@ -298,9 +298,20 @@ impl ClockLayout {
             }
             // This interval only includes keys actually consumed above.
             if let Some(c) = number {
-                for position in seq..=last {
-                    if let Some(person) = speaker_number(doc, position) {
-                        let _ = write!(details, "#{position} speaker C{c}-P{person} ");
+                let mut speakers = (seq..=last)
+                    .filter_map(|pos| speaker_number(doc, pos).map(|person| (pos, person)))
+                    .peekable();
+                let Some((pos, person)) = speakers.next() else {
+                    continue;
+                };
+                if speakers.peek().is_none() {
+                    let _ = write!(details, "#{pos} speaker C{c}-P{person} ");
+                } else {
+                    // Only share the field name. Missing ordinals must never
+                    // shift a later speaker to a different position.
+                    let _ = write!(details, "speakers #{pos}=C{c}-P{person} ");
+                    for (pos, person) in speakers {
+                        let _ = write!(details, "#{pos}=C{c}-P{person} ");
                     }
                 }
             }

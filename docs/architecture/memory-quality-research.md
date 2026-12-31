@@ -165,6 +165,20 @@ are different protocols. Report the chosen protocol, not an interchangeable
 
 ## Validate evidence organization
 
+[Budgeted Flat Reconstruction](https://arxiv.org/abs/2610.09348) and
+[QEMem](https://arxiv.org/abs/2610.22668) motivate checking whether the
+selected records together contain the evidence a question needs. Track
+newly visible source positions, newly covered annotated positions, and
+questions with every required position visible as separate outcomes.
+Measure losses at each step as well. Keep annotations out of selection.
+
+[Context Bookmarking](https://arxiv.org/abs/2612.12493) motivates a separate
+test for recoverability. For [shared time and speaker labels](memory-processing.md#shared-time-labels),
+expand the typed metadata and verify the original prompt byte for byte.
+Reusing savings to admit another message changes the evidence set, so give
+that experiment its own cost ceiling and controls. Both experiments still
+need a paired reader evaluation before drawing conclusions about answers.
+
 Record selection order and rendered order can differ. A formatter that groups
 tasks, facts and original turns into separate sections can undo source adjacency.
 Measure positions in the actual reader input. If an experiment removes those

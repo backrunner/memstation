@@ -715,6 +715,12 @@ checks final gateway labels in both layouts. Verify that expanding a range
 restores the exact reserved input, including speakers, literal label syntax
 inside user text and the supplemental suffix. Gaps, invalid times, unequal
 offsets and subsecond differences must break the range.
+Expand each grouped speaker entry to its individual position and alias before
+comparing bytes. Cover repeated speakers, unknown or missing ordinals, sparse
+positions, and two conversations using the same local ordinal. Preserve user
+text that resembles a speaker list. For a layout comparison, check the same
+selected records and source mappings before measuring changes in bytes and
+estimated tokens. Evaluate any reuse of freed capacity separately.
 
 ```sh
 cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-service --lib admission::clock

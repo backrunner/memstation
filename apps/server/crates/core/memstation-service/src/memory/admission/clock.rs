@@ -57,14 +57,14 @@ async fn rendered(doc: MemoryDocument) -> String {
         .unwrap();
     assert_eq!(records, vec![doc.clone()]);
     assert!(text.contains(&doc.content));
-    for label in [
-        "#1 speaker C1-P1",
-        "#2 speaker C1-P2",
-        "#3 speaker C1-P3",
-        "#4 speaker C1-P1",
-    ] {
-        assert!(text.contains(label))
+    if text.contains(fixture()["label"].as_str().unwrap()) {
+        assert!(text.contains(fixture()["speakers"].as_str().unwrap()));
+    } else {
+        for label in ["#1 speaker C1-P1", "#2 speaker C1-P2", "#3 speaker C1-P3"] {
+            assert!(text.contains(label));
+        }
     }
+    assert!(text.contains("#4 speaker C1-P1"));
     text
 }
 
@@ -127,7 +127,7 @@ fn clock_layout_keeps_the_budget_reservation_and_the_entire_suffix() {
             .map(|n| format!("#{n}={stamp} #{n} speaker C1-P{n}"))
             .collect::<Vec<_>>()
             .join(" ");
-        let grouped = format!("{label} #1 speaker C1-P1 #2 speaker C1-P2 #3 speaker C1-P3");
+        let grouped = format!("{label} {}", f["speakers"].as_str().unwrap());
         assert_eq!(text.replacen(&grouped, &expanded, 1), original);
         let snapshot = text.clone();
         compact_clocks(&docs, &mut text, evidence);
@@ -159,4 +159,50 @@ fn missing_position_keeps_session_and_separate_times() {
     crate::memory::evidence::compact_clocks(&records, &mut text, false);
     assert_eq!(text, old);
     assert!(text.contains("session 2025-01-01") && text.contains("#3=2025-01-04"));
+}
+
+#[test]
+fn sparse_speakers_keep_exact_positions_and_conversation_aliases() {
+    use crate::memory::evidence::compact_clocks;
+
+    let mut first = source();
+    let mut second = source();
+    second.conversation_id = "later".into();
+    first
+        .metadata
+        .insert("message_speakers".into(), json!({"1":7,"2":0,"3":7}));
+    second
+        .metadata
+        .insert("message_speakers".into(), json!({"2":7,"3":11}));
+    let docs = [first, second];
+    let mut text = build_injection_system_prompt(&docs);
+    compact_clocks(&docs, &mut text, false);
+    let label = fixture()["label"].as_str().unwrap().to_owned();
+    assert!(text.contains(&format!("{label} speakers #1=C1-P7 #3=C1-P7")));
+    assert!(text.contains(&format!("{label} speakers #2=C2-P7 #3=C2-P11")));
+    assert!(!text.contains("#2=C1-P"));
+    assert!(!text.contains("#1=C2-P"));
+}
+
+#[test]
+fn shared_time_with_at_most_one_speaker_keeps_the_individual_label() {
+    use crate::memory::evidence::compact_clocks;
+
+    for speakers in [json!({}), json!({"2":8,"3":"invalid"})] {
+        let mut doc = source();
+        doc.metadata
+            .insert("message_speakers".into(), speakers.clone());
+        let docs = [doc];
+        let mut text = build_injection_system_prompt(&docs);
+        compact_clocks(&docs, &mut text, false);
+        let f = fixture();
+        let label = f["label"].as_str().unwrap();
+        assert!(text.contains(label));
+        assert!(!text.contains(&format!("{label} speakers")));
+        assert_eq!(
+            text.contains(&format!("{label} #2 speaker C1-P8")),
+            speakers.get("2").is_some()
+        );
+        assert!(text.contains(f["body"].as_str().unwrap()));
+    }
 }
