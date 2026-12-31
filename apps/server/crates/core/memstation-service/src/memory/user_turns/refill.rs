@@ -1,17 +1,20 @@
 use super::*;
 use crate::memory::timeline::whole_records;
 
+mod completion;
+
 /// The first pass protects space for linked originals. Spend any remaining
-/// room on direct matches without reopening an already admitted selection.
+/// room on direct matches without displacing a previously admitted turn.
 pub(in crate::memory) fn refill_user_turns(
     input: &SearchInput,
     candidates: &[MemoryDocument],
     selected: &mut Vec<MemoryDocument>,
     prompt: &mut String,
     opts: &EvidenceOptions,
-    has_linked: bool,
+    linked_count: usize,
 ) {
     if selected.is_empty()
+        || linked_count > selected.len()
         || !crate::memory::engine::can_expand_originals(input)
         || input.query.trim().is_empty()
         || input.generation_id.trim().is_empty()
@@ -35,38 +38,91 @@ pub(in crate::memory) fn refill_user_turns(
     // Linked blocks may include replies. Never put user-only quotes
     // under that heading, even if an earlier user section was present.
     let whole = whole_records(selected);
-    let heading = if has_linked || whole.len() == selected.len() {
+    let heading = if linked_count > 0 || whole.len() == selected.len() {
         HEADER
     } else {
         ""
     };
-    let mut space = Space::remaining(prompt, opts);
-    space.bytes = space.bytes.saturating_sub(heading.len());
-    space.words = space.words.saturating_sub(word_count(heading));
+    let available = Space::remaining(prompt, opts);
+    let space = available.after(heading);
     if !space.can_fit_line("user: x".len(), true) {
         return;
     }
 
     let mut turns = collect_turns(input, candidates, whole, space.bytes, |doc| {
-        matches!(doc.status.as_str(), "active" | "current")
-            && source_key(doc).revision.is_some_and(|n| n > 0)
-            && !doc.id.is_empty()
-            && !doc.node_id.is_empty()
-            && !doc.source_refs.is_empty()
+        eligible_source(doc)
             && !selected
                 .iter()
                 .any(|s| s.id == doc.id || s.node_id == doc.node_id)
-            && doc.source_refs.iter().all(|r| r.span.is_none())
     });
-    if turns.is_empty() {
+    if !turns.is_empty() {
+        retain_new_matches(&mut turns, selected, &input.query);
+    }
+    let mut groups = select_turns(&turns, space, 0);
+    for group in &mut groups {
+        share_excerpt_clock(group);
+    }
+    let (mut extra, views) = render_turns(candidates, groups, heading);
+    let linked = selected.len() - linked_count..selected.len();
+    selected.extend(views);
+
+    // Protect every selected line. Only the actual remainder can be spent
+    // on unseen positions, even when there were no new nodes to add.
+    let (remaining, label) = if extra.is_empty() {
+        (space, heading)
+    } else {
+        (available.after(&extra), "")
+    };
+    if remaining.can_fit_line("user: x".len(), true) {
+        extra.push_str(&completion::extend(
+            input, candidates, selected, linked, remaining, label,
+        ));
+    }
+    if !extra.is_empty() {
+        prompt.insert_str(offset, &extra);
+    }
+}
+
+fn eligible_source(doc: &MemoryDocument) -> bool {
+    matches!(doc.status.as_str(), "active" | "current")
+        && source_key(doc).revision.is_some_and(|n| n > 0)
+        && !doc.id.is_empty()
+        && !doc.node_id.is_empty()
+        && !doc.source_refs.is_empty()
+        && doc.source_refs.iter().all(|r| r.span.is_none())
+}
+
+/// The reservation used individual timestamps. Only after selection can
+/// a group share one clock. List sparse positions without implying a range.
+fn share_excerpt_clock(group: &mut ConversationTurns<'_>) {
+    if group.turns.len() < 2 {
         return;
     }
-    retain_new_matches(&mut turns, selected, &input.query);
-    let (extra, views) = render_turns(candidates, select_turns(&turns, space, 0), heading);
-    if !views.is_empty() {
-        prompt.insert_str(offset, &extra);
-        selected.extend(views);
+    let first = group.turns[0].0;
+    let Some(time) = message_time(first.doc, first.sequence) else {
+        return;
+    };
+    if !group.turns.iter().skip(1).all(|(t, _)| {
+        message_time(t.doc, t.sequence)
+            .is_some_and(|other| other == time && other.offset() == time.offset())
+    }) {
+        return;
     }
+    group.turns.sort_by_key(|(t, _)| t.sequence);
+    for (i, (t, line)) in group.turns.iter_mut().enumerate() {
+        if i > 0 {
+            group.stamp.push(',');
+        }
+        let _ = write!(group.stamp, "#{}", t.sequence);
+        *line = speaker_line(
+            format!("#{}", t.sequence),
+            t.doc,
+            t.sequence,
+            t.quote,
+            t.conversation_number,
+        );
+    }
+    let _ = writeln!(group.stamp, "={}", time.format("%Y-%m-%d %a %H:%M:%S%:z"));
 }
 
 /// Match the verified sequence to its message, including multipart sources.

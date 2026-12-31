@@ -149,14 +149,29 @@ fn pack_turns(
 
 fn render_turns(
     candidates: &[MemoryDocument],
-    mut groups: Vec<ConversationTurns<'_>>,
+    groups: Vec<ConversationTurns<'_>>,
     heading: &str,
 ) -> (String, Vec<MemoryDocument>) {
-    let mut text = String::new();
+    let (text, mut excerpts) = render_groups(groups, heading);
     let mut sources = Vec::new();
+    for (rank, doc) in candidates.iter().enumerate() {
+        if let Some(parts) = excerpts.remove(&rank) {
+            sources.push(excerpt_view(doc, parts));
+        }
+    }
+    (text, sources)
+}
+
+type ExcerptParts<'a> = Vec<(i32, &'a str)>;
+
+fn render_groups<'a>(
+    mut groups: Vec<ConversationTurns<'a>>,
+    heading: &str,
+) -> (String, HashMap<usize, ExcerptParts<'a>>) {
+    let mut text = String::new();
     groups.sort_by_key(|group| (session_time(group.turns[0].0.doc), group.first_rank));
 
-    let mut excerpts = HashMap::<usize, Vec<(i32, &str)>>::new();
+    let mut excerpts = HashMap::<usize, ExcerptParts<'_>>::new();
     for mut group in groups {
         if text.is_empty() {
             text.push_str(heading);
@@ -171,14 +186,7 @@ fn render_turns(
                 .push((turn.sequence, turn.quote));
         }
     }
-
-    for (rank, doc) in candidates.iter().enumerate() {
-        let Some(parts) = excerpts.remove(&rank) else {
-            continue;
-        };
-        sources.push(excerpt_view(doc, parts));
-    }
-    (text, sources)
+    (text, excerpts)
 }
 
 /// Stored segments link consecutive messages in order. One message may
@@ -388,6 +396,13 @@ impl Space {
         Self { bytes, words }
     }
 
+    fn after(self, text: &str) -> Self {
+        Self {
+            bytes: self.bytes.saturating_sub(text.len()),
+            words: self.words.saturating_sub(word_count(text)),
+        }
+    }
+
     // Guidance and the footer both start on a new line, so their word
     // counts add exactly. Reuse the balance for the excerpt pass.
     fn reserve_guidance(&mut self) -> bool {
@@ -437,6 +452,16 @@ pub(super) fn format_excerpt_line(
     if let Some(ts) = message_time(doc, sequence) {
         let _ = write!(prefix, " {}", ts.format("%Y-%m-%d %a %H:%M:%S%:z"));
     }
+    speaker_line(prefix, doc, sequence, quote, conv_num)
+}
+
+fn speaker_line(
+    mut prefix: String,
+    doc: &MemoryDocument,
+    sequence: i32,
+    quote: &str,
+    conv_num: usize,
+) -> String {
     if let Some(person) = speaker_number(doc, sequence) {
         let _ = write!(prefix, " C{conv_num}-P{person}");
     }
@@ -540,7 +565,7 @@ fn select_turns<'a>(
 fn collect_turns<'a>(
     input: &SearchInput,
     candidates: &'a [MemoryDocument],
-    primary: &'a [MemoryDocument],
+    primary: &[MemoryDocument],
     bytes: usize,
     eligible: impl Fn(&MemoryDocument) -> bool,
 ) -> Vec<Turn<'a>> {
@@ -610,7 +635,7 @@ fn collect_turns<'a>(
     turns
 }
 
-fn prioritize(turns: &mut [Turn<'_>], query: &str) {
+fn weigh_direct_matches(turns: &mut [Turn<'_>], query: &str) {
     let query_terms: HashSet<_> = extract_query_terms(query).into_iter().collect();
     let matcher = LiteralMatcher::new(&query_terms);
     let mut frequency = HashMap::<&str, usize>::new();
@@ -625,13 +650,21 @@ fn prioritize(turns: &mut [Turn<'_>], query: &str) {
         })
         .collect();
     let count = turns.len() as f64;
-    let mut direct = HashMap::new();
     for (turn, terms) in turns.iter_mut().zip(matches) {
         turn.direct = !terms.is_empty();
         let weight: f64 = terms
             .iter()
             .map(|term| ((1.0 + count) / (1.0 + frequency[term] as f64)).ln())
             .sum();
+        turn.priority = weight;
+    }
+}
+
+fn prioritize(turns: &mut [Turn<'_>], query: &str) {
+    weigh_direct_matches(turns, query);
+    let mut direct = HashMap::new();
+    for turn in turns.iter_mut() {
+        let weight = turn.priority;
         turn.priority = 1.0 / (1.0 + turn.rank as f64 / 32.0) + weight / (weight + 3.0);
         direct.insert((turn.conversation_number, turn.sequence), turn.priority);
     }

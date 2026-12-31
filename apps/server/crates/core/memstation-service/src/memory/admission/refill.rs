@@ -104,7 +104,7 @@ fn refill_preserves_layout_sources_and_checks_each_limit() {
         let run = |opts: EvidenceOptions| {
             let mut records = vec![head.clone()];
             let mut text = original.clone();
-            refill_user_turns(&input, &pool, &mut records, &mut text, &opts, false);
+            refill_user_turns(&input, &pool, &mut records, &mut text, &opts, 0);
             (records, text)
         };
         let (records, text) = run(limits(2048));
@@ -189,7 +189,7 @@ fn refill_rejects_stale_unauthorized_and_already_visible_sources() {
             &mut records,
             &mut text,
             &limits(2048),
-            false,
+            0,
         );
         assert_eq!(records.as_slice(), std::slice::from_ref(&head), "{case}");
         assert_eq!(text, original, "{case}");
@@ -221,7 +221,7 @@ fn refill_rejects_ambiguous_message_ids_and_conflicting_revisions() {
         &mut records,
         &mut text,
         &limits(2048),
-        false,
+        0,
     );
     assert_eq!(records, [head]);
     assert_eq!(text, before);
@@ -250,7 +250,7 @@ fn refill_keeps_unseen_positions_of_an_overlapping_segment() {
         &mut records,
         &mut text,
         &limits(2048),
-        false,
+        0,
     );
     assert_eq!(records.len(), 2);
     assert_eq!(records[1].source_refs, full.source_refs[2..]);
@@ -312,7 +312,7 @@ fn linked_and_user_excerpts_share_aliases_without_reopening_the_selection() {
     let run = |opts: EvidenceOptions| {
         let mut selected = records.clone();
         let mut text = prompt.clone();
-        refill_user_turns(&input, &pool, &mut selected, &mut text, &opts, true);
+        refill_user_turns(&input, &pool, &mut selected, &mut text, &opts, 1);
         (selected, text)
     };
     let (selected, text) = run(limits(2048));
@@ -376,8 +376,10 @@ fn refill_rejects_both_repeated_ids_and_occupied_excerpt_positions() {
     let mut records = vec![head, view];
     let mut text = build_injection_system_prompt(&records);
     let pool = [same_id, overlap];
-    refill_user_turns(&input, &pool, &mut records, &mut text, &limits(2048), false);
+    refill_user_turns(&input, &pool, &mut records, &mut text, &limits(2048), 0);
     assert_eq!(records.len(), 3);
     assert_eq!(records[2].source_refs, pool[1].source_refs[2..]);
     assert_eq!(records[2].metadata["excerpt_sequences"], json!([3]));
 }
+
+mod completion;

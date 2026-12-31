@@ -51,14 +51,14 @@ impl MemoryEngine {
             super::evidence::compact_clocks(&records, &mut prompt, self.evidence_config().enabled);
             let opts = limits(budget);
             if prompt.len() < reserved_bytes || opts.max_bytes > MAX_SUPPLEMENT_BYTES {
-                let has_linked = records.len() > primary_count;
+                let linked_count = records.len() - primary_count;
                 refill_user_turns(
                     input,
                     &candidates,
                     &mut records,
                     &mut prompt,
                     &opts,
-                    has_linked,
+                    linked_count,
                 );
             }
         }

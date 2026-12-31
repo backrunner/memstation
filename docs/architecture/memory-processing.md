@@ -271,19 +271,44 @@ passes use that same order. If a linked block ends the selection, the
 gateway starts a new user section so readers can tell where replies stop.
 
 Each addition needs a complete original user turn, a current source revision
-and valid message links. The gateway skips records already in the prompt,
-ambiguous message IDs and conflicting revisions. A different message ID
-cannot reopen an excerpt position already shown in that source revision.
+and valid message links. When choosing new segments, the gateway skips
+records already in the prompt, ambiguous message IDs and conflicting
+revisions. A different message ID cannot reopen an excerpt position
+already shown in that source revision.
 Other positions in an overlapping segment can still qualify. Identical text
 at independent positions retains its own attribution. Historical or filtered
 reads that cannot expand originals skip this pass.
 
-The gateway preserves the selected records and their order. It appends
-excerpts before the reading guidance and footer, charging the full cost
-of any heading, conversation stamp and message label. Both the byte and
-estimated token limits still apply. A larger configured memory window
-can therefore expose more original statements. The request and gateway
-context limits still take precedence.
+The gateway first reserves space for an individual timestamp on each
+additional quote. After selection, quotes in one conversation group can
+share a time label if every timestamp matches, including fractional seconds
+and the UTC offset. For example, `#1,#3=2026-01-09 Fri 08:15:03+08:00`
+applies to positions 1 and 3 only. Each quote keeps its own position, role
+and recorded speaker. Different or missing timestamps keep separate labels.
+
+### Completing a partial excerpt
+
+The gateway can use the remaining space to show other matching user turns
+from a segment already quoted in part. It requires one original and one
+selected record with matching identifiers, scope and positive revisions.
+It reconstructs the existing excerpt from the verified original spans and
+checks its full text, ordered message parts and attribution metadata.
+An ambiguous match or an inconsistent view prevents expansion. Linked
+originals and whole records stay intact.
+
+Only directly matching user statements compete for this space. A segment
+may have ranked highly because of a message already displayed. The gateway
+therefore compares the remaining statements by the distinct query terms
+they contain. Terms found in fewer of those statements carry more weight.
+Ties preserve the original segment rank and message order.
+
+New lines appear before the reading guidance and footer. Each keeps its
+original message number even if it occurred before a quote already shown.
+Use these numbers to recover the source chronology. The returned record
+stays in place and lists all quoted positions and references in source order.
+No additional search is needed. Both the byte and estimated token limits
+apply to the complete formatted prompt, including every heading, timestamp
+and speaker label. Request and gateway context limits still take precedence.
 
 ### Linked originals
 

@@ -96,7 +96,9 @@ flowchart LR
    segment range. Each message keeps its original source. The gateway can
    use [remaining space](docs/architecture/memory-processing.md#additional-user-excerpts)
    for more matching user statements, even after adding linked originals.
-   Both sections use the same conversation labels and preserve earlier evidence.
+   Both sections use the same conversation labels. When several quotes
+   share a timestamp, the gateway can use the saved space for missing
+   user statements from the same source without dropping earlier evidence.
    The [storage checks](docs/guides/ci.md#storage-contracts)
    cover both source visibility and follow-up reads. Manager exposes the source,
    history and editing controls.

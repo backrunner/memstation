@@ -744,6 +744,19 @@ message ID or an occupied position in the same source revision must stay
 out, while a later independent turn remains eligible. Keep the original
 24 retrieval smoke cases and their thresholds.
 
+For the `refill.completion` fixture, separate clock sharing from additional
+selection. Run the layout control with the same selected records, expand the
+shared labels and check the entire prompt against the individual clocks.
+Cover nonconsecutive positions, different offsets and fractional seconds.
+Compare the completed window against that control. Only newly admitted
+user lines may change the text. Require the same record order, all prior
+source positions and the exact ordered union of original message parts in
+each expanded record. Check the linked reply, duplicate identities, modified
+text, stale revisions, scope and one-unit shortfalls under each limit.
+With space for only one additional quote, test that a distinctive term
+can outweigh a shared term and that ties keep the original source order.
+Report these choices separately from changes to the initial retrieval.
+
 Compare budget changes separately from changes to selection. For every
 window size, report complete evidence sets, newly visible and lost
 positions, gains and regressions by group and required set size, and the
