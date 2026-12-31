@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use super::reranking::is_source_mention;
 use super::timeline::{SegmentRenderer, segment_time, source_key};
 
+#[cfg(test)]
+mod budget_tests;
 mod window;
 use window::{Layout, PromptWindow};
 
@@ -129,9 +131,28 @@ pub fn merge_injection_memories(
     merged
 }
 
+/// Count word starts without decoding ASCII prompts into chars. Rust's
+/// split_whitespace includes vertical tab as well as ASCII whitespace.
+pub(super) fn word_count(text: &str) -> usize {
+    if !text.is_ascii() {
+        return text.split_whitespace().count();
+    }
+    let bytes = text.as_bytes();
+    let Some((&first, tail)) = bytes.split_first() else {
+        return 0;
+    };
+    let space = |b: u8| b == b' ' || (b'\t'..=b'\r').contains(&b);
+    usize::from(!space(first))
+        + bytes
+            .iter()
+            .zip(tail)
+            .map(|(&prev, &next)| usize::from(space(prev) & !space(next)))
+            .sum::<usize>()
+}
+
 /// Conservative token estimate matching MemStation's cross-provider budget formula.
 pub fn estimate_evidence_tokens(text: &str) -> usize {
-    estimate_tokens(text.len(), text.split_whitespace().count())
+    estimate_tokens(text.len(), word_count(text))
 }
 
 fn estimate_tokens(bytes: usize, words: usize) -> usize {

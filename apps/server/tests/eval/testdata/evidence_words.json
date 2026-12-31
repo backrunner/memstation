@@ -1,0 +1,11 @@
+[
+  { "text": "", "words": 0 },
+  { "text": " \t\u000b\n\r\f ", "words": 0 },
+  { "text": "\u000bA\u000bB\u000b", "words": 2 },
+  { "text": "abc\u0000def\u001cghi", "words": 1 },
+  { "text": "a\tb\nc\u000bd\fe\rf g", "words": 7 },
+  { "text": " first \r\n   second\tthird  ", "words": 3 },
+  { "text": "one\u00a0two\u202fthree\u3000四", "words": 4 },
+  { "text": "量词\u200b没有间隔 🐟\u0085🐚 \ufeff", "words": 4 },
+  { "text": "A\u2003B\u2028C\u2029D", "words": 4 }
+]

@@ -30,7 +30,7 @@ impl Usage {
     /// Every boundary between parts has a newline in the rendered prompt.
     fn add(mut self, text: &str) -> Self {
         self.bytes += text.len();
-        self.words += text.split_whitespace().count();
+        self.words += word_count(text);
         self
     }
 }

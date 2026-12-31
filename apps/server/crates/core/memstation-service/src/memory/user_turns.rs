@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::evidence::{
-    EvidenceOptions, MEMORY_FOOTER, MEMORY_READING_GUIDANCE, estimate_evidence_tokens,
+    EvidenceOptions, MEMORY_FOOTER, MEMORY_READING_GUIDANCE, estimate_evidence_tokens, word_count,
 };
 use super::timeline::{
     SourceKey, content_intact, conversation_numbers, message_time, session_time, source_key,
@@ -39,14 +39,13 @@ pub(super) fn supplement_injection(
         return;
     };
     let offset = body.len();
-    let guided = format!("{body}\n{MEMORY_READING_GUIDANCE}{MEMORY_FOOTER}");
-    let has_guidance = guided.len() <= opts.max_bytes
-        && estimate_evidence_tokens(&guided) <= opts.max_estimated_tokens;
+    let mut space = Space::remaining(prompt, opts);
+    let has_guidance = opts.max_estimated_tokens > 0 && space.reserve_guidance();
     if has_guidance {
-        *prompt = guided;
+        prompt.insert_str(offset, &format!("\n{MEMORY_READING_GUIDANCE}"));
     }
     let whole_count = selected.len();
-    let (extra, excerpts) = pack_supplemental_turns(input, candidates, selected, prompt, opts);
+    let (extra, excerpts) = pack_turns(input, candidates, selected, space, &RequiredTurns::new());
     if !extra.is_empty() {
         prompt.insert_str(offset, &extra);
         selected.extend(excerpts);
@@ -80,8 +79,7 @@ pub fn pack_supplemental_turns(
         input,
         candidates,
         primary,
-        base,
-        opts,
+        Space::remaining(base, opts),
         &RequiredTurns::new(),
     )
 }
@@ -90,20 +88,12 @@ fn pack_turns(
     input: &SearchInput,
     candidates: &[MemoryDocument],
     primary: &[MemoryDocument],
-    base: &str,
-    opts: &EvidenceOptions,
+    space: Space,
     required: &RequiredTurns<'_>,
 ) -> (String, Vec<MemoryDocument>) {
     let mut text = String::new();
     let mut sources = Vec::new();
-    let mut bytes = opts.max_bytes.saturating_sub(base.len());
-    if opts.max_estimated_tokens > 0 {
-        bytes = bytes.min(
-            opts.max_estimated_tokens
-                .saturating_mul(4)
-                .saturating_sub(base.len()),
-        );
-    }
+    let Space { mut bytes, words } = space;
     if bytes <= HEADER.len()
         || !input.include_segments
         || (!input.memory_types.is_empty() && !input.memory_types.contains(&MemoryType::Segment))
@@ -113,16 +103,11 @@ fn pack_turns(
     {
         return (text, sources);
     }
-    let words = if opts.max_estimated_tokens == 0 {
-        usize::MAX
-    } else {
-        (opts.max_estimated_tokens / 2).saturating_sub(base.split_whitespace().count())
-    };
     if !primary.is_empty() {
         bytes = bytes.min(MAX_SUPPLEMENT_BYTES);
     }
     bytes -= HEADER.len();
-    let Some(words) = words.checked_sub(HEADER.split_whitespace().count()) else {
+    let Some(words) = words.checked_sub(word_count(HEADER)) else {
         return (text, sources);
     };
 
@@ -369,6 +354,41 @@ struct Space {
 }
 
 impl Space {
+    fn remaining(base: &str, opts: &EvidenceOptions) -> Self {
+        let cap = opts.max_estimated_tokens;
+        if cap == 0 {
+            return Self {
+                bytes: opts.max_bytes.saturating_sub(base.len()),
+                words: usize::MAX,
+            };
+        }
+        // The estimate is the larger of ceil(bytes / 4) and twice the
+        // word count. Both limits must hold after adding each part.
+        let bytes = opts
+            .max_bytes
+            .min(cap.saturating_mul(4))
+            .saturating_sub(base.len());
+        let words = if bytes == 0 {
+            0
+        } else {
+            (cap / 2).saturating_sub(word_count(base))
+        };
+        Self { bytes, words }
+    }
+
+    // Guidance and the footer both start on a new line, so their word
+    // counts add exactly. Reuse the balance for the excerpt pass.
+    fn reserve_guidance(&mut self) -> bool {
+        let bytes = 1 + MEMORY_READING_GUIDANCE.len();
+        let words = word_count(MEMORY_READING_GUIDANCE);
+        if bytes > self.bytes || words > self.words {
+            return false;
+        }
+        self.bytes -= bytes;
+        self.words -= words;
+        true
+    }
+
     // Lower bounds for a single-digit position and the shortest group header.
     // Timestamps, speaker labels and larger numbers can only add to these.
     const LINE_BYTES: usize = "#1 \n".len();
@@ -444,7 +464,7 @@ fn select_turns<'a>(
         } else {
             format_group_stamp(turn.doc, conv_num)
         };
-        let words = line.split_whitespace().count() + stamp.split_whitespace().count();
+        let words = word_count(&line) + word_count(&stamp);
         let bytes = stamp.len() + line.len();
         if bytes > space.bytes || words > space.words {
             return false;
@@ -479,8 +499,7 @@ fn select_turns<'a>(
     let tail = &turns[prefix..];
 
     let compact = |turn: &Turn<'_>| {
-        turn.quote.len() <= reserve.bytes / 4
-            && turn.quote.split_whitespace().count() <= reserve.words / 4
+        turn.quote.len() <= reserve.bytes / 4 && word_count(turn.quote) <= reserve.words / 4
     };
     let sufficient_room =
         prefix > 0 && turns.iter().filter(|turn| compact(turn)).count() >= turns.len().div_ceil(2);

@@ -176,7 +176,13 @@ pub(super) fn rebalance(
         max_estimated_tokens: estimate_evidence_tokens(prompt),
         ..Default::default()
     };
-    let (extra, views) = pack_turns(input, candidates, &retained, &text, &limits, &required);
+    let (extra, views) = pack_turns(
+        input,
+        candidates,
+        &retained,
+        Space::remaining(&text, &limits),
+        &required,
+    );
     let turns: usize = views
         .iter()
         .filter_map(|d| d.metadata.get("excerpt_sequences")?.as_array())
