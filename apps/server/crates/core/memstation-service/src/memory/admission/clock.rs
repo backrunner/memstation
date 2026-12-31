@@ -71,9 +71,58 @@ async fn rendered(doc: MemoryDocument) -> String {
 #[tokio::test]
 async fn repeated_clocks_keep_all_speakers_and_preserve_local_offsets() {
     let text = rendered(source()).await;
+    assert!(text.contains("C1 #1-4 #1-3="));
     assert!(text.contains(fixture()["label"].as_str().unwrap()));
     assert!(text.contains("#4=2025-01-04 Sat 00:12:13+00:00"));
     assert!(!text.contains("#3=2025-01-04"));
+}
+
+#[test]
+fn one_clock_can_supply_the_entire_visible_range_in_both_layouts() {
+    use crate::memory::evidence::compact_clocks;
+
+    let f = fixture();
+    for (key, time, stamp) in [
+        ("utc", "same_instant", "2025-01-04 Sat 00:12:13+00:00"),
+        ("local", "time", "2025-01-04 Sat 08:12:13+08:00"),
+    ] {
+        let mut doc = source();
+        for value in doc
+            .metadata
+            .get_mut("message_times")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            *value = f[time].clone();
+        }
+        let docs = [doc];
+        let label = f["whole"][key].as_str().unwrap();
+        let expanded = [1, 2, 3, 1]
+            .iter()
+            .enumerate()
+            .map(|(i, person)| {
+                let n = i + 1;
+                format!("#{n}={stamp} #{n} speaker C1-P{person}")
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let reserved = format!("C1 #1-4 {expanded}");
+        for evidence in [false, true] {
+            let original = if evidence {
+                build_evidence_system_prompt(&docs)
+            } else {
+                build_injection_system_prompt(&docs)
+            };
+            assert!(original.contains(&reserved));
+            let mut text = original.clone();
+            compact_clocks(&docs, &mut text, evidence);
+            assert_eq!(text, original.replacen(&reserved, label, 1));
+            assert_eq!(text.replacen(label, &reserved, 1), original);
+            assert!(estimate_evidence_tokens(&text) <= estimate_evidence_tokens(&original));
+        }
+    }
 }
 
 #[tokio::test]

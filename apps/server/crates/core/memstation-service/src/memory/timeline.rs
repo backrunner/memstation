@@ -279,6 +279,7 @@ impl ClockLayout {
         if let Some(number) = number {
             let _ = write!(label, "C{number} ");
         }
+        let range_start = label.len();
         let end = doc.metadata.get("end_sequence").and_then(Value::as_i64);
         if let (Some(start), Some(end)) = (start, end)
             && start > 0
@@ -327,7 +328,19 @@ impl ClockLayout {
                 if last != seq {
                     let _ = write!(details, "-{last}");
                 }
-                let _ = write!(details, "={} ", time.format("%Y-%m-%d %a %H:%M:%S%:z"));
+                // A shared clock can also identify the entire visible segment,
+                // including when an overlapping prefix was already rendered.
+                let whole =
+                    last > seq && start == Some(i64::from(seq)) && end == Some(i64::from(last));
+                if whole {
+                    label.truncate(range_start);
+                }
+                let format = if whole && time.offset().local_minus_utc() == 0 {
+                    "%Y-%m-%d %a %H:%M:%SZ"
+                } else {
+                    "%Y-%m-%d %a %H:%M:%S%:z"
+                };
+                let _ = write!(details, "={} ", time.format(format));
             }
             // This interval only includes keys actually consumed above.
             if let Some(c) = number {

@@ -715,6 +715,10 @@ checks final gateway labels in both layouts. Verify that expanding a range
 restores the exact reserved input, including speakers, literal label syntax
 inside user text and the supplemental suffix. Gaps, invalid times, unequal
 offsets and subsecond differences must break the range.
+For a shared timestamp covering the whole visible interval, restore the
+segment range before expanding individual times. Expand a UTC suffix of
+`Z` to `+00:00` and keep other offsets as written. Check that a shorter
+run retains the outer range even when its first position matches.
 Expand each grouped speaker entry to its individual positions and sort the
 assignments by message number within that time label before comparing bytes.
 For example, `#1,#3=C1-P2` assigns exactly positions 1 and 3 to that alias.

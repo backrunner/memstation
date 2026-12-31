@@ -235,6 +235,13 @@ Speaker labels remain attached to individual positions. A gap, invalid time,
 different UTC offset or different instant starts a new run. Equality is checked
 before formatting to seconds, including fractional seconds.
 
+When a single shared time covers every visible message in a segment, the
+gateway writes the range once. For example, `C2 #3-5=2025-01-04 Sat 00:12:13Z`
+identifies both the visible interval and its timestamp. Here `Z` means UTC.
+Other offsets retain their sign, hours and minutes. The interval starts
+after any verified overlap. Single messages and partially covered intervals
+keep their separate segment label.
+
 When two or more positions under the same time label have known speakers,
 the gateway lists each speaker alias once, in order of first appearance.
 For example, `speakers #3,#5=C1-P2 #4=C1-P1` assigns positions 3 and 5 to
