@@ -349,18 +349,41 @@ async fn shared_primary_clocks_preserve_literal_lines_and_exact_views() {
 #[test]
 fn deferred_clock_never_replaces_an_unrelated_or_shifted_section() {
     let f = fixture();
-    let doc = original();
-    let mut views = vec![source("lead", &[f["primary"].clone()])];
-    let mut prompt = build_injection_system_prompt(&views);
-    let clocks = supplement_injection(
-        &query(&doc),
-        std::slice::from_ref(&doc),
-        &mut views,
-        &mut prompt,
-        &limits(2048),
-        None,
-    )
-    .unwrap();
+    let reserve = |doc: &MemoryDocument| {
+        let mut views = vec![source("lead", &[f["primary"].clone()])];
+        let mut prompt = build_injection_system_prompt(&views);
+        let clocks = supplement_injection(
+            &query(doc),
+            std::slice::from_ref(doc),
+            &mut views,
+            &mut prompt,
+            &limits(2048),
+            None,
+        );
+        (views, prompt, clocks)
+    };
+    // This larger fixture includes a fourth, undated message in the primary section.
+    let (views, _, missing) = reserve(&original());
+    assert_eq!(views[1].metadata["excerpt_sequences"], json!([1, 3, 4]));
+    assert!(missing.is_none());
+
+    let case = &f["completion"];
+    let mut doc = source(
+        "timed",
+        &[
+            case["literal"].clone(),
+            f["reply"].clone(),
+            case["later"].clone(),
+        ],
+    );
+    doc.revision = 2;
+    doc.metadata.insert(
+        "message_times".into(),
+        json!({"1":case["time"], "3":case["time"]}),
+    );
+    let (views, mut prompt, clocks) = reserve(&doc);
+    assert_eq!(views[1].metadata["excerpt_sequences"], case["positions"]);
+    let clocks = clocks.expect("both displayed turns have the same timestamp");
     let mut changed = format!("unrelated {prompt}");
     let unchanged = changed.clone();
     assert!(!clocks.apply(&mut changed, 0));
