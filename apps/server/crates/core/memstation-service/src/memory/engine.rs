@@ -46,6 +46,7 @@ mod ranked;
 use query::{PreparedSearch, SearchView};
 use ranked::{TurnAnchors, select_sufficiency_top_n};
 mod sources;
+pub(super) use sources::can_expand_originals;
 pub(super) mod summary;
 
 const MAX_RANKED_POOL: usize = 128;

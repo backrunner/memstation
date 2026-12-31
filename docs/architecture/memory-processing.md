@@ -178,8 +178,8 @@ in a shared revision triggers a full rendering to account for changed rows.
 
 Indexing records structured user and assistant message spans in `user_turn_spans`
 and `assistant_turn_spans`, storing the original 1-based sequence number and
-UTF-8 byte range. Before quoting supplemental user turns into spare budget
-(capped at 12 KiB when primary records are present), the gateway verifies the
+UTF-8 byte range. When primary records are present, the first pass can
+spend up to 12 KiB on supplemental user turns. The gateway verifies the
 segment `content_hash`, ordered non-overlapping message boundaries, active
 status, and sequence bounds. Turns already covered by primary segments or
 hydrated source turns in the same revision-scoped `SourceKey` are skipped.
@@ -253,8 +253,31 @@ in the current request.
 
 This step uses recorded position metadata and verifies the full original
 prefix. It leaves the selected records, references, user text, guidance and
-supplemental excerpts intact. Saved space stays unused. Historical storage,
+supplemental excerpts intact. Historical storage,
 retrieval scores and the standalone evidence packet are unchanged.
+
+### Additional user excerpts
+
+After checking linked originals and compacting time labels, the gateway
+can add directly matching user turns from the authorized ranked pool.
+This pass runs when labels shrank or the requested byte allowance exceeds
+the first pass's 12 KiB ceiling. It skips windows where the gateway already
+added linked originals, which have their own conversation labels. It makes
+no new storage, embedding or model request.
+
+Each addition needs a complete original user turn, a current source revision
+and valid message links. The gateway skips records already in the prompt,
+ambiguous message IDs and conflicting revisions. An overlap can leave other
+positions in the same segment eligible. Identical text at independent
+positions retains its own attribution. Historical or filtered reads that
+cannot expand originals skip this pass.
+
+The gateway preserves the selected records and their order. It appends
+excerpts before the reading guidance and footer, charging the full cost
+of any heading, conversation stamp and message label. Both the byte and
+estimated token limits still apply. A larger configured memory window
+can therefore expose more original statements. The request and gateway
+context limits still take precedence.
 
 ### Linked originals
 

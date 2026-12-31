@@ -18,6 +18,8 @@ use super::timeline::{
 use crate::conversation::MessageSpan;
 
 mod exchanges;
+mod refill;
+pub(super) use refill::refill_user_turns;
 
 type RequiredTurns<'a> = HashSet<(SourceKey<'a>, &'a str, i32)>;
 type Renderer = fn(&[MemoryDocument]) -> String;
@@ -91,8 +93,8 @@ fn pack_turns(
     space: Space,
     required: &RequiredTurns<'_>,
 ) -> (String, Vec<MemoryDocument>) {
-    let mut text = String::new();
-    let mut sources = Vec::new();
+    let text = String::new();
+    let sources = Vec::new();
     let Space { mut bytes, words } = space;
     if bytes <= HEADER.len()
         || !input.include_segments
@@ -116,7 +118,7 @@ fn pack_turns(
         return (text, sources);
     }
 
-    let mut turns = collect_turns(input, candidates, primary, bytes);
+    let mut turns = collect_turns(input, candidates, primary, bytes, |_| true);
     // A first turn must pay for a conversation stamp. Only skip the whole
     // ranking pass: even an unaffordable turn can influence a neighbour's score.
     if !turns.iter().any(|turn| space.can_start(turn.quote)) {
@@ -132,7 +134,7 @@ fn pack_turns(
             return (text, sources);
         }
     }
-    let mut groups = select_turns(&turns, space, required.len());
+    let groups = select_turns(&turns, space, required.len());
     // Trading away a complete reply must expose at least one additional
     // direct match. A larger set of incidental short messages is insufficient.
     if !required.is_empty()
@@ -142,12 +144,22 @@ fn pack_turns(
     {
         return (text, sources);
     }
+    render_turns(candidates, groups, HEADER)
+}
+
+fn render_turns(
+    candidates: &[MemoryDocument],
+    mut groups: Vec<ConversationTurns<'_>>,
+    heading: &str,
+) -> (String, Vec<MemoryDocument>) {
+    let mut text = String::new();
+    let mut sources = Vec::new();
     groups.sort_by_key(|group| (session_time(group.turns[0].0.doc), group.first_rank));
 
     let mut excerpts = HashMap::<usize, Vec<(i32, &str)>>::new();
     for mut group in groups {
         if text.is_empty() {
-            text.push_str(HEADER);
+            text.push_str(heading);
         }
         text.push_str(&group.stamp);
         group.turns.sort_by_key(|(turn, _)| turn.sequence);
@@ -530,6 +542,7 @@ fn collect_turns<'a>(
     candidates: &'a [MemoryDocument],
     primary: &'a [MemoryDocument],
     bytes: usize,
+    eligible: impl Fn(&MemoryDocument) -> bool,
 ) -> Vec<Turn<'a>> {
     // Resolve the full source key once per document. Request-local numbers
     // preserve revision and scope boundaries in every per-turn lookup.
@@ -563,9 +576,10 @@ fn collect_turns<'a>(
         // turns will be omitted, so speaker labels agree with the primary text.
         let next = aliases.len() + 1;
         let number = *aliases.entry(source_key(doc)).or_insert(next);
-        if primary
-            .iter()
-            .any(|m| !m.node_id.is_empty() && m.node_id == doc.node_id)
+        if !eligible(doc)
+            || primary
+                .iter()
+                .any(|m| !m.node_id.is_empty() && m.node_id == doc.node_id)
         {
             continue;
         }

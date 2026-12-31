@@ -18,7 +18,7 @@ fn includes_originals(input: &SearchInput) -> bool {
 
 /// Current-turn readers can check source identity and revision. They cannot
 /// establish historical visibility or attributes of adjacent turns.
-pub(super) fn can_expand_originals(input: &SearchInput) -> bool {
+pub(in crate::memory) fn can_expand_originals(input: &SearchInput) -> bool {
     includes_originals(input)
         && input.as_of.is_none()
         && input.known_at.is_none()

@@ -12,7 +12,9 @@ use super::evidence::{
     estimate_evidence_tokens, injection_eligible, pack_injection_memories,
 };
 use super::timeline::source_key;
-use super::user_turns::{can_quote, cited_turn, supplement_injection};
+use super::user_turns::{
+    MAX_SUPPLEMENT_BYTES, can_quote, cited_turn, refill_user_turns, supplement_injection,
+};
 
 fn limits(tokens: usize) -> EvidenceOptions {
     EvidenceOptions {
@@ -42,9 +44,20 @@ impl MemoryEngine {
             .pack_primary(input, &candidates, head, budget, inject_context)
             .await?;
         if inject_context && input.include_segments {
+            let primary_count = records.len();
             self.extend_linked_injection(input, &mut records, &mut prompt, budget, &candidates)
                 .await?;
+            let reserved_bytes = prompt.len();
             super::evidence::compact_clocks(&records, &mut prompt, self.evidence_config().enabled);
+            // Linked groups own their own alias allocation. Keep that suffix
+            // intact. Otherwise new space can come from either clock compaction
+            // or a window wider than the first excerpt pass.
+            let opts = limits(budget);
+            if records.len() == primary_count
+                && (prompt.len() < reserved_bytes || opts.max_bytes > MAX_SUPPLEMENT_BYTES)
+            {
+                refill_user_turns(input, &candidates, &mut records, &mut prompt, &opts);
+            }
         }
         Ok((records, prompt))
     }
@@ -634,3 +647,6 @@ mod anchors;
 
 #[cfg(test)]
 mod clock;
+
+#[cfg(test)]
+mod refill;

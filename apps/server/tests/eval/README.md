@@ -728,8 +728,22 @@ text that resembles a speaker list. For a layout comparison, check the same
 selected records and source mappings before measuring changes in bytes and
 estimated tokens. Evaluate any reuse of freed capacity separately.
 
+The `refill` case checks how the gateway uses remaining space after its
+first excerpt pass. Verify both layouts at the exact byte and estimated
+token limits and one unit below each. Keep prior records, aliases, text
+and source links intact. Cover identical statements from distinct sources,
+overlapping messages, a missing or conflicting revision, duplicate message
+IDs, scope changes and filtered reads. Only matching user messages can
+enter the additional excerpts.
+
+Compare budget changes separately from changes to selection. For every
+window size, report complete evidence sets, newly visible and lost
+positions, gains and regressions by group and required set size, and the
+actual input cost. A larger budget can change which evidence fits.
+
 ```sh
 cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-service --lib admission::clock
+cargo test --manifest-path apps/server/Cargo.toml --locked -p memstation-service --lib admission::refill
 ```
 
 The `linked_injection` case in [context admission](testdata/context_admission.json)

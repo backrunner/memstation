@@ -1,4 +1,14 @@
 {
+  "refill": {
+    "query": "orchard",
+    "primary": "The orchard crew will meet at dawn.",
+    "additional": "The orchard crew moved the meeting to noon.",
+    "unrelated": "The east gate is blue.",
+    "reply": "I will bring the tools.",
+    "window": 8192,
+    "sources": 16,
+    "padding": 900
+  },
   "shared_clock": {
     "session": "2025-01-01T00:00:00Z",
     "time": "2025-01-04T08:12:13+08:00",
