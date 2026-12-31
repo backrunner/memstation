@@ -81,6 +81,9 @@ flowchart LR
 2. Closing a window queues the same Worker processing used by the gateway.
    Raw segments retain their exact message ranges. The configured policy determines
    which additional summaries, facts, impressions or entity mentions to extract.
+   [Long conversations](docs/architecture/llm-memory.md#long-context) are summarized
+   in order, with additional merge passes when needed. Quotes still point to
+   byte ranges in the original message text.
 3. The indexed position advances once every earlier event in the stream has
    finished processing. Rebuilding checks the source and node revisions again
    before switching the active index. See [window processing](docs/architecture/memory-processing.md#observed-windows).

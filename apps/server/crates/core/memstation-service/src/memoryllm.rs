@@ -72,6 +72,7 @@ impl MemoryLlmRequest {
     ) -> DomainResult<Self> {
         let input_json = serde_json::to_string(input)
             .map_err(|e| DomainError::Internal(format!("serialize memory LLM input: {e}")))?;
+        validate_input_size(&input_json)?;
         Ok(Self {
             user_id: user_id.into(),
             role,
@@ -82,6 +83,15 @@ impl MemoryLlmRequest {
             retry_correction: None,
         })
     }
+}
+
+fn validate_input_size(input: &str) -> DomainResult<()> {
+    if input.len() > MAX_MEMORY_LLM_INPUT_BYTES {
+        return Err(DomainError::Validation(
+            "memory LLM input exceeds 128 KiB budget".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Explicit JSON-object LLM generator interface (no silent rule-based fallback).
@@ -216,7 +226,7 @@ impl MemoryLlmGenerator for MemoryLlmClient {
             .map(|t| format!("{t}"))
             .unwrap_or_else(|| "provider_default".into());
         format!(
-            "memory_llm_v6:{}:{}:{}:{}:{}",
+            "memory_llm_v7:{}:{}:{}:{}:{}",
             self.options.reasoning_effort,
             self.options.min_output_tokens,
             self.options.max_output_tokens,
@@ -233,11 +243,7 @@ impl MemoryLlmGenerator for MemoryLlmClient {
                 "invalid memory LLM temperature".into(),
             ));
         }
-        if request.input_json.len() > MAX_MEMORY_LLM_INPUT_BYTES {
-            return Err(DomainError::Validation(
-                "memory LLM input exceeds 128 KiB budget".into(),
-            ));
-        }
+        validate_input_size(&request.input_json)?;
 
         let mut messages = vec![
             UnifiedMessage {

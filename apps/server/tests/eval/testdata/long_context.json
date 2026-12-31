@@ -1,0 +1,8 @@
+{
+  "fragment": "会话 🧭 quoted \"x\" \\path\t\u0001\n",
+  "target": "check point 星",
+  "oversized_repetitions": 5600,
+  "leaf_messages": 35,
+  "message_bytes": 12000,
+  "summary_bytes": 7900
+}
