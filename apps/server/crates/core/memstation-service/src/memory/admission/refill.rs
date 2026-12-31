@@ -264,7 +264,8 @@ fn refill_keeps_unseen_positions_of_an_overlapping_segment() {
 #[test]
 fn linked_and_user_excerpts_share_aliases_without_reopening_the_selection() {
     let f = fixture();
-    let mut original = source("linked", &[f["linked"].clone()]);
+    // A single-turn window would treat the query term as ubiquitous.
+    let mut original = source("linked", &[f["linked"].clone(), f["reply"].clone()]);
     original.revision = 1;
     original
         .metadata
@@ -306,6 +307,7 @@ fn linked_and_user_excerpts_share_aliases_without_reopening_the_selection() {
     .unwrap();
     assert_eq!(records.len(), 3);
     assert_eq!(records[2].source_refs, original.source_refs);
+    assert!(prompt.contains(f["reply"].as_str().unwrap()));
 
     let run = |opts: EvidenceOptions| {
         let mut selected = records.clone();
